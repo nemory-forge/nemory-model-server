@@ -28,7 +28,9 @@ ConvertTo-Json -InputObject @($items) -Compress -Depth 3"#;
  for item in list {let port=item["port"].as_u64().unwrap_or(0) as u16;let pid=item["pid"].as_u64();let exe=item["exe"].as_str().unwrap_or("").replace('/',"\\").to_lowercase();let args=item["args"].as_str().unwrap_or("").replace('/',"\\").to_lowercase();
   let is_router=port==router&&pid.is_some()&&pid==router_pid&&exe==router_exe&&args.contains("--models-preset")&&args.contains(&preset);
   let is_gateway=(port==https||(net.is_some()&&port==http))&&pid.is_some()&&pid==gateway_pid&&exe==node&&args.contains(&gateway);
-  if is_router{owned_router=true;let parts:Vec<_>=args.split_whitespace().collect();metrics=parts.contains(&"--metrics");idle_sleep=parts.windows(2).any(|w|w[0]=="--sleep-idle-seconds"&&w[1].parse::<i64>().is_ok_and(|v|v>0));}else if is_gateway{owned_gateway=true}else {let name=item["name"].as_str().unwrap_or("Unbekannt");conflict.get_or_insert_with(||format!("Port {port} ist durch {name} (PID {}) belegt und gehört nicht zu dieser Servereinrichtung.",pid.unwrap_or(0)));}
+  let managed=port==router&&net.is_some()&&pid.is_some()&&pid==gateway_pid&&exe==node&&args.contains(&gateway)&&args.split_whitespace().any(|v|v=="--gpu-supervisor");
+  if managed {owned_router=true;let behavior=crate::model_lifecycle::read(root)?;idle_sleep=behavior.idle_minutes>0;metrics=idle_sleep;}
+  else if is_router{owned_router=true;let parts:Vec<_>=args.split_whitespace().collect();metrics=parts.contains(&"--metrics");idle_sleep=parts.windows(2).any(|w|w[0]=="--sleep-idle-seconds"&&w[1].parse::<i64>().is_ok_and(|v|v>0));}else if is_gateway{owned_gateway=true}else {let name=item["name"].as_str().unwrap_or("Unbekannt");conflict.get_or_insert_with(||format!("Port {port} ist durch {name} (PID {}) belegt und gehört nicht zu dieser Servereinrichtung.",pid.unwrap_or(0)));}
  }
  Ok(Ownership{router:owned_router,gateway:owned_gateway,conflict,metrics,idle_sleep})
 }

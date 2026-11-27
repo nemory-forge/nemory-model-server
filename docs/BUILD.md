@@ -30,7 +30,7 @@ The Rust and gateway suites mark some tests as requiring a dedicated Windows acc
 These steps use the project's Windows installer. From the repository root, first run `npm ci` and `npm run build` in `app` as above. Then run this from the repository root in a dedicated PowerShell session. Set the release version and choose an empty build-output location.
 
 ```powershell
-$releaseVersion = '0.1.18'
+$releaseVersion = '0.1.19'
 $buildRoot = Join-Path (Get-Location) 'build'
 New-Item -ItemType Directory -Path $buildRoot -Force | Out-Null
 
@@ -64,8 +64,14 @@ py -3 app/installer/build_self_setup.py `
   --output (Join-Path $buildRoot 'package')
 ```
 
-The resulting executable is `build/package/Nemory-Model-Server-Setup.exe`. llama.cpp and CUDA are installed separately through the app. Test install, upgrade, and uninstall in a separate Windows installation before distributing a package.
+The resulting executable is `build/package/Nemory-Model-Server-Setup.exe`. Install the llama.cpp runtime for NVIDIA (CUDA) or AMD (Vulkan) separately through the app. The matching graphics drivers are managed separately through Windows. Test install, upgrade, and uninstall in a separate Windows installation before distributing a package.
 
 ## Signed updates
 
 For an official build, set `NMS_UPDATE_PUBLIC_KEY` to the production **public** update key before running the Cargo commands. The official updater uses the HTTPS feed defined in `app/src-tauri/src/app_updates.rs`. Publication signs the executable and binds its version in the signed comment. The update feed, package filename, and signer must match the app's configuration. Keep private signing keys and passwords outside this repository and the build payload. Local test fixtures use a dedicated public verification key and signature.
+
+The standalone installer and the updater use the same executable, named `nemory-model-server_x64-setup.exe` for distribution. Publish it with the German and English release notes for that exact version.
+
+## Hosted builds
+
+The same packaging steps can run on GitHub Actions with a GitHub-hosted Windows x64 runner. A future workflow can upload the installer, checksum, and both release notes as a versioned artifact. The release publisher can fetch that artifact for signing after approval. Keep the local build available for testing on actual GPUs.

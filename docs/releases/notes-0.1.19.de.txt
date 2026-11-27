@@ -1,0 +1,6 @@
+- Zwei GPUs gemeinsam nutzen: NVIDIA über CUDA und AMD über Vulkan. Modellprofile lassen sich einzeln zuordnen und bleiben über dieselbe API erreichbar.
+- Gemeinsame RAM-Prüfung beim Laden mit Windows-Reserve. Die Prüfung berücksichtigt auch den gemeinsam genutzten Speicher einer AMD-iGPU und schützt bereits geladene Profile.
+- Die Übersicht zeigt Modellstatus, Auslastung, Speicher und Tokenwerte je GPU. Die Vulkan-Laufzeit lässt sich unter Einstellungen installieren.
+- Ein HTTPS-Zertifikat kann bei geänderter LAN-Adresse neu erstellt werden. Dropdowns sind einheitlich gestaltet und das deutsche und englische Handbuch wurden aktualisiert.
+
+Hardwareabnahme: NVIDIA plus AMD-iGPU getestet. Offen sind Tests mit zwei dedizierten Karten (NVIDIA + AMD, zweimal NVIDIA und zweimal AMD).

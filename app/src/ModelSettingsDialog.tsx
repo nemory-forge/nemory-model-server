@@ -1,8 +1,9 @@
 import { getAppLanguage, t } from "./language";
 import { useEffect, useRef, useState } from "react";
 import { Settings, X } from "lucide-react";
+import { gpuLabel, type GpuWorker } from "./GpuSettings";
 
-export type ProfileSettings = {context:number;gpuLayers:string;temperature:number|null;maxTokens:number|null;reasoning:string|null;flashAttention:string|null;projector:string|null;
+export type ProfileSettings = {gpuSlot?:number|null;context:number;gpuLayers:string;temperature:number|null;maxTokens:number|null;reasoning:string|null;flashAttention:string|null;projector:string|null;
   topP: number | null;
   topK: number | null;
   minP: number | null;
@@ -14,7 +15,7 @@ export type ProfileSettings = {context:number;gpuLayers:string;temperature:numbe
   ramBudgetMib: number | null;
   loadMode: string | null;
 };
-type Props = {id:string;original:ProfileSettings;draft:ProfileSettings;busy:boolean;error:string;projectors:string[];modelContext:number|null;loadedContext:number|null;visionLikely:boolean;onChange:(settings:ProfileSettings)=>void;onSave:()=>void;onClose:()=>void};
+type Props = {gpuChoices?:GpuWorker[];id:string;original:ProfileSettings;draft:ProfileSettings;busy:boolean;error:string;projectors:string[];modelContext:number|null;loadedContext:number|null;visionLikely:boolean;onChange:(settings:ProfileSettings)=>void;onSave:()=>void;onClose:()=>void};
 
 function SamplingNumber({label, hint, value, min, max, step, disabled, onChange}: {
   label: string; hint: string; value: number | null; min: number; max: number; step: number;
@@ -29,7 +30,7 @@ function SamplingNumber({label, hint, value, min, max, step, disabled, onChange}
   </label>;
 }
 
-export function ModelSettingsDialog({id,original,draft,busy,error,projectors,modelContext,loadedContext,visionLikely,onChange,onSave,onClose}:Props){
+export function ModelSettingsDialog({id,original,draft,busy,error,projectors,modelContext,loadedContext,visionLikely,gpuChoices,onChange,onSave,onClose}:Props){
  const ref=useRef<HTMLDialogElement>(null);const previousFocus=useRef<HTMLElement|null>(null);
  const [showVision,setShowVision]=useState(visionLikely||!!draft.projector);
  useEffect(()=>{previousFocus.current=document.activeElement instanceof HTMLElement?document.activeElement:null;const d=ref.current;if(d){if(typeof d.showModal==="function")d.showModal();else d.setAttribute("open","")}return()=>{if(d?.open&&typeof d.close==="function")d.close();previousFocus.current?.focus()}},[]);
@@ -69,6 +70,12 @@ export function ModelSettingsDialog({id,original,draft,busy,error,projectors,mod
       {modelContext != null && <small>{t("Modellangabe: {0} Token.", [formatTokens(modelContext)])}</small>}
       {loadedContext != null && <small>{t("Aktuell geladen: {0} Token.", [formatTokens(loadedContext)])}</small>}
     </div>
+    {gpuChoices?.length===2 && <label className="field">{t("Grafikkarte für dieses Profil")}
+      <select value={draft.gpuSlot??1} disabled={busy} onChange={event=>set({gpuSlot:Number(event.target.value)})}>
+        {gpuChoices.map(({backend,device},index)=><option key={device} value={index+1}>{t("GPU {0}",[index+1])} · {gpuLabel(backend)} · {device}</option>)}
+      </select>
+      <small>{t("Dieses Profil läuft auf der gewählten GPU. Die API-Modell-ID bleibt gleich.")}</small>
+    </label>}
    </div>
    <h3>{t("Speicher")}</h3>
    <div className="settings-grid">

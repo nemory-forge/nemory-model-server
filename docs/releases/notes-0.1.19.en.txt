@@ -1,0 +1,6 @@
+- Run two GPUs together, with NVIDIA through CUDA and AMD through Vulkan. Assign each model profile to a GPU and reach both through one API.
+- Shared RAM checks before loading keep memory available for Windows. They account for shared memory on an AMD iGPU and protect already loaded profiles.
+- The dashboard shows model status, utilization, memory, and token counts per GPU. Install the Vulkan runtime from Settings.
+- Regenerate the HTTPS certificate when the LAN address changes. Dropdowns now look consistent, and the German and English manuals have been updated.
+
+Hardware validation: NVIDIA plus AMD iGPU tested. Tests with two dedicated cards (NVIDIA + AMD, dual NVIDIA, and dual AMD) are still open.

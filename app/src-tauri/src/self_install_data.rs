@@ -124,8 +124,8 @@ fn running_matches(processes:&serde_json::Value,roots:&[String])->Result<Vec<u64
   let exe=process.get("exe").and_then(serde_json::Value::as_str).ok_or("Ein Prozesspfad kann nicht geprüft werden.")?;
   let args=process.get("args").and_then(serde_json::Value::as_str).ok_or("Prozessparameter können nicht geprüft werden.")?;
   let exe=normalize(exe);let args=normalize(args);
-  for root in roots{let root=normalize(root).trim_end_matches('\\').to_string();let server=format!("{root}\\bin\\llama-server.exe");let gateway=format!("{root}\\network-gateway.cjs");let proxy=format!("{root}\\https-proxy.js");let launcher=format!("{root}\\launcher-v2.ps1");
-   if (name=="llama-server.exe"&&exe==server)||(name=="node.exe"&&(args.contains(&gateway)||args.contains(&proxy)))||((name=="powershell.exe"||name=="pwsh.exe")&&args.contains(&launcher)){found.push(pid);break}
+  for root in roots{let root=normalize(root).trim_end_matches('\\').to_string();let server=format!("{root}\\bin\\llama-server.exe");let vulkan=format!("{root}\\bin-vulkan\\llama-server.exe");let gateway=format!("{root}\\network-gateway.cjs");let proxy=format!("{root}\\https-proxy.js");let launcher=format!("{root}\\launcher-v2.ps1");
+   if (name=="llama-server.exe"&&(exe==server||exe==vulkan))||(name=="node.exe"&&(args.contains(&gateway)||args.contains(&proxy)))||((name=="powershell.exe"||name=="pwsh.exe")&&args.contains(&launcher)){found.push(pid);break}
   }
  }Ok(found)
 }

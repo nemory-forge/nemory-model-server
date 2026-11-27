@@ -6,6 +6,7 @@ use serde::{Deserialize,Serialize};
 pub struct ProfileSettings {
     context: u32,
     gpu_layers: String,
+    gpu_slot: Option<u8>,
     temperature: Option<f64>,
     max_tokens: Option<i32>,
     reasoning: Option<String>,
@@ -28,6 +29,9 @@ fn read_optional<T: std::str::FromStr>(value: Option<String>, error: &str) -> Re
 }
 
 fn validate_optional_settings(s: &ProfileSettings, actual: &ProfileSettings) -> Result<(), String> {
+    if s.gpu_slot.is_some_and(|slot| !matches!(slot, 1 | 2)) {
+        return Err("Wähle GPU 1 oder GPU 2.".into());
+    }
     if s.fit_target_mib != actual.fit_target_mib && s.fit_target_mib.is_some_and(|v| v > 1_048_576) {
         return Err("Die VRAM-Reserve muss zwischen 0 und 1024 GiB liegen.".into());
     }
@@ -96,17 +100,18 @@ fn edit_settings(text:&str,id:&str,change:Option<&ProfileSettings>)->Result<(Pro
  }
  let names = ["ctx-size", "n-gpu-layers", "temp", "n-predict", "reasoning", "flash-attn", "mmproj",
               "top-p", "top-k", "min-p", "repeat-penalty", "seed", "cache-type-k", "cache-type-v",
-              "fit", "fit-target", "load-mode", "# nms-ram-budget-mib"];
+              "fit", "fit-target", "load-mode", "# nms-ram-budget-mib", "# nms-gpu-slot"];
  let mut values=std::collections::HashMap::<String,(usize,String)>::new();let mut lines:Vec<String>=text.split_inclusive('\n').map(str::to_owned).collect();
  let mut found=0;let mut inside=false;let mut end=lines.len();
  for (index,raw) in lines.iter().enumerate(){let trimmed=raw.trim();if let Some(section)=trimmed.strip_prefix('[').and_then(|v|v.strip_suffix(']')) {if inside{end=index;}inside=section.eq_ignore_ascii_case(id);if inside{found+=1;end=lines.len();}continue}
-  if !inside || (trimmed.starts_with(['#',';']) && !trimmed.starts_with("# nms-ram-budget-mib")) {continue}if let Some((key,val))=trimmed.split_once('='){let key=key.trim().to_ascii_lowercase();let key=match key.as_str(){"temperature"=>"temp".to_owned(),"predict"=>"n-predict".to_owned(),"gpu-layers"=>"n-gpu-layers".to_owned(),_=>key};if names.contains(&key.as_str()) {let value=if key=="mmproj"{val.trim()}else{val.split(['#',';']).next().unwrap_or("").trim()};if values.insert(key,(index,value.to_owned())).is_some(){return Err("Profileinstellung ist mehrfach definiert.".into())}}}
+  if !inside || (trimmed.starts_with(['#',';']) && !trimmed.starts_with("# nms-ram-budget-mib") && !trimmed.starts_with("# nms-gpu-slot")) {continue}if let Some((key,val))=trimmed.split_once('='){let key=key.trim().to_ascii_lowercase();let key=match key.as_str(){"temperature"=>"temp".to_owned(),"predict"=>"n-predict".to_owned(),"gpu-layers"=>"n-gpu-layers".to_owned(),_=>key};if names.contains(&key.as_str()) {let value=if key=="mmproj"{val.trim()}else{val.split(['#',';']).next().unwrap_or("").trim()};if values.insert(key,(index,value.to_owned())).is_some(){return Err("Profileinstellung ist mehrfach definiert.".into())}}}
  }
  if found!=1{return Err("Modellprofil wurde nicht eindeutig in der Konfiguration gefunden.".into())}
  let get=|key:&str|values.get(key).map(|x|x.1.clone());
  let actual=ProfileSettings{
   context:get("ctx-size").ok_or("Kontextgröße im Profil nicht gesetzt.")?.parse().map_err(|_|"Kontextgröße im Profil ist ungültig.")?,
   gpu_layers:get("n-gpu-layers").ok_or("GPU-Schichten im Profil nicht gesetzt.")?,
+  gpu_slot:read_optional(get("# nms-gpu-slot"), "GPU-Zuordnung im Profil ist ungültig.")?,
   temperature:get("temp").map(|v|v.parse::<f64>().map_err(|_|"Temperatur im Profil ist ungültig.")).transpose()?,
   max_tokens:get("n-predict").map(|v|v.parse::<i32>().map_err(|_|"Antwortlimit im Profil ist ungültig.")).transpose()?,
   reasoning:get("reasoning"),flash_attention:get("flash-attn"),projector:get("mmproj"),
@@ -150,6 +155,9 @@ fn edit_settings(text:&str,id:&str,change:Option<&ProfileSettings>)->Result<(Pro
   if s.load_mode != actual.load_mode {
       desired.push(("load-mode", s.load_mode.clone()));
   }
+  if s.gpu_slot != actual.gpu_slot {
+      desired.push(("# nms-gpu-slot", s.gpu_slot.map(|v| v.to_string())));
+  }
   if s.ram_budget_mib != actual.ram_budget_mib {
       desired.push(("# nms-ram-budget-mib", s.ram_budget_mib.map(|v| v.to_string())));
   }
@@ -191,7 +199,8 @@ pub async fn set_profile_settings(server_root:String,id:String,model_root:String
       && settings.cache_type_v.as_deref().is_none_or(|s| options["cacheTypeV"].as_str() == Some(s));
   let reason_ok=settings.reasoning.as_deref().is_none_or(|x|v["configuredReasoning"].as_str()==Some(x));let flash_ok=settings.flash_attention.as_deref().is_none_or(|x|v["configuredFlash"].as_str()==Some(x));
   let proj_ok=settings.projector.as_ref().is_none_or(|x|v["configuredProjector"].as_str().is_some_and(|p|p.replace('\\',"/").eq_ignore_ascii_case(&x.replace('\\',"/"))));
-  v["id"]==id&&v["configuredContext"]==settings.context&&v["gpuLayers"]==settings.gpu_layers&&temp_ok&&tokens_ok&&reason_ok&&flash_ok&&proj_ok&&sampling_ok&&cache_ok&&memory_ok
+  let gpu_ok = settings.gpu_slot.is_none_or(|slot| !crate::gpu_runtime::read(Path::new(&server_root)).is_ok_and(|g| g.dual()) || v["gpuSlot"].as_u64()==Some(u64::from(slot)));
+  gpu_ok&&v["id"]==id&&v["configuredContext"]==settings.context&&v["gpuLayers"]==settings.gpu_layers&&temp_ok&&tokens_ok&&reason_ok&&flash_ok&&proj_ok&&sampling_ok&&cache_ok&&memory_ok
  })){return Ok("Modelleinstellungen gespeichert. Der Server wurde neu gestartet.".into())}}tokio::time::sleep(Duration::from_secs(1)).await;}
  let root=server_root.clone();let path=file.clone();let restored=tauri::async_runtime::spawn_blocking(move||launcher(&root,"stop").and_then(|_|fs::write(&path,old).map_err(|_|"Rückschreiben fehlgeschlagen.".to_owned())).and_then(|_|launcher(&root,"start"))).await;
  Err(format!("Neue Einstellungen konnten nicht über die API bestätigt werden. Wiederherstellung: {}",if matches!(restored,Ok(Ok(()))){"erfolgreich"}else{"fehlgeschlagen; Sicherung prüfen"}))

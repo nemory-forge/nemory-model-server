@@ -10,7 +10,7 @@ async fn run_update_clock(mut notify: impl FnMut()) {
     }
 }
 
-pub struct NativeState{root:Mutex<String>,error:Mutex<Option<String>>,quitting:AtomicBool,pending_stop:AtomicBool,autostart:bool}
+pub struct NativeState{root:Mutex<String>,error:Mutex<Option<String>>,quitting:AtomicBool,pending_stop:AtomicBool,autostart:bool,development_paths:bool,development_model_root:Option<String>}
 fn show(app:&tauri::AppHandle){if let Some(w)=app.get_webview_window("main"){let _=w.show();let _=w.unminimize();let _=w.set_focus();}}
 fn root(app:&tauri::AppHandle)->String{app.state::<NativeState>().root.lock().map(|r|r.clone()).unwrap_or_default()}
 fn report_error(app:&tauri::AppHandle,error:String){if let Ok(mut value)=app.state::<NativeState>().error.lock(){*value=Some(error)}show(app)}
@@ -23,7 +23,11 @@ pub fn take_tray_error(app:tauri::AppHandle)->Option<String>{app.state::<NativeS
 #[tauri::command]
 pub fn take_tray_stop(app:tauri::AppHandle)->bool{app.state::<NativeState>().pending_stop.swap(false,Ordering::SeqCst)}
 #[tauri::command]
-pub fn get_launch_context(app:tauri::AppHandle)->serde_json::Value{serde_json::json!({"serverRoot":root(&app),"autostart":app.state::<NativeState>().autostart})}
+pub fn get_launch_context(app:tauri::AppHandle)->serde_json::Value{
+ let state=app.state::<NativeState>();
+ serde_json::json!({"serverRoot":root(&app),"autostart":state.autostart,
+  "developmentPaths":state.development_paths,"developmentModelRoot":state.development_model_root})
+}
 
 #[tauri::command]
 pub async fn set_tray_language(app: tauri::AppHandle, language: String) -> Result<(), String> {
@@ -52,9 +56,15 @@ struct TrayLabels {
 pub fn setup(app:&mut tauri::App)->Result<(),Box<dyn std::error::Error>>{
  let args:Vec<String>=std::env::args().collect();let autostart=args.iter().any(|a|a=="--autostart");
  let has_packaged_runtime=app.path().resource_dir().ok().is_some_and(|p|p.join("nms-installed.marker").is_file()||p.join("runtime-payload").exists());
- let initial_root=args.iter().find_map(|v|crate::preferences::decode_root_arg(v)).unwrap_or_else(||if has_packaged_runtime{String::new()}else{r"D:\AI\Server".to_owned()});
+ let explicit_root=args.iter().find_map(|v|crate::preferences::decode_root_arg(v));
+ let development_paths=!has_packaged_runtime && explicit_root.is_some();
+ let development_model_root=if development_paths {
+  args.iter().filter_map(|v|v.strip_prefix("--model-root-hex="))
+   .find_map(|value|crate::preferences::decode_root_arg(&format!("--server-root-hex={value}")))
+ } else { None };
+ let initial_root=explicit_root.unwrap_or_else(||if has_packaged_runtime{String::new()}else{r"D:\AI\Server".to_owned()});
  let prefs=crate::preferences::read_preferences(&initial_root).unwrap_or_default();
- app.manage(NativeState{root:Mutex::new(initial_root.clone()),error:Mutex::new(None),quitting:AtomicBool::new(false),pending_stop:AtomicBool::new(false),autostart});
+ app.manage(NativeState{root:Mutex::new(initial_root.clone()),error:Mutex::new(None),quitting:AtomicBool::new(false),pending_stop:AtomicBool::new(false),autostart,development_paths,development_model_root});
  let open=MenuItem::with_id(app,"open","Nemory Model Server öffnen",true,None::<&str>)?;
  let status=MenuItem::with_id(app,"status","Serverstatus wird geprüft …",false,None::<&str>)?;
  let start=MenuItem::with_id(app,"start","Server starten",true,None::<&str>)?;

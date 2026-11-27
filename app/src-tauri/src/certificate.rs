@@ -1,6 +1,94 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{fs, io::ErrorKind, net::Ipv4Addr, os::windows::fs::MetadataExt, path::{Path, PathBuf}};
+
+pub(crate) struct CertificateRenewal {
+    security: PathBuf,
+    stage: PathBuf,
+    installed: [bool; 2],
+    keep_backup: bool,
+}
+
+impl CertificateRenewal {
+    const FILES: [&'static str; 2] = ["server-cert.pem", "server-key.pem"];
+
+    pub(crate) fn prepare(root: &Path, ip: Ipv4Addr) -> Result<Self, String> {
+        let security = root.join("security");
+        let folder = fs::symlink_metadata(&security)
+            .map_err(|_| "Sicherheitsverzeichnis nicht zugänglich.")?;
+        if !folder.is_dir() || folder.file_attributes() & 0x400 != 0 {
+            return Err("Sicherheitsverzeichnis nicht zugänglich.".into());
+        }
+        for name in Self::FILES {
+            match fs::symlink_metadata(security.join(name)) {
+                Ok(info) if info.is_file() && info.file_attributes() & 0x400 == 0 => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                _ => return Err("Vorhandene Zertifikatsdateien sind nicht zugänglich.".into()),
+            }
+        }
+        let token = getrandom::u64().map_err(|_| "Zertifikat konnte nicht vorbereitet werden.")?;
+        let stage = security.join(format!(".nms-cert-{token:016x}"));
+        fs::create_dir(&stage).map_err(|_| "Zertifikat konnte nicht vorbereitet werden.")?;
+        let result = Self { security, stage, installed: [false; 2], keep_backup: false };
+        crate::provisioning::private_directory(&result.stage)?;
+        let (cert, key) = crate::provisioning::generate_certificate(ip)?;
+        fs::write(result.stage.join(Self::FILES[0]), cert)
+            .and_then(|_| fs::write(result.stage.join(Self::FILES[1]), key))
+            .map_err(|_| "Zertifikat konnte nicht vorbereitet werden.")?;
+        Ok(result)
+    }
+
+    fn backup(&self, name: &str) -> PathBuf {
+        self.stage.join(format!("{name}.previous"))
+    }
+
+    pub(crate) fn install(&mut self) -> Result<(), String> {
+        for (index, name) in Self::FILES.into_iter().enumerate() {
+            let target = self.security.join(name);
+            match fs::rename(&target, self.backup(name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(_) => return Err("Vorhandene Zertifikatsdateien konnten nicht gesichert werden.".into()),
+            }
+            fs::rename(self.stage.join(name), target)
+                .map_err(|_| "Das neue Zertifikat konnte nicht übernommen werden.".to_string())?;
+            self.installed[index] = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore(&mut self) -> Result<(), String> {
+        let mut failed = false;
+        for (index, name) in Self::FILES.into_iter().enumerate() {
+            let target = self.security.join(name);
+            let backup = self.backup(name);
+            let restored = match fs::rename(&backup, &target) {
+                Err(error) if error.kind() == ErrorKind::NotFound && self.installed[index] => {
+                    fs::remove_file(target)
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                outcome => outcome,
+            };
+            failed |= restored.is_err();
+        }
+        self.keep_backup = failed;
+        if failed { return Err("Die vorherigen Zertifikatsdateien konnten nicht wiederhergestellt werden.".into()); }
+        Ok(())
+    }
+}
+
+impl Drop for CertificateRenewal {
+    fn drop(&mut self) {
+        if self.keep_backup {
+            return;
+        }
+        for name in Self::FILES {
+            let _ = fs::remove_file(self.stage.join(name));
+            let _ = fs::remove_file(self.backup(name));
+        }
+        let _ = fs::remove_dir(&self.stage);
+    }
+}
 
 fn public_certificate(root: &str) -> Result<(Vec<u8>, String), String> {
     let pem = fs::read(Path::new(root).join("security/server-cert.pem"))
@@ -53,6 +141,40 @@ use std::os::windows::ffi::OsStringExt;
 
 #[cfg(test)] mod tests{
  use super::*;
+    #[test]
+    fn prepares_public_certificate_and_restores_the_pair_after_a_partial_install() {
+        let root = std::env::temp_dir().join(format!("nms-cert-renewal-test-{}",
+            getrandom::u64().unwrap()));
+        let security = root.join("security");
+        fs::create_dir_all(&security).unwrap();
+        let cert = security.join("server-cert.pem");
+        let key = security.join("server-key.pem");
+        fs::write(&cert, "old certificate").unwrap();
+        fs::write(&key, "old key").unwrap();
+
+        let ip = "192.0.2.23".parse().unwrap();
+        let mut renewal = CertificateRenewal::prepare(&root, ip).unwrap();
+        fs::remove_file(renewal.stage.join("server-key.pem")).unwrap();
+        assert!(renewal.install().is_err());
+        renewal.restore().unwrap();
+        assert_eq!(fs::read_to_string(&cert).unwrap(), "old certificate");
+        assert_eq!(fs::read_to_string(&key).unwrap(), "old key");
+        drop(renewal);
+
+        fs::remove_file(&cert).unwrap();
+        fs::remove_file(&key).unwrap();
+        let mut renewal = CertificateRenewal::prepare(&root, ip).unwrap();
+        renewal.install().unwrap();
+        assert!(public_certificate(root.to_str().unwrap()).is_ok());
+        assert!(fs::read_to_string(&key).unwrap().contains("PRIVATE KEY"));
+        drop(renewal);
+        assert_eq!(fs::read_dir(&security).unwrap().count(), 2);
+        fs::remove_file(cert).unwrap();
+        fs::remove_file(key).unwrap();
+        fs::remove_dir(security).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
  #[test] fn exports_only_public_certificate_and_protects_security_directory(){
   let root=std::env::temp_dir().join(format!("nms-cert-{}",std::process::id()));let sec=root.join("security");fs::create_dir_all(&sec).unwrap();
   let original=include_bytes!("../tests/fixtures/test-public-certificate.pem").to_vec();fs::write(sec.join("server-cert.pem"),&original).unwrap();

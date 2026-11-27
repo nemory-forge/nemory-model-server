@@ -105,3 +105,78 @@ test('gateway records a loaded model while no application UI is running',{skip:!
   fs.rmdirSync(root);
  }
 });
+
+test('routes two GPUs behind one protected API and preserves each model ID and stream',async()=>{
+  const {multiGpuHandler}=require('./gateway.cjs');
+  const calls=[];
+  function backend(id) {
+    return http.createServer(async (req,res)=>{
+      const url=new URL(req.url,'http://localhost');
+      if(url.pathname==='/v1/models')return res.end(JSON.stringify({object:'list',data:[{id,status:{value:'loaded'}}]}));
+      if(url.pathname==='/health')return res.end('{"status":"ok"}');
+      if(url.pathname==='/props')return res.end(JSON.stringify({model:id,autoload:url.searchParams.get('autoload')}));
+      let body='';
+      for await (const chunk of req)body+=chunk;
+      calls.push({id,method:req.method,path:url.pathname,model:JSON.parse(body).model});
+      if(JSON.parse(body).stream){
+        res.writeHead(200,{'content-type':'text/event-stream'});
+        res.write('data: '+JSON.stringify({model:id,usage:{prompt_tokens:7,completion_tokens:3}})+'\n\n');
+        await delay(60);
+        return res.end('data: [DONE]\n\n');
+      }
+      res.end(JSON.stringify({model:id,usage:{prompt_tokens:9,completion_tokens:5}}));
+    });
+  }
+  const servers=[backend('chat-nvidia'),backend('chat-amd')];
+  const clients=await Promise.all(servers.map(listen));
+  const workers=clients.map((port,index)=>({port,slot:index+1,device:['CUDA0','Vulkan1'][index]}));
+  const events=[];
+  const gateway=http.createServer(await multiGpuHandler(workers,{
+    emit:event=>events.push(event),
+    keys:()=>['fixture'],headers:()=>({authorization:'Bearer fixture'}),info:{},
+    fetchJson:require('./gpu-runtime.cjs').jsonRequest,
+  }));
+  const port=await listen(gateway);
+  function api(path, body, allowed=true) {
+    return fetch('http://127.0.0.1:'+port+path,{
+      ...(body ? {method:'POST',body:JSON.stringify(body)} : {}),
+      headers:{'content-type':'application/json',...(allowed?{authorization:'Bearer fixture'}:{})},
+    });
+  }
+  try {
+    assert.equal((await api('/v1/models',null,false)).status,401);
+    const models=(await (await api('/v1/models')).json()).data;
+    assert.deepEqual(models.map(v=>[v.id,v.nmsGpuSlot]),[['chat-nvidia',1],['chat-amd',2]]);
+    assert.equal((await api('/v1/chat/completions',{model:'missing'})).status,404);
+    assert.equal((await api('/v1/chat/completions',{messages:[]})).status,400);
+    assert.deepEqual(await (await api('/props?model=chat-amd&autoload=false')).json(),{model:'chat-amd',autoload:'false'});
+    const [amd,nvidia]=await Promise.all([
+      api('/v1/chat/completions',{model:'chat-amd',stream:true}),
+      api('/v1/chat/completions',{model:'chat-nvidia'}),
+    ]);
+    assert.equal(await amd.text(),'data: {"model":"chat-amd","usage":{"prompt_tokens":7,"completion_tokens":3}}\n\ndata: [DONE]\n\n');
+    assert.equal((await nvidia.json()).model,'chat-nvidia');
+    assert.deepEqual(events.filter(event=>event.state==='finished')
+      .map(({model,gpuSlot,gpuDevice,inputTokens,outputTokens})=>[model,gpuSlot,gpuDevice,inputTokens,outputTokens]).sort(),
+      [['chat-amd',2,'Vulkan1',7,3],['chat-nvidia',1,'CUDA0',9,5]]);
+    await (await api('/models/unload',{model:'chat-amd'})).text();
+    assert.deepEqual(calls.map(c=>[c.id,c.model]).sort(),[['chat-amd','chat-amd'],['chat-amd','chat-amd'],['chat-nvidia','chat-nvidia']]);
+  } finally {
+    await close(gateway);
+    await Promise.all(servers.map(close));
+  }
+});
+
+test('splits profiles across the selected devices without overriding the device assignment',()=>{
+  const {splitPresets}=require('./gpu-runtime.cjs');
+  const text='version = 1\n[*]\njinja = true\n[first]\nmodel = A.gguf\n[second]\nmodel = B.gguf\n# nms-gpu-slot = 2\ndevice = CUDA0\n';
+  const dual=splitPresets(text,2);
+  assert.equal(dual.assignments.get('second'),2);
+  assert.match(dual.parts[0],/\[first\]/);
+  assert.doesNotMatch(dual.parts[0],/\[second\]/);
+  assert.match(dual.parts[1],/\[second\]/);
+  assert.match(dual.parts[1],/\[\*\]\njinja = true/);
+  assert.doesNotMatch(dual.parts[1],/device\s*=/);
+  assert.equal(splitPresets(text,1).assignments.get('second'),1);
+  assert.throws(()=>splitPresets(text+'\n[First]\n',2),/doppelt/);
+});

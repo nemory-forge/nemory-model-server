@@ -39,6 +39,8 @@ pub mod self_installer_wizard;
 mod ownership;
 mod provisioning;
 mod runtime_updates;
+mod gpu_runtime;
+mod gpu_monitor;
 mod app_updates;
 #[cfg(feature="local-update-test")]
 pub fn test_app_update(version:String)->Result<(),String>{app_updates::test_install(version)}
@@ -151,7 +153,7 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|x| x.get("apiKeyEnabled").and_then(Value::as_bool));
     let ownership=ownership::check(server_root.clone()).await?;
-    if !ownership.router||ownership.conflict.is_some(){return Ok(json!({"http":false,"https":false,"routerAvailable":false,"runtimeMissing":!root.join("bin/llama-server.exe").is_file(),"apiKeyEnabled":access,"apiAvailable":false,"keyExists":root.join("security/api-key.txt").is_file(),"info":null,"profiles":[],"portConflict":ownership.conflict}))}
+    if !ownership.router||ownership.conflict.is_some(){return Ok(json!({"http":false,"https":false,"routerAvailable":false,"runtimeMissing":gpu_runtime::runtime_missing(root)?,"apiKeyEnabled":access,"apiAvailable":false,"keyExists":root.join("security/api-key.txt").is_file(),"info":null,"profiles":[],"portConflict":ownership.conflict}))}
     let auth = key(&server_root);
     let c = client()?;
     let net=network_control::read(&server_root)?;
@@ -197,7 +199,7 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
                     })
                 }
             } else {None};
-            profiles.push(json!({"id": id, "state":state,"path":model_path,"size":bytes,
+            profiles.push(json!({"id": id, "state":state,"path":model_path,"size":bytes,"gpuSlot":m.get("nmsGpuSlot"),
               "configuredContext":get_arg("--ctx-size").and_then(|n|n.parse::<u64>().ok()),"gpuLayers":get_arg("--n-gpu-layers"),"configuredTemperature":get_arg("--temp").or_else(||get_arg("--temperature")),"configuredMaxTokens":get_arg("--n-predict").or_else(||get_arg("--predict")),"configuredReasoning":get_arg("--reasoning"),"configuredFlash":get_arg("--flash-attn"),"configuredProjector":get_arg("--mmproj"),
               "configuredOptions": {
                 "topP": get_arg("--top-p"), "topK": get_arg("--top-k"), "minP": get_arg("--min-p"),
@@ -234,6 +236,11 @@ async fn server_action(server_root: String, action: String) -> Result<String, St
     }
     Err(if action=="start" {"Starter beendet, aber HTTP, HTTPS oder Modell-API sind nicht vollständig erreichbar. Bitte Serverlogs und Zugang prüfen."} else {"Der Starter wurde ausgeführt, aber mindestens ein Endpunkt antwortet noch. Bitte Portbelegung prüfen."}.into())
 }
+fn memory_admission_message(error: &Value) -> Option<&str> {
+    if error.pointer("/error/type")?.as_str()? != "memory_admission" { return None; }
+    error.pointer("/error/message")?.as_str().filter(|message| !message.is_empty())
+}
+
 #[tauri::command]
 async fn model_action(server_root: String, model: String, action: String) -> Result<String, String> {
     let _guard=OperationGuard::acquire()?;
@@ -241,6 +248,7 @@ async fn model_action(server_root: String, model: String, action: String) -> Res
     ownership::require_router(&server_root).await?;
     let c=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(120)).build().map_err(|e|e.to_string())?;let token=key(&server_root);
     let port=network_control::read(&server_root)?.as_ref().map(|n|n.internal_port).unwrap_or(11111);let base=format!("http://127.0.0.1:{port}");
+    let dual_gpu = gpu_runtime::read(Path::new(&server_root))?.dual();
     if action=="load" {
       let mut ready=false;
       for _ in 0..120 {
@@ -252,16 +260,23 @@ async fn model_action(server_root: String, model: String, action: String) -> Res
           network_control::check_model_memory(&server_root, &model).await?;
           let mut wake=c.post(format!("{base}/tokenize")).json(&json!({"model":model,"content":"","add_special":false}));if let Some(k)=&token{wake=wake.bearer_auth(k)}
           let response=wake.send().await.map_err(|_|"Modell konnte nicht aufgeweckt werden.")?;
-          if !response.status().is_success(){return Err(format!("Modell konnte nicht aufgeweckt werden (HTTP {}).",response.status()))}
+          if !response.status().is_success(){
+            let status=response.status();
+            let error=response.json::<Value>().await.unwrap_or(Value::Null);
+            if let Some(message)=memory_admission_message(&error){return Err(message.into())}
+            return Err(format!("Modell konnte nicht aufgeweckt werden (HTTP {status})."));
+          }
           return Ok("Modell wird aus dem Ruhezustand geladen.".into());
         }
-        if list.iter().any(|m|matches!(m.pointer("/status/value").and_then(Value::as_str),Some("loading"|"unloading"))) {tokio::time::sleep(Duration::from_millis(500)).await;continue;}
-        if let Some(current)=list.iter().find(|m|m.pointer("/status/value").and_then(Value::as_str)==Some("loaded")) {
+        let same_gpu = |m: &&Value| m.get("nmsGpuSlot") == requested.get("nmsGpuSlot");
+        if list.iter().filter(same_gpu).any(|m|matches!(m.pointer("/status/value").and_then(Value::as_str),Some("loading"|"unloading"))) {tokio::time::sleep(Duration::from_millis(500)).await;continue;}
+        if let Some(current)=list.iter().filter(same_gpu).find(|m|m.pointer("/status/value").and_then(Value::as_str)==Some("loaded")) {
           let current_id=current["id"].as_str().ok_or("Aktuelles Profil unbekannt.")?;
           let mut slots_url=reqwest::Url::parse(&format!("{base}/slots")).map_err(|_|"Ungültige Serveradresse.")?;slots_url.query_pairs_mut().append_pair("model",current_id).append_pair("autoload","false");
           let slots=match get_json(&c,slots_url.as_str(),&token).await {Ok(v)=>v,Err(_)=>{tokio::time::sleep(Duration::from_millis(500)).await;continue;}};
           let slots=slots.as_array().ok_or("Der Belegungsstatus des aktuellen Modells ist unbekannt.")?;
           if slots.iter().any(|s|s.get("is_processing").and_then(Value::as_bool)!=Some(false)){return Err("Das aktuelle Modell bearbeitet gerade eine Anfrage. Bitte nach deren Abschluss erneut wechseln.".into());}
+          if dual_gpu {ready=true;break;}
           let mut unload=c.post(format!("{base}/models/unload")).json(&json!({"model":current_id}));if let Some(k)=&token{unload=unload.bearer_auth(k)}
           let response=unload.send().await.map_err(|e|e.to_string())?;if !response.status().is_success(){return Err(format!("Aktuelles Profil konnte nicht entladen werden (HTTP {}).",response.status()))}
           tokio::time::sleep(Duration::from_millis(300)).await;continue;
@@ -273,7 +288,14 @@ async fn model_action(server_root: String, model: String, action: String) -> Res
     if action=="load" { network_control::check_model_memory(&server_root, &model).await?; }
     let mut request=c.post(format!("{base}/models/{action}")).json(&json!({"model":model}));if let Some(k)=token{request=request.bearer_auth(k)}
     let result=request.send().await.map_err(|e|e.to_string())?;
-    if !result.status().is_success(){let status=result.status();let message=result.json::<Value>().await.ok().and_then(|v|v.pointer("/error/message").and_then(Value::as_str).map(str::to_owned)).unwrap_or_default();if message.contains("model limit reached"){return Err("Ein Modell lädt noch oder ist belegt. Bitte warten und erneut versuchen.".into())}return Err(format!("Server meldet HTTP {status}"));}
+    if !result.status().is_success(){
+      let status=result.status();
+      let error=result.json::<Value>().await.unwrap_or(Value::Null);
+      let message=error.pointer("/error/message").and_then(Value::as_str).unwrap_or_default();
+      if let Some(message)=memory_admission_message(&error){return Err(message.into())}
+      if message.contains("model limit reached"){return Err("Ein Modell lädt noch oder ist belegt. Bitte warten und erneut versuchen.".into())}
+      return Err(format!("Server meldet HTTP {status}"));
+    }
     Ok("Anfrage angenommen".into())
 }
 fn key_path(root: &str) -> std::path::PathBuf { Path::new(root).join("security/api-key.txt") }
@@ -348,8 +370,24 @@ async fn network_diagnostics() -> Result<Value,String> {
 }
 #[tauri::command]
 fn server_activity(server_root: String) -> Result<Vec<String>, String> {
-    let path = Path::new(&server_root).join("logs/router-error.log");
-    let mut f=fs::File::open(path).map_err(|e|e.to_string())?;
+    let logs = Path::new(&server_root).join("logs");
+    let gpu = gpu_runtime::read(Path::new(&server_root))?;
+    if gpu.managed() {
+        let mut events = Vec::new();
+        for slot in 1..=if gpu.dual() { 2 } else { 1 } {
+            for stream in ["error", "out"] {
+                let Ok(mut file)=fs::File::open(logs.join(format!("router-gpu-{slot}-{stream}.log"))) else {continue};
+                let length=file.metadata().map_err(|e|e.to_string())?.len();
+                file.seek(SeekFrom::Start(length.saturating_sub(131072))).map_err(|e|e.to_string())?;
+                let mut bytes=Vec::new();file.read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+                events.extend(String::from_utf8_lossy(&bytes).lines().filter_map(model_log_event)
+                    .map(|message|format!("GPU {slot} · {message}")));
+            }
+        }
+        if events.len()>50 { events.drain(..events.len()-50); }
+        return Ok(events);
+    }
+    let mut f=fs::File::open(logs.join("router-error.log")).map_err(|e|e.to_string())?;
     let length=f.metadata().map_err(|e|e.to_string())?.len();
     f.seek(SeekFrom::Start(length.saturating_sub(131072))).map_err(|e|e.to_string())?;
     let mut buf=Vec::new(); f.read_to_end(&mut buf).map_err(|e|e.to_string())?;
@@ -412,7 +450,9 @@ fn api_activity(server_root:String)->Result<Vec<Value>,String>{
         if time.len()!=24||!time.ends_with('Z')||!time.is_ascii()||!matches!(endpoint,"/v1/chat/completions"|"/v1/completions"|"/completion"|"/v1/embeddings")||!matches!(state,"started"|"finished"|"aborted")||!matches!(protocol,"HTTP"|"HTTPS")||!(100..=599).contains(&status){continue}
         let model=v["model"].as_str().filter(|s|!s.is_empty()&&s.len()<=160&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._/-".contains(&b)));
         let input=v["inputTokens"].as_u64();let output=v["outputTokens"].as_u64();
-        result.push(json!({"time":time,"endpoint":endpoint,"state":state,"protocol":protocol,"status":status,"durationMs":duration,"model":model,"inputTokens":input,"outputTokens":output}));
+        let gpu_slot=v["gpuSlot"].as_u64().filter(|s| matches!(s,1|2));
+        let gpu_device=v["gpuDevice"].as_str().filter(|s| s.len()<=32 && crate::gpu_runtime::device_id_is_valid(s));
+        result.push(json!({"time":time,"endpoint":endpoint,"state":state,"protocol":protocol,"status":status,"durationMs":duration,"model":model,"inputTokens":input,"outputTokens":output,"gpuSlot":gpu_slot,"gpuDevice":gpu_device}));
     }
     if result.len()>50{result.drain(..result.len()-50);}Ok(result)
 }
@@ -479,7 +519,7 @@ pub fn run() {
         #[cfg(feature = "local-update-test")]
         let window=if let Some(args)=localization::test_browser_args(){window.additional_browser_args(&args)}else{window};
         window.build()?;}tray::setup(app)}).on_window_event(tray::on_window_event)
-      .invoke_handler(tauri::generate_handler![folder_picker::select_folder,provisioning::setup_options,provisioning::setup_new_instance,provisioning::record_install_locations,runtime_updates::check_runtime_update,runtime_updates::install_runtime_update,app_updates::check_app_update,app_updates::install_app_update,app_updates::confirm_app_update_restart,certificate::certificate_fingerprint,certificate::export_certificate,keys::list_api_keys,keys::change_api_key,model_lifecycle::get_model_lifecycle,model_lifecycle::set_model_lifecycle,startup_model::get_startup_model,startup_model::set_startup_model,server_snapshot,server_action,model_action,access_action,network_diagnostics,server_activity,api_activity,gpu_activity,search_huggingface,storage::model_storage,removal::prepare_model_removal,removal::remove_model,preferences::get_startup_preferences,preferences::set_startup_preferences,preferences::get_hf_token,preferences::save_hf_token,preferences::remove_hf_token,tray::set_tray_root,tray::set_tray_language,tray::take_tray_error,tray::take_tray_stop,tray::get_launch_context,network_control::get_network_settings,network_control::set_network_settings,network_control::ensure_firewall_rules,gguf_metadata::model_metadata,hub::hub_details,hub::start_download,package::start_package_download,package::package_status,package::pause_package,package::dismiss_package,hub::download_status,hub::pause_download,hub::cancel_download,hub::discard_download,hub::pending_downloads,hub::reconcile_auto_models,hub::scan_model_files,bulk_planner::preview_bulk_models,bulk_planner::add_bulk_models,profiles::create_download_profile,profiles::create_local_profile,profiles::add_local_model,profiles::get_profile_settings,profiles::set_profile_settings])
+      .invoke_handler(tauri::generate_handler![folder_picker::select_folder,provisioning::setup_options,provisioning::setup_new_instance,provisioning::record_install_locations,runtime_updates::check_runtime_update,runtime_updates::install_runtime_update,runtime_updates::install_vulkan_runtime,gpu_runtime::get_gpu_configuration,gpu_runtime::set_gpu_configuration,app_updates::check_app_update,app_updates::install_app_update,app_updates::confirm_app_update_restart,certificate::certificate_fingerprint,certificate::export_certificate,keys::list_api_keys,keys::change_api_key,model_lifecycle::get_model_lifecycle,model_lifecycle::set_model_lifecycle,startup_model::get_startup_model,startup_model::set_startup_model,server_snapshot,server_action,model_action,access_action,network_diagnostics,server_activity,api_activity,gpu_activity,gpu_monitor::gpu_adapters_activity,search_huggingface,storage::model_storage,removal::prepare_model_removal,removal::remove_model,preferences::get_startup_preferences,preferences::set_startup_preferences,preferences::get_hf_token,preferences::save_hf_token,preferences::remove_hf_token,tray::set_tray_root,tray::set_tray_language,tray::take_tray_error,tray::take_tray_stop,tray::get_launch_context,network_control::get_network_settings,network_control::set_network_settings,network_control::renew_network_certificate,network_control::ensure_firewall_rules,gguf_metadata::model_metadata,hub::hub_details,hub::start_download,package::start_package_download,package::package_status,package::pause_package,package::dismiss_package,hub::download_status,hub::pause_download,hub::cancel_download,hub::discard_download,hub::pending_downloads,hub::reconcile_auto_models,hub::scan_model_files,bulk_planner::preview_bulk_models,bulk_planner::add_bulk_models,profiles::create_download_profile,profiles::create_local_profile,profiles::add_local_model,profiles::get_profile_settings,profiles::set_profile_settings])
       .run(context).expect("error while running tauri application");
 }
 #[cfg(test)]

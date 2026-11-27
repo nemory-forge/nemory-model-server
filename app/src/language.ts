@@ -52,6 +52,8 @@ function explain(message: string): string | null {
   if (port) return "Port " + port[1] + " is in use by " + port[2] + " (PID " + port[3] + "), which belongs to another setup.";
   const setup = message.match(/^Ersteinrichtung fehlgeschlagen: (.*)\. Der neu angelegte Serverordner kann unvollständig sein: (.+)$/);
   if (setup) return "Initial setup failed: " + (explain(setup[1]) ?? setup[1]) + " The new server folder may be incomplete: " + setup[2];
+  const sharedRam = message.match(/^Zu wenig gemeinsamer RAM: geschätzt (\d+) MiB, frei (\d+) MiB, Windows-Reserve (\d+) MiB\.$/);
+  if (sharedRam) return "Not enough shared RAM. Estimated: " + sharedRam[1] + " MiB, free: " + sharedRam[2] + " MiB, Windows reserve: " + sharedRam[3] + " MiB.";
   const ramBudget = message.match(/^RAM-Budget überschritten: geschätzt (\d+) MiB, Budget (\d+) MiB\.$/);
   if (ramBudget) return "Estimated RAM use is " + ramBudget[1] + " MiB. The profile budget is " + ramBudget[2] + " MiB.";
   const availableRam = message.match(/^Zu wenig freier RAM: geschätzt (\d+) MiB, aktuell frei (\d+) MiB\.$/);

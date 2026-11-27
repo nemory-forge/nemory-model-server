@@ -6,7 +6,7 @@ const net = require('node:net');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { X509Certificate, timingSafeEqual } = require('node:crypto');
-const {readBudgets, checkBudget, MemoryAdmissionError} = require('./model-memory.cjs');
+const {readBudgets, readProfiles, checkBudget, estimateHost, MemoryAdmissionError} = require('./model-memory.cjs');
 const { startTracker, makeRecorder } = require('./model-tracker.cjs');
 
 function validate(c) {
@@ -17,7 +17,8 @@ function validate(c) {
   }
   if (new Set([c.httpPort,c.httpsPort,c.internalPort]).size !== 3) throw new Error('Die drei Ports müssen unterschiedlich sein.');
 }
-function handler(internalPort, emit = (event) => console.log('NMS_API ' + JSON.stringify(event))) {
+function handler(internalPort, emit = (event) => console.log('NMS_API ' + JSON.stringify(event)), worker) {
+  const gpuFields = worker ? {gpuSlot:worker.slot, gpuDevice:worker.device} : {};
   return (req,res,buffered) => {
     const endpoint = (req.url || '').split('?',1)[0];
     const tracked = req.method === 'POST' && ['/v1/chat/completions','/v1/completions','/completion','/v1/embeddings'].includes(endpoint);
@@ -38,7 +39,7 @@ function handler(internalPort, emit = (event) => console.log('NMS_API ' + JSON.s
       req.on('data',chunk=>{if(requestBody!==null){requestBody+=chunk.toString('utf8');if(requestBody.length>limit)requestBody=null;}});
       req.on('end',()=>{readModel(requestBody);requestBody=null;});
     }
-    const safeEmit = (state) => { if (!tracked) return; try {emit({time:new Date().toISOString(),endpoint,state,protocol:req.socket.encrypted?'HTTPS':'HTTP',status:res.statusCode,durationMs:Date.now()-started,...(model?{model}:{}),...(usage||{})});} catch (_) {} };
+    const safeEmit = (state) => { if (!tracked) return; try {emit({time:new Date().toISOString(),endpoint,state,protocol:req.socket.encrypted?'HTTPS':'HTTP',status:res.statusCode,durationMs:Date.now()-started,...(model?{model}:{}),...gpuFields,...(usage||{})});} catch (_) {} };
     if (tracked) safeEmit('started');
     res.once('finish',()=>safeEmit('finished'));
     res.once('close',()=>{if(!res.writableFinished)safeEmit('aborted');});
@@ -206,7 +207,232 @@ function withMemoryAdmission(proxy, {root, keys, models, check=checkBudget}) {
   };
 }
 
-async function startGateway(config, securityDir) {
+function workerAvailable(worker) {
+  return !worker.child || (worker.child.exitCode === null && worker.child.signalCode === null);
+}
+
+function isAllowed(req, keys) {
+  if (!keys.length) return true;
+  const actual = Buffer.from(String(req.headers.authorization || ''));
+  return keys.some(key => {
+    const expected = Buffer.from('Bearer ' + key);
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  });
+}
+
+function sendJson(res, status, data) {
+  if (res.destroyed || res.headersSent) return;
+  res.writeHead(status, {'content-type':'application/json; charset=utf-8'});
+  res.end(JSON.stringify(data));
+}
+
+class RoutedRequestError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function bufferModelRequest(req) {
+  const media=String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  const encoding=String(req.headers['content-encoding'] || 'identity').toLowerCase();
+  if ((media && !/^application\/(?:json|[^;]+\+json)$/.test(media)) || encoding !== 'identity') {
+    throw new RoutedRequestError(415, 'model_routing_requires_json', 'Die Modellanfrage muss als unkomprimiertes JSON gesendet werden.');
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req.iterator({destroyOnReturn:false})) {
+    size += chunk.length;
+    if (size > 64*1024*1024) {
+      req.resume();
+      throw new RoutedRequestError(413, 'request_too_large', 'Die Modellanfrage ist zu groß.');
+    }
+    chunks.push(chunk);
+  }
+  const bytes = Buffer.concat(chunks, size);
+  let model;
+  if (bytes.length) {
+    try {
+      const payload = JSON.parse(bytes);
+      if (typeof payload?.model === 'string') model = payload.model;
+    } catch (_) {
+      throw new RoutedRequestError(400, 'invalid_model_request', 'Die Modellanfrage enthält ungültiges JSON.');
+    }
+  }
+  return {bytes, model};
+}
+
+async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy = handler, emit, budget, reload,
+    sharedProfiles, check = checkBudget, estimate = estimateHost, freeRam, log = console.log}) {
+  let routes = new Map();
+  let reloadInFlight;
+  const pending = new Map();
+  let queue = Promise.resolve();
+  const list = async worker => {
+    if (!workerAvailable(worker)) throw Error('GPU-Instanz ist beendet.');
+    const response = await fetchJson(worker.port,'/v1/models',headers());
+    if (!Array.isArray(response.data)) throw Error('Modellliste ist ungültig.');
+    return response;
+  };
+  const handlers = new Map(workers.map(w => [w.slot, proxy(w.port,emit,w)]));
+  function updateRoutes(snapshots) {
+   const next = new Map();
+   workers.forEach((worker, i) => {
+    for (const model of snapshots[i].data) {
+      if (typeof model.id !== 'string' || !model.id) throw Error('Ungültige Modell-ID.');
+      for (const id of [model.id,...(Array.isArray(model.aliases) ? model.aliases : [])]) {
+        if (typeof id !== 'string') continue;
+        const previous = next.get(id);
+        if (previous && (previous.worker !== worker || previous.id !== model.id))
+          throw Error('Modell-ID oder Alias ist mehrfach vergeben: ' + id);
+        next.set(id, {worker, id:model.id});
+      }
+    }
+   });
+   routes=next;
+  }
+  updateRoutes(await Promise.all(workers.map(list)));
+
+  function exclusive(task) {
+    const result = queue.then(task);
+    queue = result.catch(() => {});
+    return result;
+  }
+
+  const state = (models, id) => models.find(model => model.id === id)?.status?.value;
+
+  function loadShared(worker, id, canceled = () => false) {
+    return exclusive(async () => {
+      if (canceled()) return false;
+      const all = await Promise.all(workers.map(list));
+      const current = state(all[worker.slot - 1].data, id);
+      if (current === 'loaded') return true;
+      if (!current) throw new RoutedRequestError(404, 'model_not_found', 'Die angefragte Modell-ID wurde nicht gefunden.');
+      if (all.some(result => result.data.some(model => ['loading','unloading'].includes(model.status?.value)))) {
+        throw new MemoryAdmissionError('shared_ram_busy', 'Ein Modell wird noch geladen oder entladen. Bitte erneut versuchen.');
+      }
+      const profile = sharedProfiles(worker).get(id.toLowerCase());
+      const amount = await check(worker.root, profile,
+        (root, item) => estimate(root,item,{bin:worker.bin,device:worker.device,shared:true}), freeRam, true);
+      if (canceled()) return false;
+
+      // Hold the shared reservation until the worker has finished loading.
+      // Tokenizing an empty string reaches the model and also wakes a sleeping
+      // worker. The original inference request is still forwarded unmodified.
+      log('NMS_RAM GPU ' + worker.slot + ' · ' + amount + ' MiB reserviert');
+      try {
+        await fetchJson(worker.port,'/tokenize',headers(),{model:id,content:'',add_special:false},0);
+      } catch (_) {
+        throw new MemoryAdmissionError('shared_ram_load_failed', 'Das Modell konnte nach der RAM-Prüfung nicht geladen werden. Bitte Serverlogs prüfen.');
+      } finally {
+        log('NMS_RAM GPU ' + worker.slot + ' · RAM-Prüfung für nächsten Ladevorgang frei');
+      }
+      return true;
+    });
+  }
+
+  function checkOnce(id, profile, worker) {
+    if (pending.has(id)) return pending.get(id);
+    const promise = exclusive(() => check(worker.root, profile, (root,p) => estimate(root,p,{bin:worker.bin,device:worker.device})));
+    const settled = promise.finally(() => pending.delete(id));
+    pending.set(id, settled);
+    return settled;
+  }
+
+  const routeRequest = (req,res) => {
+    (async () => {
+      if (!isAllowed(req, keys())) {
+        req.resume();
+        return sendJson(res,401,{error:{code:'invalid_api_key',message:'Ein gültiger API-Schlüssel ist erforderlich.'}});
+      }
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+      if (req.method === 'GET') {
+        if (url.pathname === '/v1/models' || url.pathname === '/models') {
+          if (url.searchParams.get('reload') === '1' && reload && !reloadInFlight) {
+            reloadInFlight=exclusive(()=>reload(updateRoutes)).finally(()=>{reloadInFlight=undefined});
+          }
+          if (reloadInFlight) await reloadInFlight;
+          const results = await Promise.all(workers.map(list));
+          return sendJson(res,200,{...results[0],
+            ...(Array.isArray(results[0].models) ? {models:results.flatMap(result => result.models || [])} : {}),
+            data:results.flatMap((result,i) => result.data.map(model => ({...model,nmsGpuSlot:workers[i].slot}))),
+          });
+        }
+        if (url.pathname === '/health') {
+          if (!workers.every(workerAvailable)) throw Error('GPU-Instanz ist beendet.');
+          await Promise.all(workers.map(worker=>fetchJson(worker.port,'/health',headers())));
+          return sendJson(res,200,{status:'ok'});
+        }
+        if (url.pathname === '/server-info.json') return sendJson(res,200,info);
+      }
+
+      let selected=url.searchParams.get('model');
+      let bytes;
+      if (req.method === 'POST') {
+        const input=await bufferModelRequest(req);
+        bytes=input.bytes;
+        selected=input.model || selected;
+      }
+      if (res.destroyed) return;
+      if (reloadInFlight) await reloadInFlight;
+      const route = selected ? routes.get(selected) : null;
+      if (selected && !route) throw new RoutedRequestError(404, 'model_not_found', 'Die angefragte Modell-ID wurde nicht gefunden.');
+      const usesModel = req.method === 'POST' || ['/props','/slots','/metrics'].includes(url.pathname);
+      if (usesModel && !route && workers.length > 1 && (req.method === 'POST' || url.pathname !== '/props'))
+        throw new RoutedRequestError(400, 'model_required', 'Bitte eine Modell-ID für den GPU-Betrieb angeben.');
+      const worker=route?.worker ?? workers[0];
+      if (!workerAvailable(worker)) throw Error('GPU-Instanz ist beendet.');
+      const modelPost = req.method === 'POST' && !['/models/unload','/props'].includes(url.pathname);
+      const canLoad = modelPost || (req.method === 'GET' && url.searchParams.has('model') && url.searchParams.get('autoload') !== 'false');
+      if (sharedProfiles && route && canLoad) {
+        const explicitLoad = req.method === 'POST' && url.pathname === '/models/load';
+        if (explicitLoad) {
+          if (await loadShared(worker,route.id,()=>res.destroyed)) sendJson(res,200,{success:true});
+          return;
+        }
+        const allowAutoload = url.searchParams.get('autoload') !== 'false';
+        const current = state((await list(worker)).data,route.id);
+        const needsLoad = current === 'sleeping' ? modelPost : current !== 'loaded' && allowAutoload;
+        if (needsLoad && !await loadShared(worker,route.id,()=>res.destroyed)) return;
+        // Prevent a request from starting an unchecked load if another request
+        // has switched away from this model in the meantime.
+        if (allowAutoload) {
+          url.searchParams.set('autoload','false');
+          req.url = url.pathname + url.search;
+        }
+      } else if (canLoad && budget) {
+        const rules = budget(worker);
+        if (rules.size) {
+          const models = (await list(worker)).data;
+          if (!route && models.length > 1) throw new RoutedRequestError(400,'model_required_for_memory_check','Bitte eine Modell-ID für die RAM-Prüfung angeben.');
+          const id = route?.id ?? models[0]?.id;
+          const profile=id && rules.get(id.toLowerCase());
+          const current=models.find(model=>model.id===id);
+          if (profile && !['loaded','loading'].includes(current?.status?.value)) await checkOnce(id,profile,worker);
+        }
+      }
+      if (!res.destroyed) handlers.get(worker.slot)(req,res,bytes);
+    })().catch(error => {
+      if (error instanceof RoutedRequestError) return sendJson(res,error.status,{error:{code:error.code,message:error.message}});
+      if (error instanceof MemoryAdmissionError) return sendJson(res,503,{
+        error:{type:'memory_admission',code:error.code,message:error.message}
+      });
+      sendJson(res,503,{error:{code:'gpu_backend_unavailable',message:'Eine Modellserver-Instanz ist nicht erreichbar.'}});
+    });
+  };
+  routeRequest.loadStartupProfiles = async () => {
+    if (!sharedProfiles) return;
+    for (const worker of workers) {
+      if (!worker.startupProfile) continue;
+      try { await loadShared(worker, worker.startupProfile); }
+      catch (error) { console.error('Startprofil für GPU ' + worker.slot + ' übersprungen: ' + error.message); }
+    }
+  };
+  return routeRequest;
+}
+
+async function startGateway(config, securityDir, customGuard) {
   validate(config);
   const options={key:fs.readFileSync(path.join(securityDir,'server-key.pem')),cert:fs.readFileSync(path.join(securityDir,'server-cert.pem')),minVersion:'TLSv1.2'};
   const cert=new X509Certificate(options.cert);
@@ -215,11 +441,17 @@ async function startGateway(config, securityDir) {
   const hosts=[];if(config.localEnabled) hosts.push('127.0.0.1'); if(config.lanEnabled && !hosts.includes(config.lanAddress))hosts.push(config.lanAddress);
   const servers=[];
   const root=path.dirname(securityDir);
-  const guard=withMemoryAdmission(handler(config.internalPort),{
+  const guard=customGuard || withMemoryAdmission(handler(config.internalPort),{
     root, keys:()=>routerKeys(path.join(root,'config'),securityDir),
     models:auth=>routerModels(config.internalPort,auth),
   });
   try {
+    if (customGuard) {
+      const control = http.createServer(guard);
+      control.requestTimeout=0;
+      servers.push(control);
+      await new Promise((resolve,reject)=>{control.once('error',reject);control.listen(config.internalPort,'127.0.0.1',()=>{control.removeListener('error',reject);resolve();});});
+    }
     for (const host of hosts) for(const protocol of ['http','https']) {
       const server=protocol==='http'?http.createServer(guard):https.createServer(options,guard);
       server.requestTimeout=0;server.headersTimeout=60000;
@@ -232,15 +464,64 @@ async function startGateway(config, securityDir) {
   } catch(err) {await Promise.all(servers.map(s=>new Promise(r=>s.close(()=>r()))));throw err;}
   return servers;
 }
-if(require.main===module) {
-  const configPath=process.argv[2],securityDir=process.argv[3];
-  (async()=>{const c=JSON.parse(fs.readFileSync(configPath,'utf8'));const servers=await startGateway(c,securityDir);
-    const configDir=path.dirname(configPath);let lastTrackerWarning=0;
-    const stopTracker=startTracker({port:c.internalPort,headers:()=>routerHeaders(configDir,securityDir),record:makeRecorder(configDir),onError:()=>{if(Date.now()-lastTrackerWarning>60000){lastTrackerWarning=Date.now();console.error('Modellstatus konnte nicht gespeichert werden.')}}});
-    const stopDiscovery=startDiscovery(c,servers);
-    if(!servers.length) setInterval(()=>{},3600000);
-    const stop=()=>{stopDiscovery();stopTracker();for(const s of servers)s.close();setTimeout(()=>process.exit(0),1000).unref();if(!servers.length)process.exit(0);};
-    process.on('SIGINT',stop);process.on('SIGTERM',stop);
+if (require.main===module) {
+  const configPath=process.argv[2], securityDir=process.argv[3], managed=process.argv[4]==='--gpu-supervisor';
+  (async()=>{
+    const config=JSON.parse(fs.readFileSync(configPath,'utf8'));
+    const configDir=path.dirname(configPath);
+    const root=path.dirname(configDir);
+    const headers=()=>routerHeaders(configDir,securityDir);
+    const keys=()=>routerKeys(configDir,securityDir);
+    const remember=makeRecorder(configDir);
+    const gpu=managed ? require('./gpu-runtime.cjs') : null;
+    let workers=[], servers=[], trackers=[], stopDiscovery=()=>{}, stopWatching=()=>{};
+    let stopping=false, lastTrackerWarning=0;
+    const stop=async()=>{
+      if (stopping) return;
+      stopping=true;
+      stopWatching();
+      stopDiscovery();
+      trackers.forEach(stopTracker=>stopTracker());
+      for (const server of servers) server.close();
+      if (gpu) await gpu.stopWorkers(workers,headers);
+      process.exit(0);
+    };
+    try {
+      let customGuard;
+      if (gpu) {
+        validate(config);
+        const settings=gpu.readConfig(root);
+        if (!settings.workers.length) throw Error('Keine GPU für den Modellserver ausgewählt.');
+        workers=await gpu.startWorkers(root,config,settings,headers,keys().length>0);
+        workers.forEach(worker=>{worker.root=root});
+        const info={name:'Nemory Model Server',software:'llama.cpp llama-server',build:workers.map(w=>w.build).join(' / '),
+          platform:'Windows x64',api_base:'/v1',api_key_required:keys().length>0,
+          gpus:workers.map(({slot,device,name,backend,build})=>({slot,device,name,backend,build}))};
+        customGuard=await multiGpuHandler(workers,{keys,headers,info,fetchJson:gpu.jsonRequest,budget:w=>readBudgets(w.presetPath),
+          sharedProfiles:workers.length===2 ? worker=>readProfiles(worker.presetPath) : undefined,
+          reload:update=>gpu.reloadWorkers(root,workers,headers,update)});
+      }
+      servers=await startGateway(config,securityDir,customGuard);
+      const trackedWorkers=managed ? workers : [{port:config.internalPort}];
+      trackers=trackedWorkers.map(({port,slot})=>{
+        const rememberSlot=slot ? makeRecorder(configDir,'last-model-gpu-'+slot+'.json') : null;
+        return startTracker({port,headers,record:id=>{remember(id);rememberSlot?.(id)},onError:()=>{
+          if(Date.now()-lastTrackerWarning>60000){lastTrackerWarning=Date.now();console.error('Modellstatus konnte nicht gespeichert werden.')}
+        }});
+      });
+      stopDiscovery=startDiscovery(config,servers.filter(server=>!managed || server.address()?.port!==config.internalPort));
+      if (gpu) {
+        stopWatching=gpu.watchStop(root,stop);
+        void customGuard.loadStartupProfiles();
+      }
+      if (!servers.length) setInterval(()=>{},3600000);
+      process.on('SIGINT',stop);
+      process.on('SIGTERM',stop);
+    } catch(error) {
+      if (gpu) await gpu.stopWorkers(workers,headers);
+      for (const server of servers) server.close();
+      throw error;
+    }
   })().catch(e=>{console.error('Gateway-Fehler: '+e.message);process.exit(1);});
 }
-module.exports={startGateway,validate,handler,routerHeaders,discoveryArgs,withMemoryAdmission};
+module.exports={startGateway,validate,handler,routerHeaders,discoveryArgs,withMemoryAdmission,multiGpuHandler};

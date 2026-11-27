@@ -1,4 +1,4 @@
-//! Checks and installs the official matched Windows x64 CUDA 12.4 runtime packages.
+//! Checks and installs official Windows x64 CUDA and Vulkan runtime packages.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -59,6 +59,7 @@ struct Release {
 pub enum RuntimeComponent {
     Llama,
     Cuda,
+    Vulkan,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -84,12 +85,65 @@ pub struct RuntimeStatus {
     cuda_update_available: bool,
     cuda_digest: String,
     is_prerelease: bool,
+    vulkan: Option<VulkanStatus>,
 }
 
 #[derive(Deserialize, Serialize)]
 struct CudaRecord {
     archive: String,
     hashes: [String; 3],
+}
+
+#[derive(Debug)]
+struct VulkanRelease {
+    build: u64,
+    prerelease: bool,
+    archive: Asset,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VulkanStatus {
+    runtime_missing: bool,
+    current_build: Option<u64>,
+    latest_build: u64,
+    update_available: bool,
+    digest: String,
+    is_prerelease: bool,
+}
+
+fn release_asset(release: &GitHubRelease, name: &str) -> Option<Asset> {
+    let asset = release.assets.iter().find(|asset| asset.name == name)?;
+    let digest = asset.digest.as_deref()?.strip_prefix("sha256:")?;
+    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        && (1..=MAX_ARCHIVE_BYTES).contains(&asset.size)).then(|| Asset {
+            name: name.to_owned(),
+            size: asset.size,
+            sha256: digest.to_ascii_lowercase(),
+        })
+}
+
+fn select_vulkan(releases: &[GitHubRelease]) -> Result<VulkanRelease, String> {
+    releases.iter().filter(|release| !release.draft).filter_map(|release| {
+        let build = release.tag_name.strip_prefix('b')?.parse::<u64>().ok()?;
+        if release.tag_name != format!("b{build}") { return None; }
+        let archive = release_asset(release, &format!("llama-b{build}-bin-win-vulkan-x64.zip"))?;
+        Some(VulkanRelease { build, prerelease: release.prerelease, archive })
+    }).max_by_key(|release| release.build)
+        .ok_or_else(|| "Für AMD/Vulkan wurde kein offizielles Windows-Paket mit Prüfsumme gefunden.".into())
+}
+
+fn vulkan_status(bin: &Path, release: &VulkanRelease) -> Result<VulkanStatus, String> {
+    let runtime_missing = !bin.join("llama-server.exe").is_file() || !bin.join("ggml-vulkan.dll").is_file();
+    let current_build = if runtime_missing { None } else { version(bin)? };
+    Ok(VulkanStatus {
+        runtime_missing,
+        current_build,
+        latest_build: release.build,
+        update_available: runtime_missing || current_build.is_some_and(|build| build < release.build),
+        digest: release.archive.sha256.clone(),
+        is_prerelease: release.prerelease,
+    })
 }
 
 fn build_number(text: &str) -> Option<u64> {
@@ -108,16 +162,7 @@ fn select_release(releases: Vec<GitHubRelease>) -> Result<Release, String> {
             if release.tag_name != format!("b{build}") {
                 return None;
             }
-            let find = |name: &str| {
-                let asset = release.assets.iter().find(|asset| asset.name == name)?;
-                let digest = asset.digest.as_deref()?.strip_prefix("sha256:")?;
-                (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
-                    && (1..=MAX_ARCHIVE_BYTES).contains(&asset.size)).then(|| Asset {
-                        name: name.to_owned(),
-                        size: asset.size,
-                        sha256: digest.to_ascii_lowercase(),
-                    })
-            };
+            let find = |name: &str| release_asset(&release, name);
             Some(Release {
                 build,
                 prerelease: release.prerelease,
@@ -149,7 +194,7 @@ fn client() -> Result<reqwest::Client, String> {
         .map_err(|_| "Updateverbindung konnte nicht vorbereitet werden.".into())
 }
 
-async fn latest(client: &reqwest::Client) -> Result<Release, String> {
+async fn releases(client: &reqwest::Client) -> Result<Vec<GitHubRelease>, String> {
     let response = client
         .get(RELEASES)
         .timeout(Duration::from_secs(25))
@@ -159,7 +204,11 @@ async fn latest(client: &reqwest::Client) -> Result<Release, String> {
     if !response.status().is_success() {
         return Err(format!("Die offizielle Updatequelle antwortet mit HTTP {}.", response.status().as_u16()));
     }
-    select_release(response.json().await.map_err(|_| "Die Antwort der Updatequelle ist ungültig.")?)
+    response.json().await.map_err(|_| "Die Antwort der Updatequelle ist ungültig.".into())
+}
+
+async fn latest(client: &reqwest::Client) -> Result<Release, String> {
+    select_release(releases(client).await?)
 }
 
 fn server_root(input: &str) -> Result<PathBuf, String> {
@@ -254,16 +303,21 @@ fn status(bin: &Path, release: &Release) -> Result<RuntimeStatus, String> {
         cuda_update_available: installed_cuda(bin).as_deref() != Some(&release.cuda.sha256),
         cuda_digest: release.cuda.sha256.clone(),
         is_prerelease: release.prerelease,
+        vulkan: None,
     })
 }
 
 #[tauri::command]
 pub async fn check_runtime_update(server_root: String) -> Result<RuntimeStatus, String> {
     let root = self::server_root(&server_root)?;
-    let release = latest(&client()?).await?;
-    tauri::async_runtime::spawn_blocking(move || status(&root.join("bin"), &release))
-        .await
-        .map_err(|_| "Die installierte Laufzeit konnte nicht geprüft werden.")?
+    let offers = releases(&client()?).await?;
+    let vulkan = select_vulkan(&offers).ok();
+    let release = select_release(offers)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut current = status(&root.join("bin"), &release)?;
+        current.vulkan = vulkan.and_then(|release| vulkan_status(&root.join("bin-vulkan"), &release).ok());
+        Ok(current)
+    }).await.map_err(|_| "Die installierte Laufzeit konnte nicht geprüft werden.")?
 }
 
 struct Workspace(PathBuf);
@@ -400,17 +454,33 @@ fn park_current(bin: &Path, backup: &Path, next: &Path) -> Result<(), String> {
 }
 
 fn apply(root: &Path, stage: &Path, failed: &Path) -> Result<(), String> {
+    apply_backend(root, stage, failed, crate::gpu_runtime::Backend::Cuda)
+}
+
+fn apply_backend(root: &Path, stage: &Path, failed: &Path, backend: crate::gpu_runtime::Backend) -> Result<(), String> {
+    use crate::gpu_runtime::Backend;
     let root_text = root.to_str().ok_or("Der Serverpfad kann nicht verarbeitet werden.")?;
     let owned = crate::ownership::inspect(root_text)?;
     if let Some(conflict) = owned.conflict {
         return Err(conflict);
     }
-    let running = owned.router || owned.gateway;
+    let running = (owned.router || owned.gateway) && crate::gpu_runtime::read(root)?.uses(backend);
+    let bin = backend.directory(root);
+    let backup = root.join(match backend { Backend::Cuda => BACKUP, Backend::Vulkan => ".nms-vulkan-backup" });
+    if backup.symlink_metadata().is_ok() {
+        return Err("Im Serverordner liegt noch eine Laufzeitsicherung. Bitte die letzte Aktualisierung prüfen.".into());
+    }
+    match fs::symlink_metadata(&bin) {
+        Ok(meta) if !meta.is_dir() || is_reparse(&meta) => return Err("Der Laufzeitordner muss ein reguläres Verzeichnis sein.".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !running => {
+            return fs::rename(stage, bin).map_err(|e| format!("Die neue Laufzeit konnte nicht übernommen werden. {e}"));
+        }
+        Err(error) => return Err(error.to_string()),
+        Ok(_) => {}
+    }
     if running {
         crate::launcher(root_text, "stop")?;
     }
-    let bin = root.join("bin");
-    let backup = root.join(BACKUP);
     if let Err(error) = park_current(&bin, &backup, stage) {
         if running && bin.is_dir() {
             let _ = crate::launcher(root_text, "start");
@@ -449,6 +519,9 @@ async fn install(
     report: impl Fn(RuntimeProgress) + Send + Sync + 'static,
 ) -> Result<RuntimeStatus, String> {
     let _operation = crate::OperationGuard::acquire()?;
+    if component == RuntimeComponent::Vulkan {
+        return Err("Verwende die Vulkan-Installation für AMD.".into());
+    }
     report(RuntimeProgress::Checking);
     let root = self::server_root(server_root)?;
     if root.join(BACKUP).symlink_metadata().is_ok() {
@@ -521,6 +594,52 @@ async fn install(
     }).await.map_err(|_| "Das Laufzeitupdate konnte nicht abgeschlossen werden.")?
 }
 
+#[tauri::command]
+pub(crate) async fn install_vulkan_runtime(
+    server_root: String,
+    expected_build: u64,
+    expected_digest: String,
+    on_progress: Channel<RuntimeProgress>,
+) -> Result<VulkanStatus, String> {
+    use crate::gpu_runtime::Backend;
+
+    let _operation = crate::OperationGuard::acquire()?;
+    let report = move |progress| { let _ = on_progress.send(progress); };
+    report(RuntimeProgress::Checking);
+    let root = self::server_root(&server_root)?;
+    let client = client()?;
+    let release = select_vulkan(&releases(&client).await?)?;
+    if release.build != expected_build || release.archive.sha256 != expected_digest {
+        return Err("Das angebotene Update hat sich geändert. Bitte erneut auf Updates prüfen.".into());
+    }
+    if !vulkan_status(&root.join("bin-vulkan"), &release)?.update_available {
+        return vulkan_status(&root.join("bin-vulkan"), &release);
+    }
+    let work = Workspace::create(&root)?;
+    let archive = work.0.join("vulkan.zip");
+    download(&client, release.build, &release.archive, &archive, |downloaded_bytes| {
+        report(RuntimeProgress::Downloading { component: RuntimeComponent::Vulkan,
+            downloaded_bytes, total_bytes: release.archive.size });
+    }).await?;
+    if crate::gpu_runtime::read(&root)?.uses(Backend::Vulkan) {
+        let owned = crate::ownership::check(server_root.clone()).await?;
+        if owned.router { crate::profiles::ensure_idle(&server_root).await?; }
+    }
+    report(RuntimeProgress::Preparing);
+    tauri::async_runtime::spawn_blocking(move || {
+        let next = work.0.join("vulkan");
+        fs::create_dir(&next).map_err(|e| e.to_string())?;
+        extract(&archive, &next, RuntimeComponent::Vulkan)?;
+        let staged = vulkan_status(&next, &release)?;
+        if staged.runtime_missing || staged.current_build != Some(release.build) {
+            return Err("Die vorbereitete Vulkan-Laufzeit hat die Kompatibilitätsprüfung nicht bestanden.".into());
+        }
+        report(RuntimeProgress::Installing);
+        apply_backend(&root, &next, &work.0.join("failed"), Backend::Vulkan)?;
+        Ok(staged)
+    }).await.map_err(|_| "Das Vulkan-Update konnte nicht abgeschlossen werden.")?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +663,30 @@ mod tests {
         assert_eq!(selected.build, 12001);
         assert_eq!(selected.cuda.sha256, BUILTIN_CUDA_DIGEST);
         assert_eq!(build_number("version: 1.0.0-dev (build 12496, commit 2e53)"), Some(12496));
+    }
+
+    #[test]
+    #[ignore = "downloads and verifies the official Vulkan runtime in its own temporary server directory"]
+    fn installs_official_vulkan_runtime_without_installing_cuda() {
+        let work = Workspace::create(&std::env::temp_dir()).unwrap();
+        let root = work.0.to_str().unwrap().to_owned();
+        fs::create_dir(work.0.join("bin")).unwrap();
+        fs::create_dir(work.0.join("config")).unwrap();
+        fs::write(work.0.join("launcher.ps1"), "throw 'Do not start a server in this test.'").unwrap();
+        let reserved: Vec<_> = (0..3).map(|_|std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+        let ports: Vec<_> = reserved.iter().map(|s|s.local_addr().unwrap().port()).collect();
+        drop(reserved);
+        fs::write(work.0.join("config/api-network.json"), json!({
+            "localEnabled": false, "lanEnabled": false, "lanAddress": "192.168.1.1",
+            "httpPort": ports[0], "httpsPort": ports[1], "internalPort": ports[2],
+        }).to_string()).unwrap();
+        tauri::async_runtime::block_on(async {
+            let offer = select_vulkan(&releases(&client().unwrap()).await.unwrap()).unwrap();
+            let installed = install_vulkan_runtime(root, offer.build, offer.archive.sha256, Channel::new(|_| Ok(()))).await.unwrap();
+            assert_eq!(installed.latest_build, installed.current_build.unwrap());
+            assert!(work.0.join("bin-vulkan/ggml-vulkan.dll").is_file());
+            assert!(!work.0.join("bin/llama-server.exe").exists());
+        });
     }
 
     #[test]

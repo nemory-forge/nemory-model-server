@@ -11,10 +11,15 @@ fn node_path(root:&str)->PathBuf {let bundled=Path::new(root).join("runtime/node
 pub fn read(root:&str)->Result<Option<NetworkSettings>,String>{let p=file(root);if !p.exists(){return Ok(None)};let c=serde_json::from_slice(&fs::read(p).map_err(|e|e.to_string())?).map_err(|_|"Ungültige Netzwerkkonfiguration.".to_owned())?;Ok(Some(c))}
 #[tauri::command]
 pub fn get_network_settings(server_root:String)->Result<NetworkSettings,String>{Ok(read(&server_root)?.unwrap_or_default())}
-fn validate(c:&NetworkSettings,root:&str)->Result<(),String>{
+fn validate_network_fields(c: &NetworkSettings) -> Result<Ipv4Addr, String> {
  let ip:Ipv4Addr=c.lan_address.parse().map_err(|_|"Bitte eine gültige IPv4-Adresse eingeben.".to_owned())?;
  if ip.is_loopback()||ip.is_unspecified()||ip.is_multicast()||ip.is_broadcast(){return Err("Bitte eine konkrete IPv4-Netzwerkadresse dieses PCs eingeben.".into());}
- if c.internal_port!=11113 || c.http_port<1024 || c.https_port<1024 || c.http_port==c.https_port || c.http_port==c.internal_port || c.https_port==c.internal_port{return Err("HTTP, HTTPS und interner Port müssen unterschiedlich sein und mindestens 1024 betragen.".into())}
+ if c.internal_port<1024 || c.http_port<1024 || c.https_port<1024 || c.http_port==c.https_port || c.http_port==c.internal_port || c.https_port==c.internal_port{return Err("HTTP, HTTPS und interner Port müssen unterschiedlich sein und mindestens 1024 betragen.".into())}
+ Ok(ip)
+}
+
+fn validate(c: &NetworkSettings, root: &str) -> Result<(), String> {
+ validate_network_fields(c)?;
  if c.lan_enabled || c.local_enabled {
   let cert=Path::new(root).join("security/server-cert.pem");
   let js="const fs=require('fs');const {X509Certificate}=require('crypto');const c=new X509Certificate(fs.readFileSync(process.argv[1]));if(!c.checkIP(process.argv[2]))process.exit(2);";
@@ -38,6 +43,7 @@ pub(crate) fn install(root:&str)->Result<(),String>{
  fs::write(p.join("model-startup.cjs"),include_str!("../../network/model-startup.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("model-memory.cjs"),include_str!("../../network/model-memory.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("network-gateway.cjs"),include_str!("../../network/gateway.cjs")).map_err(|e|e.to_string())?;
+ fs::write(p.join("gpu-runtime.cjs"),include_str!("../../network/gpu-runtime.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("config/firewall-helper.ps1"),include_str!("../../network/firewall-helper.ps1")).map_err(|e|e.to_string())?;
  sync_discovery(root,false)?;
  Ok(())
@@ -71,6 +77,7 @@ pub(crate) fn sync_discovery(root:&str,replace_helper:bool)->Result<(),String>{
   ("model-memory.cjs",include_bytes!("../../network/model-memory.cjs").as_slice()),
   ("model-startup.cjs",include_bytes!("../../network/model-startup.cjs").as_slice()),
   ("network-gateway.cjs",include_bytes!("../../network/gateway.cjs").as_slice()),
+  ("gpu-runtime.cjs",include_bytes!("../../network/gpu-runtime.cjs").as_slice()),
   ("config/firewall-helper.ps1",include_bytes!("../../network/firewall-helper.ps1").as_slice()),
  ] {
   let path=root.join(path);
@@ -80,7 +87,10 @@ pub(crate) fn sync_discovery(root:&str,replace_helper:bool)->Result<(),String>{
 }
 pub(crate) fn require_memory_estimator(root: &str) -> Result<(), String> {
     let path = Path::new(root);
-    if read(root)?.is_none() || !path.join("bin/llama-fit-params.exe").is_file() {
+    let gpu = crate::gpu_runtime::read(path)?;
+    let estimator_missing = [crate::gpu_runtime::Backend::Cuda, crate::gpu_runtime::Backend::Vulkan]
+        .into_iter().any(|backend| gpu.uses(backend) && !backend.directory(path).join("llama-fit-params.exe").is_file());
+    if read(root)?.is_none() || estimator_missing {
         return Err("Für das RAM-Budget ist eine verwaltete llama.cpp-Laufzeit mit llama-fit-params.exe erforderlich.".into());
     }
     if !path.join("config/model-lifecycle.json").is_file() {
@@ -91,6 +101,8 @@ pub(crate) fn require_memory_estimator(root: &str) -> Result<(), String> {
 }
 
 pub(crate) async fn check_model_memory(root: &str, model: &str) -> Result<(), String> {
+    // The managed gateway estimates with the actual backend/device for each request.
+    if crate::gpu_runtime::read(Path::new(root))?.managed() { return Ok(()); }
     let text = fs::read_to_string(Path::new(root).join("config/models.ini"))
         .map_err(|_| "Modellprofile konnten nicht gelesen werden.")?;
     if !text.contains("# nms-ram-budget-mib") { return Ok(()); }
@@ -124,27 +136,73 @@ fn elevate(root:&str,c:&NetworkSettings)->Result<(),String>{
  if !st.success(){return Err("Firewall-Freigabe wurde nicht bestätigt oder konnte nicht vollständig eingerichtet werden. Die Servereinstellungen bleiben erhalten; bitte Firewallregeln prüfen.".into())}Ok(())
 }
 pub(crate) fn apply(root:&str,c:NetworkSettings)->Result<String,String>{
- if let Some(conflict)=crate::ownership::inspect(root)?.conflict{return Err(conflict)}
- validate(&c,root)?;install(root)?;
- let path=file(root);let previous=fs::read(&path).ok();
- let previous_settings=previous.as_ref().and_then(|data|serde_json::from_slice::<NetworkSettings>(data).ok());
- if c.lan_enabled && !rules_present(root,&c){
-  if let Err(err)=elevate(root,&c) {
-   if let Some(old)=previous_settings.as_ref().filter(|n|n.lan_enabled) {if !rules_present(root,old){let _=elevate(root,old);}}
-   return Err(err);
-  }
- }
- launcher(root,"stop")?;
- let change=fs::write(&path,serde_json::to_vec(&c).map_err(|e|e.to_string())?).map_err(|e|e.to_string()).and_then(|_|launcher(root,"start"));
- if let Err(error)=change{
-   let rollback=match previous {Some(data)=>fs::write(&path,data),None=>if path.exists(){fs::remove_file(&path)}else{Ok(())}};
-   let restarted=rollback.map_err(|e|e.to_string()).and_then(|_|{
-     if let Some(old)=previous_settings.as_ref().filter(|n|n.lan_enabled){if !rules_present(root,old){elevate(root,old)?;}}
-     launcher(root,"start")
-   });
-   return Err(format!("Netzwerkumstellung fehlgeschlagen: {error}. Wiederherstellung: {}",if restarted.is_ok(){"vorherige Serverkonfiguration gestartet"}else{"fehlgeschlagen; Serverlogs prüfen"}));
- }
- Ok("Netzwerkeinstellungen übernommen. Der Server wurde neu gestartet.".into())
+    apply_network(root, c, false)
+}
+
+fn apply_network(root: &str, c: NetworkSettings, renew_certificate: bool) -> Result<String, String> {
+    let owned = crate::ownership::inspect(root)?;
+    if let Some(conflict) = owned.conflict { return Err(conflict); }
+    let restart = !renew_certificate || owned.router || owned.gateway;
+    let mut renewed = if renew_certificate {
+        let ip = validate_network_fields(&c)?;
+        // Windows only allows binding an address currently assigned to this PC.
+        drop(std::net::TcpListener::bind((ip, 0))
+            .map_err(|_| "Die gewählte IPv4-Adresse ist diesem PC nicht zugewiesen.")?);
+        Some(crate::certificate::CertificateRenewal::prepare(Path::new(root), ip)?)
+    } else {
+        validate(&c, root)?;
+        None
+    };
+    let path = file(root);
+    let previous = match fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+    };
+    let previous_settings = previous.as_ref().and_then(|data| serde_json::from_slice::<NetworkSettings>(data).ok());
+    let next = serde_json::to_vec(&c).map_err(|e| e.to_string())?;
+    install(root)?;
+    let restore_rules = || -> Result<(), String> {
+        if let Some(old) = previous_settings.as_ref().filter(|n| n.lan_enabled) {
+            if !rules_present(root, old) { elevate(root, old)?; }
+        }
+        Ok(())
+    };
+    if c.lan_enabled && !rules_present(root, &c) {
+        if let Err(error) = elevate(root, &c) {
+            let _ = restore_rules();
+            return Err(error);
+        }
+    }
+    if restart {
+        if let Err(error) = launcher(root, "stop") {
+            let _ = restore_rules();
+            return Err(error);
+        }
+    }
+    let change = (|| {
+        if let Some(cert) = &mut renewed { cert.install()?; }
+        fs::write(&path, next).map_err(|e| e.to_string())?;
+        if restart { launcher(root, "start")?; }
+        Ok::<(), String>(())
+    })();
+    if let Err(error) = change {
+        let settings_restored = match previous {
+            Some(data) => fs::write(&path, data),
+            None if path.exists() => fs::remove_file(&path),
+            None => Ok(()),
+        }.is_ok();
+        let cert_restored = renewed.as_mut().is_none_or(|cert| cert.restore().is_ok());
+        let firewall_restored = restore_rules().is_ok();
+        let restored = settings_restored && cert_restored && firewall_restored
+            && (!restart || launcher(root, "start").is_ok());
+        return Err(format!("Netzwerkumstellung fehlgeschlagen: {error}. Wiederherstellung: {}",
+            if restored { "erfolgreich" } else { "fehlgeschlagen; Serverlogs prüfen" }));
+    }
+    if renew_certificate {
+        return Ok("HTTPS-Zertifikat erneuert. Das neue öffentliche Zertifikat in verbundenen Clients hinterlegen.".into());
+    }
+    Ok("Netzwerkeinstellungen übernommen. Der Server wurde neu gestartet.".into())
 }
 #[tauri::command]
 pub async fn ensure_firewall_rules(server_root:String)->Result<String,String>{
@@ -164,7 +222,16 @@ pub async fn ensure_firewall_rules(server_root:String)->Result<String,String>{
 pub async fn set_network_settings(server_root:String,settings:NetworkSettings)->Result<String,String>{
  let _guard=OperationGuard::acquire()?;
  tauri::async_runtime::spawn_blocking(move||apply(&server_root,settings)).await.map_err(|e|e.to_string())?
-}#[cfg(test)]
+}
+
+#[tauri::command]
+pub async fn renew_network_certificate(server_root: String, settings: NetworkSettings) -> Result<String, String> {
+    let _guard = OperationGuard::acquire()?;
+    tauri::async_runtime::spawn_blocking(move || apply_network(&server_root, settings, true))
+        .await.map_err(|_| "Zertifikat konnte nicht erneuert werden.".to_string())?
+}
+
+#[cfg(test)]
 mod tests {
  use super::*;
  #[test]

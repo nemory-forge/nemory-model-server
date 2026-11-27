@@ -23,8 +23,8 @@ function loadedSnapshot(value) {
   return loaded.length===1?loaded[0].id:null;
 }
 /** Persist only the last successfully loaded profile ID, never request data. */
-function makeRecorder(configDir) {
-  const target=path.join(configDir,'last-model.json');
+function makeRecorder(configDir, filename='last-model.json') {
+  const target=path.join(configDir,filename);
   let last=null;
   try {const existing=JSON.parse(fs.readFileSync(target,'utf8'));if(validId(existing.model))last=existing.model}catch(_){}
   return id=>{

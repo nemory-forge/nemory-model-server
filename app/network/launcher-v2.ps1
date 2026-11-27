@@ -45,7 +45,8 @@ function Get-OwnedRouter {
 }
 function Get-Status {
  $p=Get-OwnedRouter
- if (-not $p) { return 'GESTOPPT oder FEHLER - siehe logs\router-error.log' }
+ $gateway=Get-OwnedHttps
+ if (-not $p -and -not ($gateway -and $gateway.CommandLine -like '*--gpu-supervisor*')) { return 'GESTOPPT oder FEHLER - siehe Logs' }
  try {
   $r=Invoke-RestMethod -Uri "$uri/models" -Headers (Get-ApiHeaders) -TimeoutSec 2
   $entry=@($r.data | Where-Object {$_.status.value -eq 'loaded'}) | Select-Object -First 1
@@ -57,12 +58,53 @@ function Get-Status {
   return 'ROUTER BEREIT - Modellstatus noch nicht verfuegbar'
  } catch { return 'STARTET / FEHLER - Router noch nicht erreichbar; siehe Logs' }
 }
+function Start-Gateway([bool]$managedGpu) {
+ $httpsOut=Join-Path $root 'logs\https-out.log'; $httpsErr=Join-Path $root 'logs\https-error.log'
+ $args=@(('"'+$httpsScript+'"'),('"'+$networkFile+'"'),('"'+(Join-Path $root 'security')+'"'))
+ if ($managedGpu) { $args+='--gpu-supervisor' }
+ $proxy=Start-Process -FilePath $node -ArgumentList $args -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput $httpsOut -RedirectStandardError $httpsErr -PassThru
+ Set-Content -LiteralPath $httpsPidFile -Value $proxy.Id -Encoding ascii
+ return $proxy
+}
+
+function Stop-GpuGateway($gateway) {
+ $proc=Get-Process -Id $gateway.ProcessId -ErrorAction SilentlyContinue
+ if (!$proc) { return }
+ $signal=Join-Path $root "config\gpu-stop-$($gateway.ProcessId)"
+ Set-Content -LiteralPath $signal -Value 'stop' -Encoding ascii
+ try {
+  if (!$proc.WaitForExit(18000)) {
+   & taskkill.exe /PID $gateway.ProcessId /T /F | Out-Null
+   if (!$proc.WaitForExit(5000)) { throw 'Modellserver konnte nicht beendet werden.' }
+  }
+ } finally {
+  if (Test-Path -LiteralPath $signal) { Remove-Item -LiteralPath $signal -Force }
+ }
+ if (Test-Path -LiteralPath $httpsPidFile) { Remove-Item -LiteralPath $httpsPidFile -Force }
+}
+
+function Archive-Logs {
+ $previousLogs=@('router-out.log','router-error.log','router-gpu-1-out.log','router-gpu-1-error.log','router-gpu-2-out.log','router-gpu-2-error.log','https-out.log','https-error.log') | ForEach-Object { Join-Path $root ('logs\'+$_) } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+ if ($previousLogs) {
+  $archive=Join-Path $root ('logs\archive\'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8))
+  New-Item -ItemType Directory -Path $archive -Force | Out-Null
+  foreach ($logFile in $previousLogs) { Move-Item -LiteralPath $logFile -Destination $archive -ErrorAction Stop }
+ }
+}
+
 function Start-Router {
  $mutex=[Threading.Mutex]::new($false,'Local\NemoryLlamaRouterStart11111')
  if (-not $mutex.WaitOne(5000)) { throw 'Ein Startvorgang laeuft bereits.' }
  try {
-  if (Get-OwnedRouter) { Write-Host 'Server laeuft bereits.'; return }
-  if (-not (Test-Path -LiteralPath $exe)) { throw "Serverdatei fehlt: $exe" }
+  if ((Get-OwnedRouter) -or (Get-OwnedHttps)) { Write-Host 'Server laeuft bereits.'; return }
+  $managedGpu=$false
+  $gpuConfig=Join-Path $root 'config\gpu-runtime.json'
+  if (Test-Path -LiteralPath $gpuConfig -PathType Leaf) {
+   $gpuSettings=Get-Content -LiteralPath $gpuConfig -Raw -Encoding UTF8 | ConvertFrom-Json
+   if ($null -eq $gpuSettings.workers) { throw 'Ungültige GPU-Konfiguration.' }
+   $managedGpu=@($gpuSettings.workers).Count -gt 0
+  }
+  if (-not $managedGpu -and -not (Test-Path -LiteralPath $exe)) { throw "Serverdatei fehlt: $exe" }
   if (-not (Test-Path -LiteralPath $preset -PathType Leaf)) { throw "Modellkonfiguration fehlt: $preset" }
   if (-not (Test-Path -LiteralPath $node) -or -not (Test-Path -LiteralPath $httpsScript)) { throw 'HTTPS-Komponente fehlt.' }
   $access=Get-Access
@@ -74,7 +116,7 @@ function Start-Router {
    }
   }
   $bindHost='127.0.0.1'
-  if ($net.internalPort -ne 11113 -or $net.httpPort -eq $net.httpsPort -or $net.httpPort -eq $net.internalPort -or $net.httpsPort -eq $net.internalPort) {throw 'Ungueltige Porteinstellungen.'}
+  if ($net.internalPort -lt 1024 -or $net.internalPort -gt 65535 -or $net.httpPort -eq $net.httpsPort -or $net.httpPort -eq $net.internalPort -or $net.httpsPort -eq $net.internalPort) {throw 'Ungueltige Porteinstellungen.'}
   $internalListener=Get-NetTCPConnection -State Listen -LocalPort $net.internalPort -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($internalListener) {throw "Interner Port $($net.internalPort) ist belegt."}
   if ($net.lanEnabled) {
@@ -89,6 +131,28 @@ function Start-Router {
   }
   $public=Join-Path $root 'public'
   if (-not (Test-Path -LiteralPath $public)) { New-Item -ItemType Directory -Path $public -Force | Out-Null }
+  Archive-Logs
+  if ($managedGpu) {
+   $proxy=Start-Gateway $true
+   try {
+    for ($attempt=0; $attempt -lt 160; $attempt++) {
+     if ($proxy.HasExited) { throw "GPU-Modellserver beendet (Code $($proxy.ExitCode)); Log: logs\https-error.log" }
+     $ownedListener=Get-NetTCPConnection -State Listen -LocalPort $net.internalPort -OwningProcess $proxy.Id -ErrorAction SilentlyContinue
+     if ($ownedListener) {
+      try {
+       $health=Invoke-RestMethod -Uri "$uri/health" -Headers (Get-ApiHeaders) -TimeoutSec 2
+       if ($health.status -eq 'ok') { Write-Host 'GPU-Modellserver gestartet.'; return }
+      } catch {}
+     }
+     Start-Sleep -Milliseconds 250
+    }
+    throw 'GPU-Modellserver meldet keine Betriebsbereitschaft. Bitte die GPU-Logs prüfen.'
+   } catch {
+    $owned=Get-OwnedHttps
+    if ($owned -and $owned.ProcessId -eq $proxy.Id) { Stop-GpuGateway $owned }
+    throw
+   }
+  }
   $versionStart=[System.Diagnostics.ProcessStartInfo]::new()
   $versionStart.FileName=$exe
   $versionStart.Arguments='--version'
@@ -135,13 +199,7 @@ function Start-Router {
   $serverArgs=@('--host',$bindHost,'--port',([string]$net.internalPort),'--models-preset',('"'+$preset+'"'),'--models-max','1','--verbosity','4','--path',('"'+$public+'"'),'--cors-origins','http://127.0.0.1:11111')
   if ($idleSeconds -gt 0) { $serverArgs+=@('--metrics','--sleep-idle-seconds',([string]$idleSeconds)) }
   if ($access.apiKeyEnabled) { $serverArgs+=@('--api-key-file',('"'+$keyFile+'"')) }
-  # Preserve previous diagnostics before Start-Process truncates redirected logs.
-  $previousLogs=@('router-out.log','router-error.log','https-out.log','https-error.log') | ForEach-Object { Join-Path $root ('logs\'+$_) } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
-  if ($previousLogs) {
-   $archive=Join-Path $root ('logs\archive\'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8))
-   New-Item -ItemType Directory -Path $archive -Force | Out-Null
-   foreach ($logFile in $previousLogs) { Copy-Item -LiteralPath $logFile -Destination $archive -ErrorAction Stop }
-  }
+
   $proc=Start-Process -FilePath $exe -ArgumentList $serverArgs -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
   Set-Content -LiteralPath $pidfile -Value $proc.Id -Encoding ascii
   Start-Sleep -Milliseconds 800
@@ -152,11 +210,9 @@ function Start-Router {
    Remove-Item -LiteralPath (Join-Path $root 'logs/startup-memory.log') -ErrorAction SilentlyContinue
   }
   try {
-   $httpsOut=Join-Path $root 'logs\https-out.log'; $httpsErr=Join-Path $root 'logs\https-error.log'
-   $proxy=Start-Process -FilePath $node -ArgumentList @(('"'+$httpsScript+'"'),('"'+$networkFile+'"'),('"'+(Join-Path $root 'security')+'"')) -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput $httpsOut -RedirectStandardError $httpsErr -PassThru
-   Set-Content -LiteralPath $httpsPidFile -Value $proxy.Id -Encoding ascii
+   $proxy=Start-Gateway $false
    Start-Sleep -Milliseconds 600
-   if ($proxy.HasExited) { throw "HTTPS-Komponente beendet (Code $($proxy.ExitCode)); Log: $httpsErr" }
+   if ($proxy.HasExited) { throw "HTTPS-Komponente beendet (Code $($proxy.ExitCode)); Log: logs\https-error.log" }
   } catch { Stop-Router; throw }
   $keyStatus=if ($access.apiKeyEnabled) {'aktiv'} else {'aus'}
   Write-Host "Server gestartet. Lokal: $($net.localEnabled); Netzwerk: $($net.lanEnabled); HTTP: $($net.httpPort); HTTPS: $($net.httpsPort); API-Schluessel: $keyStatus."
@@ -165,6 +221,7 @@ function Start-Router {
 }
 function Stop-Router {
  $httpsProc=Get-OwnedHttps
+ if ($httpsProc -and $httpsProc.CommandLine -like '*--gpu-supervisor*') { Stop-GpuGateway $httpsProc; Write-Host 'Server beendet.'; return }
  if ($httpsProc) {
   $discoveryPath=Join-Path $root 'runtime\nms-mdns.exe'
   $discovery=@(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($httpsProc.ProcessId) AND Name = 'nms-mdns.exe'" -ErrorAction SilentlyContinue |

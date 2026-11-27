@@ -3,7 +3,7 @@ use serde_json::{json,Value};
 use std::{fs,io::Write,net::Ipv4Addr,path::{Path,PathBuf},process::Stdio};
 use tauri::Manager;
 
-fn private_directory(path:&Path)->Result<(),String>{
+pub(crate) fn private_directory(path:&Path)->Result<(),String>{
  let script=r#"$ErrorActionPreference='Stop'
 $acl=New-Object System.Security.AccessControl.DirectorySecurity
 $acl.SetAccessRuleProtection($true,$false)
@@ -77,6 +77,7 @@ fn provision(payload:&Path,server:&Path,models:&Path,ip:Ipv4Addr)->Result<(),Str
   write_new(target.join("config/api-network.json"),serde_json::to_vec(&json!({"localEnabled":true,"lanEnabled":false,"lanAddress":ip.to_string(),"httpPort":11111,"httpsPort":11112,"internalPort":11113})).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
   write_new(target.join("launcher-v2.ps1"),include_str!("../../network/launcher-v2.ps1")).map_err(|e|e.to_string())?;
   write_new(target.join("network-gateway.cjs"),include_str!("../../network/gateway.cjs")).map_err(|e|e.to_string())?;
+  write_new(target.join("gpu-runtime.cjs"),include_str!("../../network/gpu-runtime.cjs")).map_err(|e|e.to_string())?;
   write_new(target.join("model-tracker.cjs"),include_str!("../../network/model-tracker.cjs")).map_err(|e|e.to_string())?;
   write_new(target.join("model-startup.cjs"),include_str!("../../network/model-startup.cjs")).map_err(|e|e.to_string())?;
   write_new(target.join("model-memory.cjs"),include_str!("../../network/model-memory.cjs")).map_err(|e|e.to_string())?;

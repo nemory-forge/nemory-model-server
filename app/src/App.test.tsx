@@ -29,6 +29,7 @@ beforeEach(() => {
     if(name==="server_snapshot") return structuredClone(backend.data);
     if(name==="certificate_fingerprint") return "A".repeat(64);
     if(name==="export_certificate") return null;
+    if(name==="renew_network_certificate") return "HTTPS-Zertifikat erneuert. Das neue öffentliche Zertifikat in verbundenen Clients hinterlegen.";
     if(name==="list_api_keys") return backend.data.keyExists?[{id:"id1",name:"Bisheriger Schlüssel"}]:[];
     if(name==="change_api_key") return "Schlüssel geändert";
     if(name==="get_startup_model"||name==="set_startup_model") return {profiles:["qwen3.8-27b-8k","qwen3.8-27b-16k"],selected:"qwen3.8-27b-8k"};
@@ -475,6 +476,40 @@ it("shows the server button spinner while a start is pending",async()=>{
 });
 
 
+it("identifies both llama.cpp builds in the server status",async()=>{
+  backend.data.info={build:"b123 / b456",gpus:[
+    {slot:1,device:"CUDA0",backend:"cuda",name:"NVIDIA GeForce",build:"b123"},
+    {slot:2,device:"Vulkan1",backend:"vulkan",name:"AMD Radeon",build:"b456"},
+  ]};
+  render(<App/>);
+  const status=within(await screen.findByRole("region",{name:"Serverstatus"}));
+  expect(await status.findByText("Zwei GPUs aktiv")).toBeTruthy();
+  expect(status.getByText("CUDA0 · llama.cpp b123").previousSibling?.textContent).toBe("NVIDIA GeForce");
+  expect(status.getByText("Vulkan1 · llama.cpp b456").previousSibling?.textContent).toBe("AMD Radeon");
+});
+
+it("renews the certificate for the entered address after confirmation",async()=>{
+  const original=backend.invoke.getMockImplementation()!;
+  let renewed=false;
+  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
+    if(name==="renew_network_certificate") renewed=true;
+    if(name==="certificate_fingerprint" && renewed) return "B".repeat(64);
+    return original(name,args);
+  });
+  render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"API & Zugang"}));
+  const ip=await screen.findByLabelText("Netzwerkadresse");
+  fireEvent.change(ip,{target:{value:"192.168.178.21"}});
+  const renew=screen.getByRole("button",{name:"Zertifikat erneuern"});
+  fireEvent.click(renew);
+  expect(await screen.findByText(/wird für 192\.168\.178\.21 erstellt/)).toBeTruthy();
+  await answerConfirmation("Abbrechen");
+  expect(backend.invoke).not.toHaveBeenCalledWith("renew_network_certificate",expect.anything());
+  fireEvent.click(renew);
+  await answerConfirmation("Erneuern");
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("renew_network_certificate",expect.objectContaining({settings:expect.objectContaining({lanAddress:"192.168.178.21"})})));
+  expect(await screen.findByText("B".repeat(64))).toBeTruthy();
+});
+
 it("shows the public certificate and exports only on click",async()=>{
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"API & Zugang"}));
   const button=await screen.findByRole("button",{name:"Zertifikat speichern"});await waitFor(()=>expect(button).not.toHaveProperty("disabled",true));
@@ -609,14 +644,14 @@ it.each([false,true])("shows NMS update progress and waits for restart confirmat
  });
  render(<App/>);
  fireEvent.click(await screen.findByRole("button",{name:"Einstellungen"}));
- fireEvent.click(await screen.findByText("Aktualisieren",{selector:"button"}));
+ fireEvent.click(await screen.findByText("App aktualisieren",{selector:"button"}));
  const dialog=await screen.findByRole("dialog",{name:"App aktualisieren"});
  expect(within(dialog).getByText(/Änderungen in Version 0\.1\.1/)).toBeTruthy();
  expect(within(dialog).getByText(/Verbesserter Download.*Zuverlässiger Neustart/)).toBeTruthy();
  expect(backend.invoke).not.toHaveBeenCalledWith("install_app_update",expect.anything());
  fireEvent.click(within(dialog).getByRole("button",{name:"Abbrechen"}));
  expect(backend.invoke).not.toHaveBeenCalledWith("install_app_update",expect.anything());
- fireEvent.click(screen.getByText("Aktualisieren",{selector:"button"}));
+ fireEvent.click(screen.getByText("App aktualisieren",{selector:"button"}));
  fireEvent.click(within(await screen.findByRole("dialog",{name:"App aktualisieren"})).getByRole("button",{name:"Herunterladen"}));
  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("install_app_update",{
    version:"0.1.1",language:"de",onProgress:expect.objectContaining({onmessage:expect.any(Function)}),
@@ -765,7 +800,7 @@ it("offers a runtime retry if the automatic check fails",async()=>{
   });
   render(<App/>);
   fireEvent.click(await screen.findByRole("button",{name:"Einstellungen"}));
-  expect(await screen.findAllByText("Status nicht verfügbar")).toHaveLength(2);
+  expect(await screen.findAllByText("Status nicht verfügbar")).toHaveLength(3);
   fireEvent.click(await screen.findByRole("button",{name:"Auf Updates prüfen"}));
   await waitFor(()=>expect(screen.getAllByText("Aktuell")).toHaveLength(2));
 });
@@ -895,8 +930,9 @@ it.each([true, false])("shows English release notes or falls back to legacy note
   available = true;
   fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
   const settings = screen.getByRole("region", { name: "Nemory Model Server updates" });
-  fireEvent.click(await within(settings).findByRole("button", { name: "Refresh" }));
+  fireEvent.click(await within(settings).findByRole("button", { name: "Update app" }));
   const dialog = await screen.findByRole("dialog", { name: "Update app" });
+  expect(within(dialog).getByRole("button", { name: "Download" })).toBeTruthy();
   expect(within(dialog).getByText(new RegExp(expected))).toBeTruthy();
   if (translated) expect(within(dialog).queryByText(/Handbuch aktualisiert/)).toBeNull();
 });

@@ -19,11 +19,20 @@ export type AppUpdateProgress =
   | { phase: "checking" | "verifying" | "awaitingRestart" | "installing" }
   | { phase: "downloading"; downloadedBytes: number; totalBytes: number | null };
 
-export type RuntimeComponent = "llama" | "cuda";
+export type RuntimeComponent = "llama" | "cuda" | "vulkan";
 export type RuntimeProgress =
   | { phase: "checking" | "preparing" | "installing" }
   | { phase: "downloading"; component: RuntimeComponent; downloadedBytes: number; totalBytes: number };
+export type VulkanUpdate = {
+  runtimeMissing: boolean;
+  currentBuild: number | null;
+  latestBuild: number;
+  updateAvailable: boolean;
+  digest: string;
+  isPrerelease: boolean;
+};
 export type RuntimeUpdate = {
+  vulkan?: VulkanUpdate | null;
   runtimeMissing?: boolean;
   currentBuild: number | null;
   latestBuild: number;
@@ -58,7 +67,7 @@ export function AppUpdateSettings({ update, checking, installing, progress, inst
         </span>
       </span>
       {update?.state === "available" && update.installReady &&
-        <button className="primary" disabled={checking || installing || installBlocked} onClick={onInstall}>{t("Aktualisieren")}</button>}
+        <button className="primary" disabled={checking || installing || installBlocked} onClick={onInstall}>{t("App aktualisieren")}</button>}
     </div>
     {progress && <AppInstallProgress progress={progress} />}
     <p className="update-version">{update && <>{t("Installierte Version:")}{" "}{update.currentVersion}
@@ -95,7 +104,7 @@ function AppInstallProgress({ progress }: { progress: AppUpdateProgress }) {
 
 function RuntimeInstallProgress({ progress }: { progress: RuntimeProgress | null }) {
   if (progress?.phase === "downloading") {
-    const packageName = progress.component === "llama" ? "llama.cpp" : "CUDA";
+    const packageName = progress.component === "llama" ? "llama.cpp" : progress.component === "vulkan" ? "AMD (Vulkan)" : "CUDA";
     const label = t("{0} wird heruntergeladen …", [packageName]);
     const percent = Math.floor(100 * progress.downloadedBytes / progress.totalBytes);
     return <div className="runtime-install-progress">
@@ -122,20 +131,15 @@ export function RuntimeUpdateSettings({ update, missing, busy, checking, failed,
   onCheck: () => void;
   onInstall: (component: RuntimeComponent) => void;
 }) {
-  if (missing) return <section className="update-section" aria-labelledby="runtime-update-heading">
-    <h2 id="runtime-update-heading">{t("Laufzeiten & Updates")}</h2>
-    <div className="runtime-update-layout">
-      <button type="button" className="button" disabled={busy || installBlocked} onClick={() => onInstall("llama")}>{t("Laufzeit installieren")}</button>
-      {installing ? <RuntimeInstallProgress progress={progress} /> :
-        <span className="runtime-update-summary update-warning" role="status"><AlertTriangle size={16} aria-hidden="true" />{t("Laufzeit fehlt")}</span>}
-    </div>
-  </section>;
-  const components: { id: RuntimeComponent; label: string; version: string; available: boolean | null }[] = [
-    { id: "llama", label: "llama.cpp", version: update?.currentBuild ? "b" + update.currentBuild : "", available: update?.updateAvailable ?? null },
-    { id: "cuda", label: "CUDA", version: update ? "12.4" : "", available: update?.cudaUpdateAvailable ?? null },
+
+  const components: { id: RuntimeComponent; label: string; version: string; available: boolean | null; missing?: boolean; prerelease?: boolean }[] = [
+    { id: "llama", label: "llama.cpp", version: update?.currentBuild ? "b" + update.currentBuild : "", available: missing ? true : update?.updateAvailable ?? null, missing, prerelease:update?.isPrerelease },
+    { id: "cuda", label: "CUDA", version: update && !missing ? "12.4" : "", available: missing ? null : update?.cudaUpdateAvailable ?? null },
+    { id: "vulkan", label: "AMD (Vulkan)", version: update?.vulkan?.currentBuild ? "b" + update.vulkan.currentBuild : "", available: update?.vulkan?.updateAvailable ?? null, missing:update?.vulkan?.runtimeMissing, prerelease:update?.vulkan?.isPrerelease },
   ];
-  const hasUpdate = components.some(row => row.available === true);
-  const allCurrent = components.every(row => row.available === false);
+  const installed = components.filter(row => !row.missing && row.available !== null);
+  const hasUpdate = installed.some(row => row.available === true);
+  const allCurrent = installed.length > 0 && installed.every(row => row.available === false);
   return <section className="update-section" aria-labelledby="runtime-update-heading">
     <h2 id="runtime-update-heading">{t("Laufzeiten & Updates")}</h2>
     <div className="runtime-update-layout">
@@ -155,9 +159,9 @@ export function RuntimeUpdateSettings({ update, missing, busy, checking, failed,
               {installing === row.id ? <RuntimeInstallProgress progress={progress} />
                 : row.available === true ? (
                   <button type="button" className="runtime-update-state runtime-update-download" disabled={busy || installBlocked}
-                    aria-label={row.label + t("-Update installieren")} title={row.id === "llama" && update?.isPrerelease ? t("Vorabversion") : undefined} onClick={() => onInstall(row.id)}>
+                    aria-label={row.missing ? t(row.id === "vulkan" ? "AMD/Vulkan installieren" : "Laufzeit installieren") : row.label + t("-Update installieren")} title={row.prerelease ? t("Vorabversion") : undefined} onClick={() => onInstall(row.id)}>
                     <AlertTriangle size={15} aria-hidden="true" />
-                    <span className="runtime-state-text">{t("Update verfügbar")}{row.id === "llama" && update?.isPrerelease && <small>{t("Vorabversion")}</small>}</span>
+                    <span className="runtime-state-text">{t(row.missing ? "Laufzeit installieren" : "Update verfügbar")}{row.prerelease && <small>{t("Vorabversion")}</small>}</span>
                     <Download size={15} aria-hidden="true" />
                   </button>
                 ) : row.available === false ? (

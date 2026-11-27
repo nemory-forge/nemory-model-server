@@ -41,6 +41,12 @@ export function UpdateNotices({ appVersion, runtime, appReminder, runtimeReminde
     reminder: runtimeReminder,
   });
 
+  if (runtime?.vulkan && !runtime.vulkan.runtimeMissing && runtime.vulkan.updateAvailable) offers.push({
+    id: "vulkan:b" + runtime.vulkan.latestBuild,
+    message: t("Ein Update für AMD/Vulkan ist verfügbar."),
+    reminder: runtimeReminder,
+  });
+
   return offers.filter(offer => !ignored.includes(offer.id)).map(offer => (
     <StatusToast key={offer.id + ":" + offer.reminder} tone="warning" message={offer.message}>
       <button type="button" className="update-toast-action" onClick={() => {

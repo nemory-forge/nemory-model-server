@@ -87,7 +87,7 @@ pub(crate) fn set_model_lifecycle(server_root:String,settings:ModelLifecycle)->R
         let root_string=root.to_string_lossy().into_owned();
         struct Stop(String);impl Drop for Stop{fn drop(&mut self){let _=crate::launcher(&self.0,"stop");}}
         let stop=Stop(root_string.clone());
-        let patch=||{let file=root.join("launcher-v2.ps1");let text=fs::read_to_string(&file).unwrap();let old="$net.internalPort -ne 11113";assert!(text.contains(old));let text=text.replace(old,&format!("$net.internalPort -ne {}",ports[0]));let old="'--sleep-idle-seconds',([string]$idleSeconds)";assert!(text.contains(old));fs::write(file,text.replace(old,"'--sleep-idle-seconds','5'")).unwrap();};
+        let patch=||{let file=root.join("launcher-v2.ps1");let text=fs::read_to_string(&file).unwrap();let old="'--sleep-idle-seconds',([string]$idleSeconds)";assert!(text.contains(old));fs::write(file,text.replace(old,"'--sleep-idle-seconds','5'")).unwrap();};
         set_model_lifecycle(root_string.clone(),ModelLifecycle{load_last_model:true,idle_minutes:5}).unwrap();patch();
         crate::launcher(&root_string,"start").unwrap();
         tauri::async_runtime::block_on(async {

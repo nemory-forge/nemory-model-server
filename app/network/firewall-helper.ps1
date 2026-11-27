@@ -30,7 +30,12 @@ foreach($def in $defs) {
  $def.Name += '-' + $LanAddress.Replace('.','-') + '-' + $def.Port
  $keep+=$def.Name
  $existing=Get-NetFirewallRule -Name $def.Name -ErrorAction SilentlyContinue
- if ($existing -and $existing.Group -ne 'Nemory Model Server') { throw "Firewall-Regel $($def.Name) gehoert nicht zu dieser Anwendung." }
+ if ($existing) {
+  $existingApp=$existing | Get-NetFirewallApplicationFilter
+  if ($existing.Group -ne 'Nemory Model Server' -or $existingApp.Program -ine $def.Program) {
+   throw "Firewall-Regel $($def.Name) gehoert nicht zu dieser Servereinrichtung."
+  }
+ }
  if ($Check) {
   if (-not $existing) {throw 'Benötigte Firewall-Regel fehlt.'}
   $port=$existing | Get-NetFirewallPortFilter; $addr=$existing | Get-NetFirewallAddressFilter; $app=$existing | Get-NetFirewallApplicationFilter
@@ -45,6 +50,9 @@ foreach($def in $defs) {
 if (-not $Preview -and -not $Check) {
  $managed=Get-NetFirewallRule -Group 'Nemory Model Server' -ErrorAction SilentlyContinue
  foreach($rule in $managed) {
-  if ($rule.Name -like 'NemoryModelServer-Gateway-*' -and $rule.Name -notin $keep) { Remove-NetFirewallRule -Name $rule.Name -ErrorAction Stop }
+  if ($rule.Name -like 'NemoryModelServer-Gateway-*' -and $rule.Name -notin $keep) {
+   $program=($rule | Get-NetFirewallApplicationFilter).Program
+   if ($program -iin @($node,$mdns)) { Remove-NetFirewallRule -Name $rule.Name -ErrorAction Stop }
+  }
  }
 }
