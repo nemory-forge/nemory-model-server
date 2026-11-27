@@ -25,4 +25,10 @@ The UI uses React, TypeScript, and Vite. Tauri 2 and Rust handle the Windows des
 
 See [Windows development and packaging](docs/BUILD.md) for prerequisites, tests, and how to build the installer. See the [English](docs/releases/notes-0.1.18.en.txt) and [German](docs/releases/notes-0.1.18.de.txt) notes for version 0.1.18.
 
-The repository includes [third-party notices](docs/THIRD_PARTY.md). A license for the application source will be selected before public distribution.
+## Contributing
+
+Ideas, bug reports, and improvements are welcome. See [how to contribute in English or German](CONTRIBUTING.md).
+
+## License
+
+Nemory Model Server is available under the [MIT License](LICENSE). The [third-party notices](docs/THIRD_PARTY.md) document the terms that apply to dependencies and bundled components.

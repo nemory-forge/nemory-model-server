@@ -31,7 +31,7 @@ class StageTests(unittest.TestCase):
             mdns.write_bytes(b"MZdns")
             entries = prepare_stage(*args, dest, mdns=mdns)
             names = {entry["path"] for entry in entries}
-            self.assertTrue({"app.exe", "uninstall.exe",
+            self.assertTrue({"app.exe", "uninstall.exe", "LICENSE.txt",
                              "nms-installed.marker",
                              "runtime-payload/runtime/node.exe", "runtime-payload/runtime/nms-mdns.exe",
                              "prerequisites/WebView2Setup.exe"}.issubset(names))
@@ -39,6 +39,10 @@ class StageTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 prepare_stage(*args, dest)
             self.assertEqual((dest / "app.exe").read_bytes(), b"MZapp")
+            self.assertEqual(
+                (dest / "LICENSE.txt").read_bytes(),
+                (Path(__file__).resolve().parents[2] / "LICENSE").read_bytes(),
+            )
 
     def test_rejects_missing_runtime_wrong_digest_and_private_files_before_staging(self):
         with tempfile.TemporaryDirectory() as temp:

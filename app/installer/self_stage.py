@@ -30,6 +30,7 @@ def prepare_stage(runtime: Path, app: Path, uninstaller: Path,
     names = {entry["path"].casefold() for entry in files}
     if "runtime/node.exe" not in names:
         raise ValueError("Die mitgelieferte Gateway-Laufzeit ist unvollständig.")
+    license_file = regular_file(Path(__file__).resolve().parents[2] / "LICENSE")
     app, uninstaller, webview = map(regular_file, (app, uninstaller, webview))
     executables = (app, uninstaller, webview)
     if mdns is not None:
@@ -57,6 +58,7 @@ def prepare_stage(runtime: Path, app: Path, uninstaller: Path,
     try:
         shutil.copy2(app, destination / "app.exe")
         shutil.copy2(uninstaller, destination / "uninstall.exe")
+        shutil.copy2(license_file, destination / "LICENSE.txt")
         (destination / "nms-installed.marker").write_text("Nemory Model Server self-installer v1\n", encoding="utf-8")
         bundled = destination / "runtime-payload"
         bundled.mkdir()
