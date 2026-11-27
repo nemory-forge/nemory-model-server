@@ -1,0 +1,75 @@
+<body>
+<header><div><strong><span>N</span> Nemory Model Server</strong><small>Windows · Manual</small></div></header>
+<main><nav aria-label="Contents"><b>Contents</b><a href="#produkt">About the app</a><a href="#start">Server and models</a><a href="#katalog">Model catalog &amp; downloads</a><a href="#api">API &amp; Access</a><a href="#betrieb">Activity &amp; settings</a><a href="#updates">Updates</a><a href="#zertifikat">HTTPS &amp; certificate</a><a href="#client">Client setup</a><a href="#fehler">Troubleshooting</a><a href="#daten">Files &amp; security</a></nav>
+<article>
+<span class="tag" id="guide-app-version" hidden></span><h1>Nemory Model Server</h1>
+<p>Run AI models on Windows and make them available to apps on your private network.</p>
+<section id="produkt"><h2>What is Nemory Model Server?</h2>
+<div class="intro"><p>Nemory Model Server manages a local <strong>llama.cpp</strong> model server on Windows. Use it to start and monitor the server, manage local GGUF models, and configure API access.</p>
+<p>Nemory is a separate second-brain app that can use this model API over the local network. Nemory runs its own tools, including web search and page retrieval.</p></div>
+<p>The badge above shows the app version. To see the llama.cpp build in the selected server folder, check <strong>Settings → Runtimes &amp; Updates</strong>.</p></section>
+<section id="start"><h2>Server and models</h2>
+<p>Use the language selector in Setup to choose German or English. The app uses that language on first launch unless you already chose one in the app. You can change it under <strong>Settings → Language</strong>. The manual follows your selection. You can select a language again in the uninstaller.</p>
+<ol><li>In the setup wizard, choose a new server folder or use an existing setup. The program, server data, and models have separate folders.</li>
+<li>Start the server from <strong>Overview</strong>. The sidebar shows whether the server is running. The overview also shows which model is loaded.</li>
+<li>Open <strong>My Models</strong> to view the available model profiles. You can load a profile directly, and API requests can load the requested profile automatically.</li>
+<li>Open <strong>API &amp; Access</strong> to see the base URLs, network access, and API key settings.</li></ol>
+<p>A model profile specifies the GGUF file and settings such as the context size. Capability labels indicate where the information comes from and whether the feature was tested.</p>
+<h3>Settings for each model profile</h3>
+<p>In <strong>My Models</strong>, select the gear icon to open the profile settings. Choose <strong>4K</strong>, <strong>8K</strong>, <strong>16K</strong>, <strong>Default</strong>, or enter a custom context size. Context includes the input, chat history, and output. The dialog shows the model specification and the loaded context when available.</p>
+<ul>
+<li><strong>Memory management:</strong> <strong>Automatic (GPU + system RAM)</strong> lets llama.cpp assign layers to the GPU and CPU when loading. In <strong>Manual</strong>, specify how much VRAM to keep free per GPU and set a RAM budget in GiB. VRAM headroom applies with automatic GPU offload.</li>
+<li><strong>RAM budget:</strong> The app estimates system RAM use before loading the profile. It blocks the load if the estimate exceeds the budget. Actual usage may differ from the estimate. This check requires <code>llama-fit-params.exe</code> from the managed llama.cpp runtime.</li>
+<li><strong>GPU offload:</strong> In manual mode, open <strong>Advanced</strong> to select how many model layers run on the GPU. More GPU layers use more video memory and usually speed up generation. <strong>Activity</strong> shows the loaded split when llama.cpp reports it.</li>
+<li><strong>Model file access:</strong> <strong>Memory-map model file (mmap)</strong> uses the GGUF at its existing location. Context and compute buffers still need RAM or VRAM. Frequent reads from the SSD can slow down generation.</li>
+</ul>
+<p>Temperature, output limit, reasoning, Top-P, and repetition penalty are profile defaults. Nemory can override supported values per request. <strong>Advanced</strong> also contains Flash Attention, the memory-saving Q8 context cache, Top-K, Min-P, and the random seed.</p>
+</section>
+<section id="katalog"><h2>Model catalog and downloads</h2>
+<p>Search Hugging Face for GGUF models in the <strong>Model Catalog</strong>. Filter by model type or publisher and choose a sort order. Select <strong>Load more</strong> when another page is available.</p>
+<p>Catalog details come from the repository. Check the published file size and format before downloading. A model package can include extra files, such as a vision projector.</p>
+<p>Open <strong>Downloads</strong> to follow progress and pause or resume supported downloads. Keep the app running during the download. Where possible, a compatible package is added to the server after verification. See <strong>My Models</strong> for the model folder and its free space.</p></section>
+<section id="api"><h2>API and access</h2>
+<p>Use <strong>API &amp; Access</strong> to configure local and network access, addresses, and ports. A separate device needs network access enabled and a matching Windows Firewall rule. Adding a rule can trigger a Windows permission prompt.</p>
+<p>The API base URL ends in <code>/v1</code>. When using HTTPS, configure the client to verify the public server certificate. You can create several named API keys. When key authentication is enabled, each client needs a valid key.</p></section>
+<section id="betrieb"><h2>Activity and settings</h2>
+<p><strong>Overview</strong> shows the loaded model, model activity, and recent token counts when the API supplies them. Open <strong>Activity</strong> for server events and API request details.</p>
+<p>In <strong>Settings</strong>, configure the app language, folders, Windows startup, whether to reload the last model at server startup, and when an idle model should unload. The next request can load the model again. Closing the window minimizes the app to the Windows notification area. There you can reopen it or quit it. The server can run independently.</p>
+<p>In <strong>My Models</strong>, you can load, unload, and configure profiles. Use <strong>Add all models</strong> to review files already in the model folder and add suitable profiles together. The app skips known profiles. If you confirm a model deletion, the displayed files are permanently removed.</p></section>
+<section id="updates"><h2>Updating the app and runtimes</h2>
+<p>The app checks at startup and every 24 hours while it is open or running in the notification area. You can also check manually in <strong>Settings</strong>. A green check means up to date. A yellow warning icon marks an available update.</p>
+<p>When an app, llama.cpp, or CUDA update is available, a notification appears. Close it with <strong>×</strong>, or hide notifications for that version. Available updates are still listed in Settings.</p>
+<h3>Nemory Model Server</h3><p>Select <strong>Update</strong> and confirm. The app downloads the installer and verifies its signature. Windows may ask for administrator permissions. After the update, the app restarts with the same settings, server data, and models.</p>
+<h3>llama.cpp and CUDA</h3><p>The two rows under <strong>Runtimes &amp; Updates</strong> show the llama.cpp build and the CUDA 12.4 runtime. To update, select the download icon and confirm. The app downloads the matching official packages and checks their SHA-256 hashes. A running model server briefly restarts when the runtime is replaced. Update the NVIDIA display driver separately.</p></section>
+<section id="zertifikat"><h2>HTTPS and the server certificate</h2>
+<p>HTTPS encrypts the connection. The client can verify it is connected to your server by trusting the public certificate. Nemory Model Server generates a self-signed certificate for its own setup.</p>
+<div class="card"><b>Certificate, private key, and API key</b><ul><li><strong>Public certificate:</strong> Share it with your clients so they can verify the server identity.</li><li><strong>Private TLS key:</strong> Keep it on the Windows server.</li><li><strong>API key:</strong> Give one to each client that needs access when authentication is enabled.</li></ul></div>
+<h3>Save the public certificate</h3>
+<ol><li>Open <strong>API &amp; Access → HTTPS certificate</strong>.</li><li>Select <strong>Save certificate</strong>. The suggested filename is <code>NMS-Zertifikat.pem</code>.</li><li>Record the displayed <strong>SHA-256 fingerprint</strong> and verify it on the client through a trusted independent channel.</li></ol></section>
+<section id="client"><h2>Set up the client</h2>
+<h3>Import the certificate and API key directly in Nemory</h3>
+<ol>
+<li>Open the model server connection settings in Nemory. Use the HTTPS API URL from <strong>API &amp; Access</strong>, such as <code>https://192.168.1.20:11112/v1</code>.</li>
+<li>Import the saved public PEM file directly into that connection. Verify the fingerprint as shown below before trusting the certificate. Keep certificate verification enabled.</li>
+<li>If the model server requires an API key, choose <strong>Copy</strong> next to the key under <strong>API &amp; Access → API key</strong> and import it into the same Nemory connection. If authentication is off, leave the API key field empty.</li>
+<li>Save and test the connection in Nemory.</li>
+</ol>
+<h3>Verify the certificate and use it with other clients</h3>
+<ol><li>Copy the public PEM file to the client over a trusted channel.</li><li>Compare its SHA-256 fingerprint with the one shown in the server app:</li></ol>
+<pre>openssl x509 -in NMS-Zertifikat.pem -noout -fingerprint -sha256</pre>
+<ol start="3"><li>Configure the client to trust this server certificate and keep certificate verification enabled.</li><li>Use the HTTPS URL from <strong>API &amp; Access</strong>. The IP address or hostname must appear in the certificate.</li><li>Test the connection. Change the example IP address and certificate path to match your setup:</li></ol>
+<pre>curl --cacert NMS-Zertifikat.pem https://192.168.1.20:11112/health</pre>
+<p>On success, the server returns <code>{"status":"ok"}</code>. For an OpenAI-compatible client, use the base URL with <code>/v1</code>, for example <code>https://192.168.1.20:11112/v1</code>.</p></section>
+<section id="fehler"><h2>Troubleshooting</h2>
+<table><thead><tr><th>Symptom</th><th>What to check</th></tr></thead><tbody>
+<tr><td>Server unreachable</td><td>Check that the server is running, and verify the IP address, port, network access, and private-network firewall rules.</td></tr>
+<tr><td>Certificate error</td><td>Verify the certificate fingerprint, the IP address in the certificate, and the client trust configuration.</td></tr>
+<tr><td>Port in use</td><td>Check which process owns the port. When Windows can identify it, the app shows the process.</td></tr>
+<tr><td>Server setup changed</td><td>Each new setup has its own certificate. Copy the new public certificate to the client and verify it again.</td></tr>
+<tr><td>API access denied</td><td>When key authentication is on, send a valid NMS API key with the request.</td></tr>
+</tbody></table></section>
+<section id="daten"><h2>Files and security</h2>
+<p>The uninstaller keeps server data and models by default. It offers separate options to remove them and shows the affected folders before proceeding. Before uninstalling, stop the model server, pause or finish downloads, and quit the app from the Windows notification area.</p>
+<p>Check <strong>Settings</strong> for the selected folders. Back up your models, configuration, logs, and certificates before making system changes.</p>
+<p>Use HTTPS with certificate verification to protect requests and API keys. When key authentication is disabled, any client that can reach the enabled API can use it.</p></section>
+</article></main></body>

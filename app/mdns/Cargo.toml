@@ -1,0 +1,8 @@
+[package]
+name = "nms-mdns"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mdns-sd = "0.22"

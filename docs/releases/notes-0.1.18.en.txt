@@ -1,0 +1,4 @@
+- New per-profile memory settings for VRAM headroom, RAM budgets, and direct GGUF file access (mmap).
+- Quick presets for 4K, 8K, and 16K context, plus a Q8 context cache and more response settings.
+- Model badges show where information about vision, tool calls, and other capabilities comes from.
+- The German and English manuals explain the new model settings.

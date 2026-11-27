@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.nsi text eol=crlf
+*.png binary
+*.ico binary
+*.icns binary
+/app/src-tauri/tests/fixtures/update-test.bin binary
+/app/installer/licenses/** -whitespace

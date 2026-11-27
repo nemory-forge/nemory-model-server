@@ -1,0 +1,4 @@
+- Neue Speichersteuerung pro Modellprofil mit VRAM-Reserve, RAM-Budget und direktem GGUF-Dateizugriff (mmap).
+- Schnellauswahl für 4K, 8K und 16K Kontext, Q8-Kontextspeicher und weitere Einstellungen für das Antwortverhalten.
+- Modell-Badges zeigen, woher Angaben zu Vision, Tool-Aufrufen und weiteren Fähigkeiten stammen.
+- Das deutsche und englische Handbuch erklärt die neuen Modelleinstellungen.

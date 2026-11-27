@@ -1,0 +1,18 @@
+use serde_json::{json,Value};
+use std::{ffi::OsStr,os::windows::ffi::OsStrExt};
+use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+#[tauri::command]
+pub fn model_storage(model_root:String)->Result<Value,String>{
+ let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner ist nicht erreichbar.".to_owned())?;
+ if !root.is_dir(){return Err("Der Modellordner ist kein Verzeichnis.".into())}
+ let wide:Vec<u16>=OsStr::new(&root).encode_wide().chain(Some(0)).collect();
+ let mut available=0u64;let mut total=0u64;
+ let ok=unsafe{GetDiskFreeSpaceExW(wide.as_ptr(),&mut available,&mut total,std::ptr::null_mut())};
+ if ok==0{return Err("Freier Speicherplatz konnte nicht ermittelt werden.".into())}
+ Ok(json!({"available":available,"total":total}))
+}
+
+#[cfg(test)] mod tests{
+ #[test] fn reports_available_space_for_the_existing_model_directory(){let value=super::model_storage(r"D:\AI\Models".into()).unwrap();let available=value["available"].as_u64().unwrap();let total=value["total"].as_u64().unwrap();assert!(total>0&&available<=total);}
+}

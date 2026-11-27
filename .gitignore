@@ -1,0 +1,75 @@
+# Local project records and design references
+/AGENTS.md
+/design/
+/Releases/
+/app/installer/ENTWICKLUNGSSTAND.md
+
+# Retired, workstation-specific NSIS packaging and manual test scripts
+/app/installer/build-prototype.ps1
+/app/installer/build-release.ps1
+/app/installer/tauri.prototype.conf.json
+/app/installer/tauri.release.conf.json
+/app/installer/nsis-*
+/app/installer/installed.marker
+/app/installer/stage_runtime.py
+/app/installer/test_stage_runtime.py
+/app/installer/test_installer_lifecycle.py
+/app/installer/test_machine_lifecycle.ps1
+/app/installer/test_uninstall_preview.py
+/app/installer/uninstall-autostart.ps1
+
+# Generated dependencies, build output and local runtime data
+node_modules/
+dist/
+dist-ssr/
+target/
+target-*/
+__pycache__/
+coverage/
+logs/
+*.log
+*.pyc
+*.local
+/app/src-tauri/gen/
+/app/installer/payload/
+/app/installer/lifecycle-test/
+
+# Local configuration, credentials and certificates
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12
+*.jks
+*.kdbx
+*.crt
+*.cer
+*.sig
+config/models.ini
+config/api-*.json
+config/*token*
+security/
+
+# Downloaded models, executables, packages and archives
+*.gguf
+*.ggml
+*.safetensors
+*.bin
+*.exe
+*.msi
+*.msix
+*.dll
+*.pdb
+*.nmspkg
+*.zip
+*.7z
+*.tar
+*.gz
+*.part
+
+# Public or synthetic fixtures needed by the Rust tests
+!/app/src-tauri/tests/fixtures/test-public-certificate.pem
+!/app/src-tauri/tests/fixtures/update-test.bin
+!/app/src-tauri/tests/fixtures/update-test.sig
+/build/
