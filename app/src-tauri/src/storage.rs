@@ -13,6 +13,14 @@ pub fn model_storage(model_root:String)->Result<Value,String>{
  Ok(json!({"available":available,"total":total}))
 }
 
-#[cfg(test)] mod tests{
- #[test] fn reports_available_space_for_the_existing_model_directory(){let value=super::model_storage(r"D:\AI\Models".into()).unwrap();let available=value["available"].as_u64().unwrap();let total=value["total"].as_u64().unwrap();assert!(total>0&&available<=total);}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reports_available_space_for_an_existing_directory() {
+        let path = std::env::temp_dir();
+        let value = super::model_storage(path.to_str().unwrap().to_owned()).unwrap();
+        let available = value["available"].as_u64().unwrap();
+        let total = value["total"].as_u64().unwrap();
+        assert!(total > 0 && available <= total);
+    }
 }

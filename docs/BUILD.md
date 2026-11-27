@@ -16,10 +16,12 @@ npm run build
 npm test
 npm run test:gateway
 py -3 -m unittest discover -s installer -p 'test_self*.py'
-cargo test --locked --manifest-path src-tauri/Cargo.toml
-cargo test --locked --manifest-path src-tauri/Cargo.toml --features self-installer
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=1
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --features self-installer -- --test-threads=1
 cargo test --locked --manifest-path mdns/Cargo.toml
 ```
+
+The Rust app tests use the library target and run sequentially because they share process-wide state. The installer executable requests elevation during manual acceptance tests.
 
 The Rust and gateway suites mark some tests as requiring a dedicated Windows acceptance installation or other local fixtures. Leave those tests disabled when developing against a live server. Run `npm run tauri -- dev` from `app` for the interactive developer build.
 
