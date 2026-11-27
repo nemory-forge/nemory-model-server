@@ -85,13 +85,20 @@ pub(crate) fn prepare(target:&Path,review:&Review)->Result<(CleanupPlan,CleanupS
  let summary=CleanupSummary{server_roots:review.server_roots.clone(),model_roots:review.model_roots.clone(),server_files:servers.iter().map(|p|p.files.len()).sum(),model_files,profile_files:review.profile_files.clone(),app_data_root:app_data.as_ref().map(|p|p.root.to_string_lossy().into_owned()),app_data_files:app_data.as_ref().map(|p|p.files.len()).unwrap_or(0),model_file_preview,model_file_preview_truncated:model_files>200};
  Ok((CleanupPlan{servers,models,external,app_data},summary))
 }
-impl CleanupPlan{
- /// Caller must verify no server or download is active and require explicit
- /// confirmation. This is not yet connected to the uninstaller UI.
+impl CleanupPlan {
  #[cfg(test)]
- pub(crate) fn remove_reviewed(&self)->Result<(),String>{self.remove_selected(true,true)}
- pub(crate) fn remove_selected(&self,remove_server:bool,remove_models:bool)->Result<(),String>{
-  let roots:Vec<String>=self.servers.iter().map(|p|p.root.to_string_lossy().into_owned()).collect();ensure_servers_stopped(&roots)?;
+ fn remove_reviewed(&self) -> Result<(), String> {
+  self.remove_reviewed_files(true, true)
+ }
+
+ pub(crate) fn remove_selected(&self, remove_server: bool, remove_models: bool) -> Result<(), String> {
+  let roots: Vec<_> = self.servers.iter().map(|plan| plan.root.to_string_lossy().into_owned()).collect();
+  ensure_servers_stopped(&roots)?;
+  self.remove_reviewed_files(remove_server, remove_models)
+ }
+
+ // The caller checks server processes and collects the user's confirmation.
+ fn remove_reviewed_files(&self, remove_server: bool, remove_models: bool) -> Result<(), String> {
   // Verify all roots and individually referenced external models before deletion.
   for item in &self.external{let path=item.parent.join(&item.file.relative);if snapshot_external(&path,&[])?!=*item{return Err("Eine externe Modelldatei wurde geändert.".into())}}
   // Verify all roots before beginning; no deletion if the preview is stale.
@@ -212,7 +219,7 @@ fn disjoint_roots(server:&Path,models:&Path)->Result<(),String>{
    let base=std::env::temp_dir().join(format!("nms-choice-{}-{}",std::process::id(),getrandom::u64().unwrap()));std::fs::create_dir(&base).unwrap();
    let program=base.join("program");let server=base.join("server");let models=base.join("models");let external=base.join("external");for p in [&program,&server,&models,&external]{std::fs::create_dir(p).unwrap()}
    std::fs::write(server.join("launcher.ps1"),b"server").unwrap();std::fs::write(models.join("model.gguf"),b"model").unwrap();std::fs::write(models.join("foreign.txt"),b"foreign").unwrap();std::fs::write(external.join("ext.gguf"),b"ext").unwrap();
-   let review=Review{server_roots:vec![server.to_string_lossy().into()],model_roots:vec![models.to_string_lossy().into()],profile_files:vec![external.join("ext.gguf").to_string_lossy().into()]};let(plan,_)=prepare(&program,&review).unwrap();plan.remove_selected(remove_server,remove_models).unwrap();
+   let review=Review{server_roots:vec![server.to_string_lossy().into()],model_roots:vec![models.to_string_lossy().into()],profile_files:vec![external.join("ext.gguf").to_string_lossy().into()]};let(plan,_)=prepare(&program,&review).unwrap();plan.remove_reviewed_files(remove_server,remove_models).unwrap();
    assert_eq!(server.join("launcher.ps1").exists(),!remove_server);assert_eq!(models.join("model.gguf").exists(),!remove_models);assert_eq!(external.join("ext.gguf").exists(),!remove_models);assert!(models.join("foreign.txt").exists());std::fs::remove_dir_all(&base).unwrap();
   }
  }
