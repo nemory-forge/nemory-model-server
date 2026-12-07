@@ -15,13 +15,15 @@ def main():
     parser = argparse.ArgumentParser()
     for argument in ("runtime", "app", "starter", "webview", "mdns", "output"):
         parser.add_argument("--" + argument, type=Path, required=True)
+    parser.add_argument("--webview-sha256", default=WEBVIEW_SHA256,
+                        help="Expected SHA-256 for a pinned WebView2 installer")
     parser.add_argument("--cargo-about", default="cargo-about")
     args = parser.parse_args()
     base = args.output.absolute()
     base.mkdir(exist_ok=False)
     notices = base / "dependency-notices"
     generate(notices, args.cargo_about)
-    files = prepare_stage(args.runtime, args.app, args.starter, args.webview, WEBVIEW_SHA256,
+    files = prepare_stage(args.runtime, args.app, args.starter, args.webview, args.webview_sha256,
                           base / "stage", mdns=args.mdns, dependency_notices=notices)
     print(f"Prepared {len(files)} files", flush=True)
     bundle = base / "setup.nmspkg"
