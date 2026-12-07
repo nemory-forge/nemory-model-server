@@ -1,3 +1,4 @@
 - The app checks for and downloads updates from GitHub Releases.
 - To switch from version 1.0.20 or earlier, run the new Windows setup once. The upgrade keeps models and settings.
 - Windows tests for protected folders account for different spellings of the same path.
+- Overview controls and monitoring cards stay in place as their status changes.

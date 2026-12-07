@@ -108,11 +108,11 @@ export function SystemStatus({ modelRoot }: { modelRoot: string }) {
       <div className="access-card overview-stat">
         <h3><HardDrive size={17} aria-hidden="true" />{disk?.drive ? t("Modelllaufwerk {0}", [disk.drive]) : t("Modelllaufwerk")}</h3>
         <strong>{disk ? freeSpaceLabel(disk.available) : unavailable}</strong>
-        {disk && <div className="overview-metric-line">
-          <small>{disk.readBytesPerSecond == null ? t("Leseaktivität nicht verfügbar") :
-            t("Lesen {0} MB/s", [locale.format(disk.readBytesPerSecond / 1e6)])}</small>
+        <div className="overview-metric-line">
+          {disk && <small>{disk.readBytesPerSecond == null ? t("Leseaktivität nicht verfügbar") :
+            t("Lesen {0} MB/s", [locale.format(disk.readBytesPerSecond / 1e6)])}</small>}
           <Sparkline history={diskHistory} />
-        </div>}
+        </div>
       </div>
     </div>
   </section>;

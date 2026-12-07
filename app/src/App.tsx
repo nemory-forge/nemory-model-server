@@ -1053,11 +1053,17 @@ function App() {
         {runtimeMissing ? <button className="primary" disabled={busy || runtimeUpdateBusy || runtimeInstalling!==null || nmsInstalling} onClick={()=>{setTab("Einstellungen");if(!activeGpuWorkers.length)void installRuntimeUpdate("llama")}}><Download size={16}/>{t("Laufzeit installieren")}</button> : <div className="overview-server-actions">
           <button disabled={busy || !data || !!data.portConflict} className="primary" aria-busy={serverOperation==="start"||serverOperation==="stop"} onClick={()=>void run("server_action",data?.routerAvailable?"stop":"start")}>
             {serverOperation==="start"||serverOperation==="stop"?<span className="button-spinner" aria-hidden="true"/>:data?.routerAvailable?<Square size={16}/>:<Play size={16}/>}
-            <span aria-live="polite">{serverOperation==="start"?t("Server startet …"):serverOperation==="stop"?t("Server stoppt …"):data?.routerAvailable?t("Server stoppen"):t("Server starten")}</span>
+            <span className="overview-action-label">
+              <span aria-hidden="true">{t("Server startet …")}</span>
+              <span aria-live="polite">{serverOperation==="start"?t("Server startet …"):serverOperation==="stop"?t("Server stoppt …"):data?.routerAvailable?t("Server stoppen"):t("Server starten")}</span>
+            </span>
           </button>
           <button disabled={busy || !data?.routerAvailable || !!data.portConflict} className="button" aria-busy={serverOperation==="restart"} onClick={()=>void run("server_action","restart")}>
             {serverOperation==="restart"?<span className="button-spinner" aria-hidden="true"/>:<RefreshCw size={16}/>}
-            <span aria-live="polite">{serverOperation==="restart"?t("Startet neu …"):t("Neustart")}</span>
+            <span className="overview-action-label">
+              <span aria-hidden="true">{t("Startet neu …")}</span>
+              <span aria-live="polite">{serverOperation==="restart"?t("Startet neu …"):t("Neustart")}</span>
+            </span>
           </button>
         </div>}
         <div className="activity-indicator"><span className={`activity-orb ${!data?.routerAvailable?"offline":modelActive?"working active":modelChanging?"working":"idle"}`} aria-hidden="true"><i/></span><span><b>{t("Modellaktivität")}</b><small>{runtimeMissing?t("Laufzeit fehlt"):!data?.routerAvailable?t("Server aus"):modelActive?t("Aktiv"):modelChanging?t("Modellwechsel"):modelReady?t("Bereit"):loaded?.state==="sleeping"?t("Ruhezustand"):loaded?t("Status unbekannt"):t("Kein Modell geladen")}</small></span></div>

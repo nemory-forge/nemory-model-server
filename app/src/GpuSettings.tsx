@@ -128,8 +128,8 @@ export function GpuMetrics({ activity }: { activity?: Omit<GpuAdapterActivity, "
         ? <strong>{t("{0} GiB", [formatGiB(shared)])}</strong>
         : <strong>{t("Nicht verfügbar")}</strong>}
     </div>
-    {dedicatedTotal > 0 && shared != null && shared > 0 &&
-      <small className="overview-gpu-shared">{t("Gemeinsam genutzter GPU-Speicher: {0} GiB", [formatGiB(shared)])}</small>}
+    <small className="overview-gpu-shared">{dedicatedTotal > 0 && shared != null && shared > 0
+      ? t("Gemeinsam genutzter GPU-Speicher: {0} GiB", [formatGiB(shared)]) : null}</small>
   </div>;
 }
 
@@ -152,6 +152,9 @@ function GpuModelSlot({ gpu, profiles, activity, usage, busy, onAction, status, 
     ? working ? t("Aktiv") : active.slotBusy === false ? t("Bereit") : t("Belegung unbekannt")
     : active ? status(active.state) : t("Bereit");
   const count = new Intl.NumberFormat(getAppLanguage());
+  const tokenUsage = usage?.inputTokens != null && usage.outputTokens != null
+    ? `${t("Letzte Tokenwerte · {0}", [usage.model ?? ""])}: ${t("{0} Eingabe · {1} Ausgabe", [count.format(usage.inputTokens), count.format(usage.outputTokens)])}`
+    : undefined;
   return <article className="access-card gpu-model-slot" aria-labelledby={"overview-gpu-" + gpu.slot}>
     <h3 id={"overview-gpu-" + gpu.slot}>{sharedCount?t("Ein Modell auf {0} GPUs",[sharedCount]):<>{t("GPU {0}",[gpu.slot])} · {activity?.name ?? gpu.name ?? gpuLabel(gpu.backend)}</>}</h3>
     <p className="overview-gpu-status">
@@ -174,9 +177,7 @@ function GpuModelSlot({ gpu, profiles, activity, usage, busy, onAction, status, 
       <button className="button" aria-label={sharedCount?t("Gemeinsames Modell entladen"):t("Von GPU {0} entladen",[gpu.slot])} disabled={busy || !canUnload}
         onClick={()=>selected && onAction(selected.id,"unload")}><Square size={15}/>{t("Entladen")}</button>
     </div>
-    {usage && usage.inputTokens != null && usage.outputTokens != null &&
-      <small className="overview-gpu-tokens">{t("Letzte Tokenwerte · {0}", [usage.model ?? ""])}:{" "}
-        {t("{0} Eingabe · {1} Ausgabe", [count.format(usage.inputTokens), count.format(usage.outputTokens)])}</small>}
+    <small className="overview-gpu-tokens" title={tokenUsage}>{tokenUsage}</small>
   </article>;
 }
 

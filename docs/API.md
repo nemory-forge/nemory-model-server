@@ -58,7 +58,7 @@ Bei konfigurierten GPUs meldet `GET /v1/server` den Betriebsmodus als `gpuMode` 
 
 `nmsGpuSlot` bezeichnet den aktuell zuständigen Worker. `nmsGpuDevices` nennt die beteiligten Geräte, soweit verfügbar. `nmsConfiguredGpuSlot` ist die gespeicherte Zuordnung für den getrennten Betrieb. Wenn dieser Platz im getrennten Betrieb fehlt, bleibt das Profil im Katalog, `nmsGpuAssignmentMissing` wird gesetzt und ein Ladeversuch meldet `profile_gpu_unavailable`. Die Profil-ID gilt in allen Betriebsarten.
 
-`GET /v1/server` kann `gpuMode` als `single`, `separate` oder `shared` liefern. `gpus[].slot` bezeichnet die Gerätezuordnung, `gpus[].workerSlot` den bedienenden Worker. Im gemeinsamen Modus haben mehrere Geräte denselben `workerSlot`. `nmsGpuSlot` im Katalog bezeichnet weiterhin den Worker. Optional nennt `nmsGpuDevices` dessen beteiligte Karten. Ein Profil mit `nmsGpuAssignmentMissing: true` benötigt im getrennten Betrieb eine neue Gerätezuordnung. Beim kurzen Moduswechsel kann eine neue Anfrage HTTP 503 mit `gpu_mode_switching` erhalten und später wiederholt werden. Die speicherbezogene Vorprüfung kann `devices` mit den Schätzwerten pro Gerät und `insufficient_device_vram` ausweisen.
+Beim kurzen Moduswechsel kann eine neue Anfrage HTTP 503 mit `gpu_mode_switching` erhalten und später wiederholt werden. Die speicherbezogene Vorprüfung kann `devices` mit den Schätzwerten pro Gerät und `insufficient_device_vram` ausweisen.
 
 Beim Laden kann der Gateway `model_extra_shard_required`, `model_auxiliary_file_missing`, `model_draft_required`, `profile_runtime_option_unsupported` oder `memory_policy_invalid` zurückgeben. Die Fehlerantwort enthält `error.request_id`. Bei einem fehlenden Zusatz steht in `error.details.field` gegebenenfalls das betroffene Feld.
 

@@ -12,8 +12,8 @@ Chat, streaming, tool calls, reasoning, and structured output depend on the sele
 
 ## Getting started
 
-1. Install the Windows x64 app and select separate folders for server data and models in the first-run wizard.
-2. In **Settings → Runtimes & updates**, download CUDA or Vulkan as appropriate. Under **Graphics devices for the model server**, configure up to five GPUs. In **Overview**, select one GPU, run one model per GPU, or split one model across GPUs supported by a common runtime. All modes use the same client API address.
+1. Download the Windows x64 installer from [GitHub Releases](https://github.com/nemory-forge/nemory-model-server/releases) and select separate folders for server data and models in the first-run wizard.
+2. In **Settings → Runtimes & updates**, install the llama.cpp runtime for NVIDIA with CUDA or the Vulkan runtime for AMD, according to your GPU. Under **Graphics devices for the model server**, configure up to five GPUs. In **Overview**, select one GPU, run one model per GPU, or split one model across GPUs supported by a common runtime. All modes use the same client API address.
 3. Under **My models**, add a local GGUF file or download one from the catalog. Start the server and select its profile.
 4. Copy the base URL ending in `/v1` from **API & access** into the client. For HTTPS, import the exported public certificate into that client. If API keys are enabled, configure a bearer key in the client.
 
@@ -80,7 +80,9 @@ The tested hardware combination is one NVIDIA card and an AMD integrated GPU. Te
 
 ## Releases
 
-See the [release notes](docs/releases/) in English and German.
+Download installers from [GitHub Releases](https://github.com/nemory-forge/nemory-model-server/releases). See the [release notes](docs/releases/) in English and German.
+
+Starting with version 1.0.21, the app checks GitHub Releases for signed updates. To move from 1.0.20 or earlier, download a signed release installer and run it once over the existing installation. For an offline upgrade, keep the matching `.exe.sig` beside the installer.
 
 ## Development
 
