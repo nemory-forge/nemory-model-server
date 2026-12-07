@@ -223,6 +223,10 @@ test('token preflight keeps the loaded profile and cache owner, with legacy toke
       markReadStarted();
       await heldRead;
     }
+    if (req.url.includes('broken=true')) {
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      return res.end('data: {"choices":[]}\n\n');
+    }
     res.setHeader('content-type','application/json');
     res.end('{"ok":true}');
   });
@@ -291,6 +295,13 @@ test('token preflight keeps the loaded profile and cache owner, with legacy toke
     assert.equal((await parallelChat).status,200);
     assert.equal((await post('/v1/chat/completions',chat)).status,200);
     assert.equal(restores,1);
+    const broken = await post('/v1/chat/completions?broken=true',{...chat,stream:true});
+    assert.equal(broken.status,200);
+    const brokenStream = await broken.text();
+    assert.match(brokenStream,/upstream_stream_incomplete/);
+    assert.doesNotMatch(brokenStream,/\[DONE\]/);
+    assert.equal((await post('/v1/chat/completions',chat)).status,200);
+    assert.equal(restores,2);
   } finally {releaseRead();await close(gateway);await close(backend);}
 });
 
@@ -605,6 +616,9 @@ test('routes two GPUs behind one protected API and preserves each model ID and s
   async function working() {
     const res=await fetch('http://127.0.0.1:'+controlPort+'/nms/model-activity');
     assert.equal(res.headers.get('cache-control'),'no-store');
+    const id = res.headers.get('x-request-id');
+    assert.ok(id);
+    assert.ok(!events.some(event => event.requestId === id));
     return (await res.json()).working;
   }
   const port=await listen(gateway);
@@ -627,6 +641,7 @@ test('routes two GPUs behind one protected API and preserves each model ID and s
     assert.equal((await api('/nms/model-activity')).status,404);
     const infoResponse = await api('/v1/server');
     assert.ok(infoResponse.headers.get('x-request-id'));
+    assert.ok(events.some(event=>event.requestId === infoResponse.headers.get('x-request-id')));
     const info=await infoResponse.json();
     assert.equal(info.build,'fixture-build');
     assert.equal(info.api_key_required,true);

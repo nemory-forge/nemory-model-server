@@ -32,6 +32,7 @@ const gpuDrainPath = '/nms/local/gpu-drain';
 const localCataloguePath = '/nms/local/model-catalogue';
 const controlRequests = new WeakSet();
 const privateCatalogueRequests = new WeakSet();
+const localMonitorPaths = new Set([activityPath,localCataloguePath,'/health','/v1/server','/props','/slots','/metrics']);
 const nmsBuildMetadata = null; // Filled from the Windows build when deploying the gateway.
 
 const versionedProfileRoutes = new Map([
@@ -218,10 +219,12 @@ function serverInfo(info, metadata = nmsBuildMetadata) {
   return {...fields, ...metadata, capabilities:{schemaVersion:1,...capabilities,apiDiagnostics}};
 }
 
-function beginTrace(req, res, emit = emitApi) {
+function beginTrace(req, res, emit = emitApi, localMonitor = false) {
   const existing = apiTrace.get(req);
   if (existing) return existing;
   const rawPath = (req.url || '').split('?', 1)[0];
+  const quietSuccess = (localMonitor || controlRequests.has(req)) &&
+    (req.method === 'GET' || req.method === 'HEAD') && localMonitorPaths.has(rawPath);
   const versioned = versionedRoute(rawPath);
   const pathname = versioned?.path ?? rawPath;
   const endpoint = knownEndpoints.has(pathname) ? pathname : '/other';
@@ -248,6 +251,7 @@ function beginTrace(req, res, emit = emitApi) {
   });
   res.setHeader('X-Request-ID', trace.requestId);
   const record = state => {
+    if (quietSuccess && state === 'finished' && res.statusCode < 400 && !trace.errorCode) return;
     try {
       const durationMs=Math.round(performance.now()-started);
       if (state==='aborted' && trace.workerQueuedAtMs!==undefined && trace.workerWaitMs===undefined) {
@@ -954,6 +958,34 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
 
   const state = (models, id) => models.find(model => model.id === id)?.status?.value;
 
+  function observeLoadedMemory(worker, models) {
+    if (!localProfileRoot || !worker.devices?.length) return null;
+    const model = models.find(item => item.status?.value === 'loaded');
+    const args = model?.status?.args;
+    const portIndex = Array.isArray(args) ? args.indexOf('--port') : -1;
+    const port = portIndex < 0 ? 0 : Number(args[portIndex + 1]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      loadedMemory.delete(worker);
+      return null;
+    }
+    const cached = loadedMemory.get(worker);
+    if (cached?.port === port && cached.id === model.id && Date.now() < cached.retryAfter) return cached.memory;
+    const pending = {port, id: model.id, retryAfter: Infinity, memory: null};
+    loadedMemory.set(worker, pending);
+    const filename = path.join(localProfileRoot, 'logs', `router-gpu-${worker.slot}-out.log`);
+    pending.memory = readLoadedMemory(filename, port, worker.devices).catch(() => null).then(report => {
+      if (!report) pending.retryAfter = Date.now() + 2000;
+      return report && {id: model.id, report};
+    });
+    return pending.memory;
+  }
+
+  async function captureLoadedMemory(worker) {
+    if (!localProfileRoot || !worker.devices?.length) return;
+    const snapshot = await list(worker).catch(() => null);
+    if (snapshot) await observeLoadedMemory(worker, snapshot.data);
+  }
+
   async function tokenPreflight(worker, id, payload, trace) {
     if (!Array.isArray(payload?.messages) || !payload.messages.length || payload.messages.some(message =>
       !message || typeof message.role !== 'string' ||
@@ -1305,6 +1337,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
       } finally {
         if (amount !== undefined) log('NMS_RAM GPU ' + worker.slot + ' · RAM-Prüfung für nächsten Ladevorgang frei');
       }
+      await captureLoadedMemory(worker);
       return true;
     });
   }
@@ -1345,7 +1378,11 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     if (res.destroyed) return;
     const current = {model:id,session,ready:false};
     cacheOwners.set(worker.slot,current);
-    res.once('finish',()=>{ if (res.statusCode === 200) current.ready=true; });
+    res.once('finish',()=>{
+      const trace = responseTrace.get(res);
+      current.ready = res.statusCode === 200 && !trace?.errorCode &&
+        (!trace?.streaming || trace.streamOutcome === 'completed');
+    });
   }
 
 
@@ -1358,6 +1395,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     if (!Number.isSafeInteger(active) || active < 1 || (value !== 0 && active !== value && active !== aligned)) {
       throw new ContextError('context_load_failed');
     }
+    await captureLoadedMemory(worker);
     return active;
   }
 
@@ -1816,27 +1854,8 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     }
 
   async function catalogue(results, local) {
-    const placement = local ? await Promise.all(results.map(({data}, index) => {
-        const worker=workers[index];
-        const model=data.find(item=>item.status?.value==='loaded');
-        const args=model?.status?.args;
-        const portIndex=Array.isArray(args) ? args.indexOf('--port') : -1;
-        const port=portIndex < 0 ? 0 : Number(args[portIndex+1]);
-        if (!localProfileRoot || !worker.devices?.length || !Number.isInteger(port) || port < 1 || port > 65535) {
-          loadedMemory.delete(worker);
-          return null;
-        }
-        const cached=loadedMemory.get(worker);
-        if (cached?.port===port && cached.id===model.id && Date.now() < cached.retryAfter) return cached.memory;
-        const pending = {port,id:model.id,retryAfter:Infinity,memory:null};
-        loadedMemory.set(worker,pending);
-        pending.memory=readLoadedMemory(path.join(localProfileRoot,'logs',`router-gpu-${worker.slot}-out.log`),port,worker.devices)
-          .catch(()=>null).then(report=>{
-            if (!report) pending.retryAfter=Date.now()+2000;
-            return report && {id:model.id,report};
-          });
-        return pending.memory;
-      })) : [];
+    const placement = local ? await Promise.all(results.map(({data}, index) =>
+      observeLoadedMemory(workers[index], data))) : [];
     const groups = new Map();
     const savedConfig = profileManagement?.read();
     const rows = results.flatMap((result,i)=>{
@@ -2232,7 +2251,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     for (const controller of reasoningChecks.values()) controller.abort({stopping:true});
   };
   routeRequest.modelActivity = (req,res) => {
-    beginTrace(req,res,emit);
+    beginTrace(req,res,emit,true);
     res.setHeader('Cache-Control','no-store');
     // Keep short requests visible until the desktop can sample the indicator.
     const phases = [...loadProgress.values()];
@@ -2423,10 +2442,16 @@ async function startGateway(config, securityDir, customGuard, {legacyControl=fal
 }
 if (require.main===module) {
   const configPath=process.argv[2], securityDir=process.argv[3], managed=process.argv[4]==='--gpu-supervisor';
+  let logs;
   (async()=>{
     const config=JSON.parse(fs.readFileSync(configPath,'utf8'));
     const configDir=path.dirname(configPath);
     const root=path.dirname(configDir);
+    if (process.argv.includes('--rotating-logs')) {
+      logs = require('./log-retention.cjs').createLogWriter(root);
+      global.console = new (require('node:console').Console)(logs.sink('https-out.log'), logs.sink('https-error.log'));
+      setInterval(logs.clean, 5 * 60 * 1000).unref();
+    }
     const headers=()=>routerHeaders(configDir,securityDir);
     const keys=()=>routerKeys(configDir,securityDir);
     const remember=makeRecorder(configDir);
@@ -2442,6 +2467,7 @@ if (require.main===module) {
       trackers.forEach(stopTracker=>stopTracker());
       for (const server of servers) server.close();
       if (gpu) await gpu.stopWorkers(workers,headers);
+      logs?.close();
       process.exit(0);
     };
     try {
@@ -2450,7 +2476,7 @@ if (require.main===module) {
         const settings=gpu.readConfig(root);
         if (!settings.workers.length) throw Error('Keine GPU für den Modellserver ausgewählt.');
         const promptCache=createPromptCache(root,{headers,fetchJson:gpu.jsonRequest,warn:message=>console.error(message)});
-        workers=await gpu.startWorkers(root,config,settings,headers,keys().length>0,promptCache);
+        workers=await gpu.startWorkers(root,config,settings,headers,keys().length>0,promptCache,logs);
         workers.forEach(worker=>{worker.root=root});
         try { upgradeReasoningProofs(root,workers); }
         catch { console.warn('Reasoning-Nachweise konnten beim Start nicht übernommen werden.'); }
@@ -2489,6 +2515,6 @@ if (require.main===module) {
       for (const server of servers) server.close();
       throw error;
     }
-  })().catch(e=>{console.error('Gateway-Fehler: '+e.message);process.exit(1);});
+  })().catch(e=>{console.error('Gateway-Fehler: '+e.message);logs?.close();process.exit(1);});
 }
 module.exports={startGateway,validate,handler,routerHeaders,discoveryArgs,withMemoryAdmission,multiGpuHandler,serverInfo};

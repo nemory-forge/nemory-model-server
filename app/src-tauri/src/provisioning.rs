@@ -78,6 +78,7 @@ fn provision(payload:&Path,server:&Path,models:&Path,ip:Ipv4Addr)->Result<(),Str
   write_new(target.join("launcher-v2.ps1"),include_str!("../../network/launcher-v2.ps1")).map_err(|e|e.to_string())?;
   write_new(target.join("network-gateway.cjs"),&crate::network_control::gateway_script()).map_err(|e|e.to_string())?;
   write_new(target.join("gpu-runtime.cjs"),include_str!("../../network/gpu-runtime.cjs")).map_err(|e|e.to_string())?;
+  write_new(target.join("log-retention.cjs"),include_str!("../../network/log-retention.cjs")).map_err(|e|e.to_string())?;
   write_new(target.join("prompt-cache.cjs"),include_str!("../../network/prompt-cache.cjs")).map_err(|e|e.to_string())?;
   write_new(target.join("model-tracker.cjs"),include_str!("../../network/model-tracker.cjs")).map_err(|e|e.to_string())?;
   write_new(target.join("model-startup.cjs"),include_str!("../../network/model-startup.cjs")).map_err(|e|e.to_string())?;

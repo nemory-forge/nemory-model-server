@@ -1,0 +1,5 @@
+- Added log retention under Settings → Logs, with automatic rotation at 32 MiB, configurable archive limits, and confirmed archive deletion. Archives default to 30 days and 500 MiB.
+- Internal status checks no longer fill the activity log. Request search includes active and archived logs and shows the error codes returned by the API.
+- The overview records model memory placement at load time, even while the desktop app is closed.
+- Failed streams are excluded from reusable prompt-cache saves.
+- The interface refreshes less often when activity is unchanged. The bilingual offline manual loads when opened.

@@ -60,6 +60,7 @@ mod profiles;
 mod profile_presets;
 mod runtime_profile;
 mod prompt_cache;
+mod log_retention;
 mod bulk_planner;
 mod storage;
 mod removal;
@@ -125,7 +126,14 @@ fn key(root: &str) -> Option<String> {
     } else { None }
 }
 fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(4)).build().map_err(|e| e.to_string())
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(4))
+        .build().map_err(|e| e.to_string())).clone()
+}
+fn local_catalogue_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(4)).build().ok()).as_ref()
 }
 async fn get_json(c: &reqwest::Client, url: &str, token: &Option<String>) -> Result<Value, String> {
     let mut r = c.get(url);
@@ -285,9 +293,8 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
     let has_gateway=ownership.gateway||gpu_runtime::read(root)?.managed();
     let mut models=None;
     if has_gateway && profile_token.is_some()
-        && let Ok(local)=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(4)).build() {
-        models=get_json(&local,&format!("{control}/nms/local/model-catalogue"),&profile_token).await.ok();
+        && let Some(local)=local_catalogue_client() {
+        models=get_json(local,&format!("{control}/nms/local/model-catalogue"),&profile_token).await.ok();
     }
     if models.is_none() {
         // A running gateway from before the app update can still serve the old catalogue.
@@ -309,7 +316,7 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
                 arg.as_str().is_some_and(|arg| matches!(arg.split('=').next(), Some("--chat-template" | "--chat-template-file" | "--no-jinja")))
             }));
             let bytes = model_path.as_ref().and_then(|p| fs::metadata(p).ok()).map(|m|m.len());
-            let file_missing = model_path.as_ref().is_some_and(|path|
+            let file_missing = bytes.is_none() && model_path.as_ref().is_some_and(|path|
                 fs::symlink_metadata(path).is_err_and(|error| error.kind()==std::io::ErrorKind::NotFound));
             let id = m.get("id").and_then(Value::as_str).unwrap_or("");
             let state = m.pointer("/status/value").and_then(Value::as_str).unwrap_or("unknown");
@@ -648,31 +655,17 @@ fn diagnostic_status(value: &Value) -> Option<u64> {
 
 fn diagnostic_error_code(value: &Value) -> Option<&str> {
     let code = value.as_str()?;
-    matches!(code,
-        "upstream_response_parse_error" | "upstream_chat_template_error" | "upstream_http_error" |
-        "context_length_exceeded" |
-        "upstream_transport_error" | "invalid_api_key" | "model_not_found" | "model_required" |
-        "model_required_for_memory_check" | "invalid_model_request" | "request_too_large" |
-        "model_routing_requires_json" | "gpu_backend_unavailable" | "model_load_failed" |
-        "model_switch_busy" | "model_switch_idle_unknown" | "model_switch_unload_timeout" |
-        "insufficient_shared_ram" | "shared_ram_load_failed" | "memory_check_unavailable" |
-        "model_budget_requires_json" | "request_too_large_for_memory_check" | "invalid_memory_budget" |
-        "ram_budget_exceeded" | "host_estimate_unavailable" | "model_switch_unload_failed" |
-        "shared_ram_state_unknown" | "shared_ram_busy" | "memory_estimate_unavailable" |
-        "insufficient_available_ram" | "invalid_request" | "forbidden" | "not_found" | "request_failed" |
-        "upstream_stream_incomplete" | "upstream_stream_error" | "client_disconnected" | "request_timeout" | "context_not_supported" | "context_invalid" |
-        "model_not_loaded" | "token_preflight_invalid" | "token_preflight_failed" | "method_not_allowed" |
-        "context_profile_unavailable" | "context_changed" | "context_above_model_limit" | "context_load_failed" |
-        "profile_management_unavailable" | "profile_setting_invalid" |
-        "profile_unavailable" | "profile_changed" | "profile_exists" | "profile_busy" | "profile_apply_failed" |
-        "profile_restore_failed" | "cache_session_required" | "cache_operation_failed" |
-        "context_restore_failed" | "context_management_forbidden" | "profile_management_requires_https" |
-        "profile_management_forbidden").then_some(code)
+    // The gateway classifies upstream errors before it writes diagnostics.
+    (code.len() <= 64 && code.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && code.bytes().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'_'))
+        .then_some(code)
 }
 
 fn api_activity_entry(line: &str) -> Option<Value> {
-        let raw = line.strip_prefix("NMS_API ")?;
-        let value = serde_json::from_str::<Value>(raw).ok()?;
+    api_activity_value(&serde_json::from_str(line.strip_prefix("NMS_API ")?).ok()?)
+}
+
+fn api_activity_value(value: &Value) -> Option<Value> {
         let (Some(timestamp), Some(endpoint), Some(state), Some(protocol), Some(duration)) = (
             diagnostic_time(&value["time"]), value["endpoint"].as_str(), value["state"].as_str(),
             value["protocol"].as_str(), value["durationMs"].as_u64(),
@@ -766,6 +759,139 @@ fn find_api_activity(path: &Path, request_id: &str) -> std::io::Result<Vec<Value
     Ok(result)
 }
 
+fn activity_archive(logs: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let archive = match fs::read_dir(logs.join("archive")) {
+        Ok(archive) => archive,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error),
+    };
+    let mut directories = archive.filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    directories.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(directories)
+}
+
+const RECENT_REQUESTS: usize = 50;
+const ACTIVITY_LOG_CHUNK: usize = 32 * 1024;
+
+fn recent_api_entry(raw: &[u8]) -> Option<Value> {
+    let raw = raw.strip_prefix(b"NMS_API ")?;
+    let value = serde_json::from_slice::<Value>(raw).ok()?;
+    // Routine reads are available by request ID and stay out of the default list.
+    if matches!(value["method"].as_str(), None | Some("POST" | "PUT" | "PATCH" | "DELETE"))
+        || diagnostic_status(&value["status"]).is_some_and(|status| status >= 400)
+        || diagnostic_error_code(&value["errorCode"]).is_some() || value["state"] == "aborted"
+    {
+        return api_activity_value(&value);
+    }
+    None
+}
+
+fn recent_api_file(file: &mut fs::File, length: u64, newest_first: &mut Vec<Value>) -> std::io::Result<u64> {
+    let mut position = length;
+    let mut complete_length = None;
+    let mut carry = Vec::new();
+    while position > 0 && newest_first.len() < RECENT_REQUESTS {
+        let length = position.min(ACTIVITY_LOG_CHUNK as u64) as usize;
+        position -= length as u64;
+        let mut bytes = vec![0; length];
+        file.seek(SeekFrom::Start(position))?;
+        file.read_exact(&mut bytes)?;
+        bytes.extend_from_slice(&carry);
+        // The text following the final newline may still be written by the gateway.
+        if complete_length.is_none() {
+            if let Some(newline) = bytes.iter().rposition(|&byte| byte == b'\n') {
+                complete_length = Some(position + newline as u64 + 1);
+                bytes.truncate(newline + 1);
+            } else {
+                carry.clear();
+                continue;
+            }
+        }
+        let first = if position == 0 { 0 } else {
+            bytes.iter().position(|&byte| byte == b'\n').map_or(bytes.len(), |index| index + 1)
+        };
+        newest_first.extend(bytes[first..].rsplit(|&byte| byte == b'\n')
+            .filter_map(recent_api_entry).take(RECENT_REQUESTS - newest_first.len()));
+        bytes.truncate(first.min(ACTIVITY_LOG_CHUNK));
+        carry = bytes;
+    }
+    Ok(complete_length.unwrap_or(0))
+}
+
+#[derive(PartialEq, Eq)]
+struct ActivityLogState {
+    len: u64,
+    created: Option<std::time::SystemTime>,
+    modified: Option<std::time::SystemTime>,
+}
+
+struct RecentApiActivity {
+    root: std::path::PathBuf,
+    current: Option<ActivityLogState>,
+    archive_modified: Option<std::time::SystemTime>,
+    offset: u64,
+    entries: Vec<Value>,
+}
+
+fn read_recent_api_activity(logs: &Path, current: &Path) -> std::io::Result<Vec<Value>> {
+    static CACHE: std::sync::Mutex<Option<RecentApiActivity>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut file = match fs::File::open(current) {
+        Ok(file) => Some(file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let state = file.as_ref().map(|file| file.metadata().map(|meta| ActivityLogState {
+        len: meta.len(), created: meta.created().ok(), modified: meta.modified().ok(),
+    })).transpose()?;
+    let archive_modified = fs::metadata(logs.join("archive")).and_then(|meta| meta.modified()).ok();
+    if let Some(cached) = cache.as_mut().filter(|cached|
+        cached.root == logs && cached.archive_modified == archive_modified)
+    {
+        if cached.current == state { return Ok(cached.entries.clone()); }
+        if let (Some(file), Some(before), Some(now)) = (file.as_mut(), cached.current.as_ref(), state.as_ref()) {
+            if before.created == now.created && now.len > before.len
+                && now.len - cached.offset <= (4 * ACTIVITY_LOG_CHUNK) as u64
+            {
+                file.seek(SeekFrom::Start(cached.offset))?;
+                let mut bytes = Vec::new();
+                file.take(now.len - cached.offset).read_to_end(&mut bytes)?;
+                if let Some(last) = bytes.iter().rposition(|&byte| byte == b'\n') {
+                    cached.offset += last as u64 + 1;
+                    cached.entries.extend(bytes[..last].split(|&byte| byte == b'\n').filter_map(recent_api_entry));
+                    let excess = cached.entries.len().saturating_sub(RECENT_REQUESTS);
+                    cached.entries.drain(..excess);
+                }
+                cached.current = state;
+                return Ok(cached.entries.clone());
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    let offset = match (file.as_mut(), state.as_ref()) {
+        (Some(file), Some(state)) => recent_api_file(file, state.len, &mut entries)?,
+        _ => 0,
+    };
+    if entries.len() < RECENT_REQUESTS {
+        for directory in activity_archive(logs)? {
+            let mut file = match fs::File::open(directory.join("https-out.log")) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let len = file.metadata()?.len();
+            recent_api_file(&mut file, len, &mut entries)?;
+            if entries.len() == RECENT_REQUESTS { break; }
+        }
+    }
+    entries.reverse();
+    *cache = Some(RecentApiActivity { root: logs.into(), current: state, archive_modified, offset, entries: entries.clone() });
+    Ok(entries)
+}
+
 fn read_api_activity(server_root: &Path, request_id: Option<&str>) -> std::io::Result<Vec<Value>> {
     let logs = server_root.join("logs");
     let current = logs.join("https-out.log");
@@ -773,40 +899,14 @@ fn read_api_activity(server_root: &Path, request_id: Option<&str>) -> std::io::R
         let request_id = request_id.to_ascii_lowercase();
         let current_entries = find_api_activity(&current, &request_id)?;
         if !current_entries.is_empty() { return Ok(current_entries); }
-        let archive = match fs::read_dir(logs.join("archive")) {
-            Ok(archive) => archive,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(error) => return Err(error),
-        };
-        let mut directories = archive.filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .map(|entry| entry.path())
-            .collect::<Vec<_>>();
-        directories.sort_unstable_by(|a,b| b.cmp(a));
-        for directory in directories {
+        for directory in activity_archive(&logs)? {
             let entries = find_api_activity(&directory.join("https-out.log"), &request_id)?;
             if !entries.is_empty() { return Ok(entries); }
         }
         return Ok(vec![]);
     }
 
-    let mut file = match fs::File::open(current) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-        Err(error) => return Err(error),
-    };
-    let offset = file.metadata()?.len().saturating_sub(131072);
-    file.seek(SeekFrom::Start(offset))?;
-    let mut bytes = Vec::new();
-    file.take(131072).read_to_end(&mut bytes)?;
-    let mut result = String::from_utf8_lossy(&bytes).lines().filter_map(api_activity_entry)
-        // Routine polling is available by request ID and stays out of the default list.
-        .filter(|entry| matches!(entry["method"].as_str(), None | Some("POST" | "PUT" | "PATCH" | "DELETE"))
-            || diagnostic_status(&entry["status"]).is_some_and(|status| status >= 400)
-            || entry["errorCode"].is_string() || entry["state"] == "aborted")
-        .collect::<Vec<_>>();
-    if result.len() > 50 { result.drain(..result.len()-50); }
-    Ok(result)
+    read_recent_api_activity(&logs, &current)
 }
 
 #[tauri::command]
@@ -856,7 +956,7 @@ async fn gpu_activity()->Result<Value,String>{
     }
     #[test]
     fn finds_current_and_archived_requests_by_id_with_their_own_stream_outcomes() {
-        use std::{fs, path::Path};
+        use std::{fs, io::Write, path::Path};
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target")
             .join(format!("activity-search-{}", getrandom::u64().unwrap()));
         let current = root.join("logs/https-out.log");
@@ -885,8 +985,10 @@ async fn gpu_activity()->Result<Value,String>{
             line(related,200,None,Some("completed")), line(stream_failed,200,Some("upstream_response_parse_error"),Some("failed")), profile_edit)).unwrap();
         fs::write(archive.join("https-out.log"), line(http_500,500,Some("upstream_response_parse_error"),None)).unwrap();
         let latest = super::read_api_activity(&root,None).unwrap();
-        assert_eq!(latest.len(),3);
-        assert_eq!(latest[2]["route"],"/v1/profiles/{id}/context");
+        assert_eq!(latest.len(),5);
+        assert_eq!(latest[0]["requestId"],http_500);
+        assert_eq!(latest[1]["requestId"],ok);
+        assert_eq!(latest[4]["route"],"/v1/profiles/{id}/context");
         for (id,status,outcome) in [(ok,200,Some("completed")), (related,200,Some("completed")),
                                    (stream_failed,200,Some("failed")), (http_500,500,None)] {
             let entries = super::read_api_activity(&root,Some(&id.to_uppercase())).unwrap();
@@ -898,6 +1000,25 @@ async fn gpu_activity()->Result<Value,String>{
             assert_eq!(entry["streamOutcome"].as_str(),outcome);
             assert!(entry.get("private").is_none());
         }
+        let not_found = "0cbd90c0-954d-4c0e-b855-2d38b84616a8";
+        let error = line(not_found,404,Some("route_not_found"),None);
+        let mut writer = fs::OpenOptions::new().append(true).open(&current).unwrap();
+        writer.write_all(error.trim_end().as_bytes()).unwrap();
+        assert_eq!(super::read_api_activity(&root,None).unwrap(), latest);
+        writer.write_all(b"\n").unwrap();
+        drop(writer);
+        let latest = super::read_api_activity(&root,None).unwrap();
+        assert_eq!(latest.len(),6);
+        assert_eq!(latest[5]["requestId"],not_found);
+        assert_eq!(latest[5]["errorCode"],"route_not_found");
+        assert!(super::diagnostic_error_code(&serde_json::json!("prompt text with private data")).is_none());
+        assert!(super::diagnostic_error_code(&serde_json::json!("../private/path")).is_none());
+        let next_archive = root.join("logs/archive/20261202-115627-000-fixture");
+        fs::create_dir(&next_archive).unwrap();
+        fs::rename(&current, next_archive.join("https-out.log")).unwrap();
+        fs::write(&current, &poll).unwrap();
+        assert_eq!(super::read_api_activity(&root,None).unwrap(),latest);
+        fs::remove_dir_all(&next_archive).unwrap();
         assert!(super::read_api_activity(&root,Some("e1ddc2b9-7c51-4819-95b5-a8a32e14ef68")).unwrap().is_empty());
         fs::remove_file(current).unwrap();
         fs::remove_file(archive.join("https-out.log")).unwrap();
@@ -976,7 +1097,7 @@ pub fn run() {
         #[cfg(feature = "local-update-test")]
         let window=if let Some(args)=localization::test_browser_args(){window.additional_browser_args(&args)}else{window};
         window.build()?;}tray::setup(app)}).on_window_event(tray::on_window_event)
-      .invoke_handler(tauri::generate_handler![folder_picker::select_folder,provisioning::setup_options,provisioning::setup_new_instance,provisioning::record_install_locations,runtime_updates::check_runtime_update,runtime_updates::install_runtime_update,runtime_updates::install_vulkan_runtime,gpu_runtime::get_gpu_configuration,gpu_runtime::set_gpu_configuration,app_updates::check_app_update,app_updates::install_app_update,app_updates::confirm_app_update_restart,certificate::certificate_fingerprint,certificate::export_certificate,keys::list_api_keys,keys::change_api_key,model_lifecycle::get_model_lifecycle,model_lifecycle::set_model_lifecycle,startup_model::get_startup_model,startup_model::set_startup_model,server_snapshot,local_model_activity,server_action,model_action,access_action,network_diagnostics,server_activity,api_activity,copy_request_id,gpu_activity,gpu_monitor::gpu_adapters_activity,system_monitor::system_activity,search_huggingface,storage::model_storage,removal::prepare_model_removal,removal::remove_model,preferences::get_startup_preferences,preferences::set_startup_preferences,preferences::get_hf_token,preferences::save_hf_token,preferences::remove_hf_token,tray::set_tray_root,tray::set_tray_language,tray::take_tray_error,tray::take_tray_stop,tray::get_launch_context,network_control::get_network_settings,network_control::set_network_settings,network_control::renew_network_certificate,network_control::ensure_firewall_rules,gguf_metadata::model_metadata,hub::hub_details,hub::hub_capability_cards,hub::start_download,package::start_package_download,package::package_status,package::pause_package,package::dismiss_package,hub::download_status,hub::pause_download,hub::cancel_download,hub::discard_download,hub::pending_downloads,hub::reconcile_auto_models,hub::scan_model_files,bulk_planner::preview_bulk_models,bulk_planner::add_bulk_models,profiles::create_download_profile,profiles::create_local_profile,profiles::add_local_model,profiles::get_profile_settings,profile_presets::suggest_profile_presets,profiles::set_profile_settings,runtime_profile::get_profile_runtime_options,runtime_profile::get_ram_reserve,runtime_profile::set_ram_reserve,prompt_cache::prompt_cache_action])
+      .invoke_handler(tauri::generate_handler![folder_picker::select_folder,provisioning::setup_options,provisioning::setup_new_instance,provisioning::record_install_locations,runtime_updates::check_runtime_update,runtime_updates::install_runtime_update,runtime_updates::install_vulkan_runtime,gpu_runtime::get_gpu_configuration,gpu_runtime::set_gpu_configuration,app_updates::check_app_update,app_updates::install_app_update,app_updates::confirm_app_update_restart,certificate::certificate_fingerprint,certificate::export_certificate,keys::list_api_keys,keys::change_api_key,model_lifecycle::get_model_lifecycle,model_lifecycle::set_model_lifecycle,startup_model::get_startup_model,startup_model::set_startup_model,server_snapshot,local_model_activity,server_action,model_action,access_action,network_diagnostics,server_activity,api_activity,copy_request_id,gpu_activity,gpu_monitor::gpu_adapters_activity,system_monitor::system_activity,search_huggingface,storage::model_storage,removal::prepare_model_removal,removal::remove_model,preferences::get_startup_preferences,preferences::set_startup_preferences,preferences::get_hf_token,preferences::save_hf_token,preferences::remove_hf_token,tray::set_tray_root,tray::set_tray_language,tray::take_tray_error,tray::take_tray_stop,tray::get_launch_context,network_control::get_network_settings,network_control::set_network_settings,network_control::renew_network_certificate,network_control::ensure_firewall_rules,gguf_metadata::model_metadata,hub::hub_details,hub::hub_capability_cards,hub::start_download,package::start_package_download,package::package_status,package::pause_package,package::dismiss_package,hub::download_status,hub::pause_download,hub::cancel_download,hub::discard_download,hub::pending_downloads,hub::reconcile_auto_models,hub::scan_model_files,bulk_planner::preview_bulk_models,bulk_planner::add_bulk_models,profiles::create_download_profile,profiles::create_local_profile,profiles::add_local_model,profiles::get_profile_settings,profile_presets::suggest_profile_presets,profiles::set_profile_settings,runtime_profile::get_profile_runtime_options,runtime_profile::get_ram_reserve,runtime_profile::set_ram_reserve,prompt_cache::prompt_cache_action,log_retention::get_log_retention,log_retention::set_log_retention,log_retention::clear_log_archives])
       .run(context).expect("error while running tauri application");
 }
 #[cfg(test)]

@@ -38,6 +38,7 @@ beforeEach(() => {
     if(name==="get_model_lifecycle") return {loadLastModel:true,idleMinutes:0};
     if(name==="set_model_lifecycle") return args.settings;
     if(name==="server_activity") return [];
+    if(name==="get_log_retention") return {days:30,limitMiB:500,activeBytes:4096,archiveBytes:1048576,archiveFiles:1,retained:0};
     if(name==="api_activity") return [];
     if(name==="local_model_activity") return typeof backend.data.liveModelActivity === "boolean"
       ? {working:backend.data.liveModelActivity,rates:backend.data.liveTokenRates ?? [],phase:backend.data.liveModelPhase} : null;
@@ -75,6 +76,37 @@ beforeEach(() => {
 });
 afterEach(() => {cleanup();vi.restoreAllMocks();});
 const answerConfirmation=async(label:string)=>{await waitFor(()=>expect(document.querySelector(".confirm-modal[open]")).not.toBeNull());const dialog=document.querySelector(".confirm-modal[open]") as HTMLElement;fireEvent.click(within(dialog).getByRole("button",{name:label}));};
+
+it("shows log usage, saves retention limits and confirms archive deletion", async () => {
+  const fallback = backend.invoke.getMockImplementation()!;
+  let logStatus = {days:30,limitMiB:500,activeBytes:4096,archiveBytes:1048576,archiveFiles:1,retained:0};
+  backend.invoke.mockImplementation(async (name, args) => {
+    if (name === "get_log_retention") return logStatus;
+    if (name === "set_log_retention") return logStatus = {...logStatus, days:args.days, limitMiB:args.limitMib};
+    if (name === "clear_log_archives") return logStatus = {...logStatus, archiveBytes:0, archiveFiles:0};
+    return fallback(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button", {name:"Einstellungen"}));
+  const logs = screen.getByRole("region", {name:"Protokolle"});
+  const fields = within(logs);
+  const days = await fields.findByDisplayValue("30");
+  expect(fields.getByDisplayValue("500")).toBeTruthy();
+  expect(fields.getByText(/4 KiB laufende Logs/)).toBeTruthy();
+  fireEvent.change(days, {target:{value:"14"}});
+  fireEvent.click(fields.getByRole("button", {name:"Log-Aufbewahrung übernehmen"}));
+  await fields.findByText("Log-Aufbewahrung gespeichert.");
+  expect(backend.invoke).toHaveBeenCalledWith("set_log_retention", {serverRoot:"D:\\AI\\Server",days:14,limitMib:500});
+  const clear = fields.getByRole("button", {name:"Logarchive jetzt löschen"});
+  fireEvent.click(clear);
+  await answerConfirmation("Abbrechen");
+  expect(backend.invoke).not.toHaveBeenCalledWith("clear_log_archives", expect.anything());
+  fireEvent.click(clear);
+  await answerConfirmation("Löschen");
+  await fields.findByText("Logarchive gelöscht.");
+  expect(fields.getByText(/4 KiB laufende Logs · 0 MiB Archive/)).toBeTruthy();
+  expect(clear).toHaveProperty("disabled", true);
+});
 
 describe("API & Zugang", () => {
   it("edits profile management per key and saves only when confirmed",async()=>{
@@ -1067,7 +1099,7 @@ it("shows the public certificate and exports only on click",async()=>{
   expect(screen.getByText("A".repeat(64))).toBeTruthy();fireEvent.click(button);
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("export_certificate",{serverRoot:"D:\\AI\\Server"}));
   fireEvent.click(screen.getByText("Wie richte ich HTTPS auf einem anderen Gerät ein?"));fireEvent.click(screen.getByRole("button",{name:"Zertifikat erklärt"}));
-  const guide=screen.getByTitle("Nemory Model Server Handbuch");expect(guide.getAttribute("sandbox")).toBe("allow-same-origin");expect(guide.getAttribute("srcdoc")).toContain("HTTPS und das Serverzertifikat");const doc=document.implementation.createHTMLDocument("Handbuch");
+  const guide=await screen.findByTitle("Nemory Model Server Handbuch");expect(guide.getAttribute("sandbox")).toBe("allow-same-origin");expect(guide.getAttribute("srcdoc")).toContain("HTTPS und das Serverzertifikat");const doc=document.implementation.createHTMLDocument("Handbuch");
   doc.body.innerHTML='<span id="guide-app-version" hidden></span><nav><a href="#zertifikat">HTTPS</a></nav><article><section id="zertifikat">Zertifikat</section></article>';
   const scroll=vi.fn();
   doc.getElementById("zertifikat")!.scrollIntoView=scroll;
@@ -1080,7 +1112,7 @@ it("shows the public certificate and exports only on click",async()=>{
 
 it("opens the full offline guide inside the app",async()=>{
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(await screen.findByRole("button",{name:"Handbuch"}));
-  const guide=screen.getByTitle("Nemory Model Server Handbuch");
+  const guide=await screen.findByTitle("Nemory Model Server Handbuch");
   expect(guide.getAttribute("sandbox")).toBe("allow-same-origin");
   expect(guide.getAttribute("srcdoc")).toContain("Modellkatalog und Downloads");
   expect(guide.getAttribute("srcdoc")).toContain("API und Zugang");
@@ -1088,7 +1120,10 @@ it("opens the full offline guide inside the app",async()=>{
   expect(backend.invoke).not.toHaveBeenCalledWith("open_readme");
 });
 it("hides a successful action notice after six seconds",async()=>{
-  backend.data.routerAvailable=false;render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(await screen.findByRole("button",{name:"Server starten"}));
+  backend.data.routerAvailable=false;render(<App/>);
+  const start = await screen.findByRole("button",{name:"Server starten"});
+  await waitFor(()=>expect(start).toHaveProperty("disabled",false));
+  fireEvent.click(start);
   expect(await screen.findByText("Aktion abgeschlossen")).toBeTruthy();
   await waitFor(()=>expect(screen.queryByText("Aktion abgeschlossen")).toBeNull(),{timeout:8000});
 },10000);

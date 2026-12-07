@@ -1,16 +1,12 @@
 import { MemoryPolicySettings } from "./MemoryPolicySettings";
+import { LogRetentionSettings } from "./LogRetentionSettings";
 import { changeDocumentLanguage, errorText, getAppLanguage, hasAppLanguage, saveAppLanguage, t, type AppLanguage } from "./language";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Activity, BookOpen, Boxes, ChevronRight, Download, ExternalLink, Globe2, KeyRound, LayoutGrid, LoaderCircle, LockKeyhole, Play, Plus, RefreshCw, Server, Settings, Square } from "lucide-react";
 import "./App.css";
-import guideHtml from "../ANLEITUNG.html?raw";
-import guideEnglishBody from "../ANLEITUNG.en.html?raw";
-
-import { installGuideNavigation } from "./guideNavigation";
 import { ModelSettingsDialog, type ProfileSettings } from "./ModelSettingsDialog";
 import {CacheLimitSelect, cacheSize, totalCachePresets} from "./CacheLimitSelect";
 import { SetupDialog, type SetupOptions } from "./SetupDialog";
@@ -27,14 +23,22 @@ import { ToggleSwitch } from "./ToggleSwitch";
 import { ApiRequestLog, apiEventText, type ApiEvent } from "./ApiRequestLog";
 import { modelType, fileBadges, quantizationHint, catalogCapabilities, catalogCardEvidence, catalogModelType, modelDetailBadges, canAutoChat, canChat, isExternalWeightFile, isVisionProjector, modelVariants, projectorFiles, profileDisplayLabel, reasoningSummary, type ReasoningValue, type Badge, type CatalogCapability, type ConfirmedCapabilities, type HubCard, type ReportedCapabilities } from "./catalog";
 
-const guideEnglishHtml = guideHtml.slice(0, guideHtml.indexOf("</head>") + "</head>".length)
-  .replace('lang="de"', 'lang="en"')
-  .replace("Nemory Model Server – Handbuch", "Nemory Model Server – Manual") + guideEnglishBody + "</html>";
+const OfflineGuide = lazy(() => import("./OfflineGuide"));
 type ApiKeyEntry = {id:string;name:string;profileManagement?:boolean;advancedProfileManagement?:boolean};
 type Profile = { embeddedTemplate?:boolean; gpuSlot?:number|null; gpuAssignmentMissing?:boolean; slotBusy?:boolean|null; id: string; displayName?: string | null; quantization?: string | null; state: string; path: string | null; size: number | null; fileMissing?: boolean; configuredContext: number | null; loadedContext: number | null; modelContext: number | null; meta: { n_params?: number; ftype?: string } | null; reported?: ReportedCapabilities | null; confirmedCapabilities?: ConfirmedCapabilities | null; reasoningDefault?: ReasoningValue | null; configuredProjector?: string | null; loadedMemory?: LoadedMemory | null; promptCacheOnDisk?: boolean | null };
 type GpuActivity = {gpuPercent:number;vramUsedMiB:number;vramTotalMiB:number};
 type ModelPhase = "loading" | "unloading";
 type ModelActivity = {working:boolean; phase?:ModelPhase; rates:{gpuSlot:number; tokensPerSecond?:number; inputTokens?:number; outputTokens?:number}[]};
+
+function sameModelActivity(previous: ModelActivity | null, current: ModelActivity | null): boolean {
+  if (!previous || !current) return previous === current;
+  return previous.working === current.working && previous.phase === current.phase &&
+    previous.rates.length === current.rates.length && previous.rates.every((sample, index) => {
+      const next = current.rates[index];
+      return sample.gpuSlot === next.gpuSlot && sample.tokensPerSecond === next.tokensPerSecond &&
+        sample.inputTokens === next.inputTokens && sample.outputTokens === next.outputTokens;
+    });
+}
 type StartupSettings = {taskPresent?:boolean;configAvailable?:boolean;appStart:boolean;serverStart:boolean;taskRegistered:boolean};
 type NetworkSettings = { localEnabled: boolean; lanEnabled: boolean; lanAddress: string; httpPort: number; httpsPort: number; internalPort: number };
 type Snapshot = { http: boolean; https: boolean; routerAvailable: boolean; runtimeMissing?: boolean; apiKeyEnabled: boolean | null; apiAvailable: boolean; keyExists: boolean; info: { version?: string; build?: string; gpus?: ActiveGpu[]; gpuMode?: GpuMode; capabilities?: {schemaVersion?: number} } | null; profiles: Profile[]; portConflict?:string|null };
@@ -619,8 +623,8 @@ function App() {
     const [files,packages]=await Promise.all([
       invoke<DownloadJob[]>("download_status"),invoke<PackageJob[]>("package_status"),
     ]);
-    setDownloadJobs(files);
-    setPackageJobs(packages);
+    setDownloadJobs(current => current.length || files.length ? files : current);
+    setPackageJobs(current => current.length || packages.length ? packages : current);
   },[]);
   useEffect(()=>{
     const poll=()=>void pollDownloads().catch(()=>{});
@@ -680,7 +684,18 @@ function App() {
       if(trayError.status==="fulfilled"&&trayError.value)setError(trayError.value); }
     catch (e) { setData(null);setError(String(e)); }
   },[root]);
-  useEffect(() => { if(!setupReady)return; void refresh(); const t=setInterval(()=>void refresh(),5000); return ()=>clearInterval(t); },[refresh,setupReady]);
+  useEffect(() => {
+    if (!setupReady) return;
+    let pending = false;
+    const poll = async () => {
+      if (pending) return;
+      pending = true;
+      try { await refresh(); } finally { pending = false; }
+    };
+    void poll();
+    const timer = setInterval(poll, 5000);
+    return () => clearInterval(timer);
+  }, [refresh, setupReady]);
   useEffect(() => { if(!setupReady||!root)return; invoke<NetworkSettings>("get_network_settings",{serverRoot:root}).then(setNetworkSettings).catch(e=>setError(String(e))); },[root,setupReady]);
   const searchHub = async () => { detailRequest.current++;setSelectedHub("");setDetail(null);setDetailLoading(false);setHubLoading(true);setHubError("");setSearchSuggestion("");setSearched(true);setHub([]);setHubCards(new Map());setHubNext(null);setActiveHubSearch(null);try{
     const repo = query.trim();
@@ -726,7 +741,7 @@ function App() {
       pending = true;
       try {
         const activity = await invoke<ModelActivity | null>("local_model_activity", {serverRoot:root,includeTokenRate});
-        if (active) setLiveModelActivity(activity);
+        if (active) setLiveModelActivity(previous => sameModelActivity(previous, activity) ? previous : activity);
       } catch {
         if (active) setLiveModelActivity(null);
       } finally {
@@ -950,16 +965,7 @@ function App() {
       {tab === "Modellkatalog" && hubError && <StatusToast key={"hub:" + hubError} tone="error" message={errorText(hubError,language)} onDismiss={() => setHubError("")} />}
       {tab === "Modellkatalog" && searchSuggestion && <StatusToast key={"suggestion:" + searchSuggestion} tone="warning" message={searchSuggestion} onDismiss={() => setSearchSuggestion("")} />}
     </div>
-    {tab==="Handbuch" && <><div className="eyebrow">{t("HILFE")}</div><h1>{t("Handbuch")}</h1><p>{t("Einrichtung, Bedienung, Updates und HTTPS-Zertifikat – offline in der App.")}</p><iframe className="guide-frame" title={t("Nemory Model Server Handbuch")} sandbox="allow-same-origin" referrerPolicy="no-referrer" srcDoc={language==="en"?guideEnglishHtml:guideHtml} onLoad={event=>{
-      const doc=event.currentTarget.contentDocument;
-      if(!doc)return;
-      installGuideNavigation(doc,guideSection);
-      const badge=doc.getElementById("guide-app-version");
-      if(badge)void getVersion().then(version=>{
-        badge.textContent="Version "+version;
-        badge.hidden=false;
-      }).catch(()=>{});
-    }}/></>}
+    {tab==="Handbuch" && <><div className="eyebrow">{t("HILFE")}</div><h1>{t("Handbuch")}</h1><p>{t("Einrichtung, Bedienung, Updates und HTTPS-Zertifikat – offline in der App.")}</p><Suspense fallback={null}><OfflineGuide language={language} section={guideSection} /></Suspense></>}
     {tab==="Übersicht" && <><div className="heading"><div><div className="eyebrow">{t("ÜBERSICHT")}</div><h1>{t("Serverübersicht")}</h1><p>{t("Deinen lokalen Modellserver verwalten und überwachen.")}</p></div><div className="pills"><span className="pill"><i className={data?.routerAvailable?"dot on":"dot"}/>{data?.portConflict ? <span title={errorText(data.portConflict,language)}>{t("Port belegt")}</span> : data?.routerAvailable?t("Server bereit"):t("Server nicht erreichbar")}</span><span className="pill">HTTP :{networkSettings?.httpPort ?? 11111} {data?.http?"✓":"–"}</span><span className="pill"><LockKeyhole size={14}/> HTTPS :{networkSettings?.httpsPort ?? 11112} {data?.https?"✓":"–"}</span></div></div>
       <div className="overview-actions">
         {runtimeMissing ? <button className="primary" disabled={busy || runtimeUpdateBusy || runtimeInstalling!==null || nmsInstalling} onClick={()=>{setTab("Einstellungen");if(!activeGpuWorkers.length)void installRuntimeUpdate("llama")}}><Download size={16}/>{t("Laufzeit installieren")}</button> : <div className="overview-server-actions">
@@ -1086,6 +1092,7 @@ function App() {
       checking={runtimeUpdateBusy} failed={selectedRuntimeCheck?.failed??false} installing={runtimeInstalling} progress={runtimeProgress} onCheck={()=>{void checkRuntimeUpdate();void refreshGpuConfiguration()}}
       onInstall={component=>void installRuntimeUpdate(component)} onInstallAll={()=>void installRuntimeUpdate("all")} />
     <div className="divider"/><MemoryPolicySettings serverRoot={root} disabled={!root||settingsBusy||busy} />
+    <div className="divider"/><LogRetentionSettings serverRoot={root} disabled={!root||settingsBusy||busy} confirmAction={confirmAction} />
     {gpuConfiguration && <><div className="divider"/><GpuModeSettings key={root+JSON.stringify(gpuConfiguration.settings)}
       configuration={gpuConfiguration} busy={gpuSettingsBusy || busy || runtimeInstalling!==null || nmsInstalling}
       onRefresh={()=>void refreshGpuConfiguration()} onSave={settings=>void saveGpuConfiguration(settings)}/></>}<div className="divider"/><h2>Hugging Face</h2><label className="field">{t("Hugging-Face-Token (optional)")}<input type="password" autoComplete="off" value={hfToken} onChange={e=>{setHfToken(e.target.value);setHfTokenSaved(false)}} placeholder={t("Für zugangsbeschränkte Modelle")}/></label><p className="hint">{hfTokenSaved?t("Token ist für dein Windows-Benutzerkonto geschützt gespeichert."):t("Das Token wird erst mit Speichern dauerhaft für dein Windows-Benutzerkonto geschützt abgelegt.")}</p><div className="buttons"><button className="button" disabled={settingsBusy||!hfToken.trim()} onClick={()=>void saveToken()}>{t("Token speichern")}</button><button className="button" disabled={settingsBusy||!hfTokenStored} onClick={()=>void clearToken()}>{t("Token entfernen")}</button></div></>}

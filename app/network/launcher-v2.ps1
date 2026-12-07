@@ -4,7 +4,6 @@ $root=$PSScriptRoot
 $exe=Join-Path $root 'bin\llama-server.exe'
 $preset=Join-Path $root 'config\models.ini'
 $pidfile=Join-Path $root 'config\router.pid'
-$stdout=Join-Path $root 'logs\router-out.log'
 $stderr=Join-Path $root 'logs\router-error.log'
 $networkFile=Join-Path $root 'config\api-network.json'
 $net=Get-Content -LiteralPath $networkFile -Raw | ConvertFrom-Json
@@ -15,6 +14,7 @@ if (-not (Test-Path -LiteralPath $node -PathType Leaf)) {
  $node='C:\Program Files\nodejs\node.exe'
 }
 $httpsScript=Join-Path $root 'network-gateway.cjs'
+$logScript=Join-Path $root 'log-retention.cjs'
 $httpsPidFile=Join-Path $root 'config\https-proxy.pid'
 $accessFile=Join-Path $root 'config\server-access.json'
 $keyFile=Join-Path $root 'security\api-key.txt'
@@ -60,9 +60,10 @@ function Get-Status {
  } catch { return 'STARTET / FEHLER - Router noch nicht erreichbar; siehe Logs' }
 }
 function Start-Gateway([bool]$managedGpu) {
- $httpsOut=Join-Path $root 'logs\https-out.log'; $httpsErr=Join-Path $root 'logs\https-error.log'
+ $httpsOut=Join-Path $root 'logs\https-bootstrap-out.log'; $httpsErr=Join-Path $root 'logs\https-bootstrap-error.log'
  $args=@(('"'+$httpsScript+'"'),('"'+$networkFile+'"'),('"'+(Join-Path $root 'security')+'"'))
  if ($managedGpu) { $args+='--gpu-supervisor' }
+ $args+='--rotating-logs'
  $proxy=Start-Process -FilePath $node -ArgumentList $args -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput $httpsOut -RedirectStandardError $httpsErr -PassThru
  Set-Content -LiteralPath $httpsPidFile -Value $proxy.Id -Encoding ascii
  return $proxy
@@ -82,15 +83,6 @@ function Stop-GpuGateway($gateway) {
   if (Test-Path -LiteralPath $signal) { Remove-Item -LiteralPath $signal -Force }
  }
  if (Test-Path -LiteralPath $httpsPidFile) { Remove-Item -LiteralPath $httpsPidFile -Force }
-}
-
-function Archive-Logs {
- $previousLogs=@('router-out.log','router-error.log','router-gpu-1-out.log','router-gpu-1-error.log','router-gpu-2-out.log','router-gpu-2-error.log','https-out.log','https-error.log') | ForEach-Object { Join-Path $root ('logs\'+$_) } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
- if ($previousLogs) {
-  $archive=Join-Path $root ('logs\archive\'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8))
-  New-Item -ItemType Directory -Path $archive -Force | Out-Null
-  foreach ($logFile in $previousLogs) { Move-Item -LiteralPath $logFile -Destination $archive -ErrorAction Stop }
- }
 }
 
 function Start-Router {
@@ -132,7 +124,9 @@ function Start-Router {
   }
   $public=Join-Path $root 'public'
   if (-not (Test-Path -LiteralPath $public)) { New-Item -ItemType Directory -Path $public -Force | Out-Null }
-  Archive-Logs
+  if (-not (Test-Path -LiteralPath $logScript -PathType Leaf)) { throw 'Log-Komponente fehlt.' }
+  & $node $logScript archive-start $root
+  if ($LASTEXITCODE -ne 0) { Write-Warning 'Vorhandene Logs konnten nicht vollständig archiviert werden.' }
   if ($managedGpu) {
    $proxy=Start-Gateway $true
    try {
@@ -201,10 +195,12 @@ function Start-Router {
   if ($idleSeconds -gt 0) { $serverArgs+=@('--metrics','--sleep-idle-seconds',([string]$idleSeconds)) }
   if ($access.apiKeyEnabled) { $serverArgs+=@('--api-key-file',('"'+$keyFile+'"')) }
 
-  $proc=Start-Process -FilePath $exe -ArgumentList $serverArgs -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
-  Set-Content -LiteralPath $pidfile -Value $proc.Id -Encoding ascii
+  $logArgs=@(('"'+$logScript+'"'),'capture-router',('"'+$root+'"'),('"'+$exe+'"'))+$serverArgs
+  $bootstrapOut=Join-Path $root 'logs\router-bootstrap-out.log'
+  $bootstrapError=Join-Path $root 'logs\router-bootstrap-error.log'
+  $proc=Start-Process -FilePath $node -ArgumentList $logArgs -WorkingDirectory $root -WindowStyle Hidden -PassThru -RedirectStandardOutput $bootstrapOut -RedirectStandardError $bootstrapError
   Start-Sleep -Milliseconds 800
-  if ($proc.HasExited) { throw "Server sofort beendet (Code $($proc.ExitCode)); Logs: $stderr" }
+  if ($proc.HasExited -or -not (Get-OwnedRouter)) { throw "Server konnte nicht gestartet werden. Logs: $stderr" }
   if ($startupError.Trim()) {
    [IO.File]::WriteAllText((Join-Path $root 'logs/startup-memory.log'),$startupError.Trim(),[Text.UTF8Encoding]::new($false))
   } elseif (Test-Path -LiteralPath (Join-Path $root 'logs/startup-memory.log')) {

@@ -240,7 +240,9 @@ async function stopWorkers(workers, headers) {
   }));
 }
 
-async function startWorkers(root, network, settings, headers, requireKey, promptCache) {
+async function startWorkers(root, network, settings, headers, requireKey, promptCache, logs) {
+  const {createLogWriter, connectChildLogs} = require('./log-retention.cjs');
+  logs ??= createLogWriter(root);
   const workers = await prepareWorkers(root, settings, promptCache);
   const occupied = new Set([network.internalPort, network.httpPort, network.httpsPort]);
   try {
@@ -248,22 +250,17 @@ async function startWorkers(root, network, settings, headers, requireKey, prompt
       do { worker.port = await allocatePort(); } while (occupied.has(worker.port));
       occupied.add(worker.port);
       const slotName = 'router-gpu-' + worker.slot;
-      const stdout = fs.openSync(path.join(root, 'logs', slotName + '-out.log'), 'a');
-      try {
-        const stderr = fs.openSync(path.join(root, 'logs', slotName + '-error.log'), 'a');
-        try {
-          const args = ['--host','127.0.0.1','--port',String(worker.port),'--models-preset',worker.presetPath,
-            '--models-max','1','--verbosity','4','--path',path.join(root,'public'),
-            '--device',worker.devices.map(device=>device.device).join(','),'--split-mode',worker.mode==='shared'?'layer':'none'];
-          if (worker.idleSeconds) args.push('--metrics','--sleep-idle-seconds',String(worker.idleSeconds));
-          if (requireKey) args.push('--api-key-file',path.join(root,'security','api-key.txt'));
-          worker.child = spawn(worker.exe, args, {
-            cwd:root, windowsHide:true, stdio:['ignore',stdout,stderr],
-            env:{ ...process.env, LLAMA_CACHE:path.join(root,'cache') },
-          });
-          worker.child.once('error', error => { worker.failure = error; });
-        } finally { fs.closeSync(stderr); }
-      } finally { fs.closeSync(stdout); }
+      const args = ['--host','127.0.0.1','--port',String(worker.port),'--models-preset',worker.presetPath,
+        '--models-max','1','--verbosity','4','--path',path.join(root,'public'),
+        '--device',worker.devices.map(device=>device.device).join(','),'--split-mode',worker.mode==='shared'?'layer':'none'];
+      if (worker.idleSeconds) args.push('--metrics','--sleep-idle-seconds',String(worker.idleSeconds));
+      if (requireKey) args.push('--api-key-file',path.join(root,'security','api-key.txt'));
+      worker.child = spawn(worker.exe, args, {
+        cwd:root, windowsHide:true, stdio:['ignore','pipe','pipe'],
+        env:{ ...process.env, LLAMA_CACHE:path.join(root,'cache') },
+      });
+      worker.child.once('error', error => { worker.failure = error; });
+      connectChildLogs(worker.child, logs, slotName);
     }
     await Promise.all(workers.map(async worker => {
       // A ready router must own a live child before we accept model requests.

@@ -336,16 +336,27 @@ function parseLoadedMemory(log, port, devices) {
   };
 }
 
-async function readLoadedMemory(filename, port, devices) {
+async function readLogTail(filename) {
   const file = await fs.promises.open(filename, 'r');
   try {
     const {size} = await file.stat();
     const buffer = Buffer.alloc(Math.min(size, 512 * 1024));
     const {bytesRead} = await file.read(buffer, 0, buffer.length, size - buffer.length);
-    return parseLoadedMemory(buffer.toString('utf8', 0, bytesRead), port, devices);
+    return {text: buffer.toString('utf8', 0, bytesRead), complete: size <= buffer.length};
   } finally {
     await file.close();
   }
+}
+
+async function readLoadedMemory(filename, port, devices) {
+  const current = await readLogTail(filename);
+  const result = parseLoadedMemory(current.text, port, devices);
+  if (result || !current.complete) return result;
+  // The model's allocation report can straddle a log rotation.
+  const previous = require('./log-retention.cjs').recentArchive(filename);
+  if (!previous) return null;
+  const archived = await readLogTail(previous);
+  return parseLoadedMemory(archived.text + '\n' + current.text, port, devices);
 }
 
 if (require.main === module) {

@@ -11,8 +11,13 @@ pub fn inspect(root:&str)->Result<Ownership,String>{
  let active_ports=if net.as_ref().is_some_and(|n|!n.local_enabled&&!n.lan_enabled){router.to_string()}else{format!("{router},{http},{https}")};
  let script=r#"$ErrorActionPreference='Stop';[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)
 $ports=@($env:NMS_PORTS.Split(',')|ForEach-Object {[int]$_})
+$processById=@{}
 $items=@(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {$_.LocalPort -in $ports} | ForEach-Object {
- $p=Get-CimInstance Win32_Process -Filter ("ProcessId="+$_.OwningProcess) -ErrorAction SilentlyContinue
+ $processId=[int]$_.OwningProcess
+ if (-not $processById.ContainsKey($processId)) {
+  $processById[$processId]=Get-CimInstance Win32_Process -Filter ("ProcessId="+$processId) -ErrorAction SilentlyContinue
+ }
+ $p=$processById[$processId]
  @{port=[int]$_.LocalPort;pid=[int]$_.OwningProcess;name=if($p){$p.Name}else{'Unbekannt'};exe=if($p){$p.ExecutablePath}else{''};args=if($p){$p.CommandLine}else{''}}
 })
 ConvertTo-Json -InputObject @($items) -Compress -Depth 3"#;

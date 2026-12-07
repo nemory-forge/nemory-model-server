@@ -74,6 +74,7 @@ pub(crate) fn install(root:&str)->Result<(),String>{
  fs::write(p.join("context-settings.json"),include_str!("../../network/context-settings.json")).map_err(|e|e.to_string())?;
  fs::write(p.join("network-gateway.cjs"),gateway_script()).map_err(|e|e.to_string())?;
  fs::write(p.join("gpu-runtime.cjs"),include_str!("../../network/gpu-runtime.cjs")).map_err(|e|e.to_string())?;
+ fs::write(p.join("log-retention.cjs"),include_str!("../../network/log-retention.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("prompt-cache.cjs"),include_str!("../../network/prompt-cache.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("config/firewall-helper.ps1"),include_str!("../../network/firewall-helper.ps1")).map_err(|e|e.to_string())?;
  sync_discovery(root,false)?;
@@ -117,6 +118,7 @@ pub(crate) fn sync_discovery(root:&str,replace_helper:bool)->Result<(),String>{
   ("model-startup.cjs",include_bytes!("../../network/model-startup.cjs").as_slice()),
   ("network-gateway.cjs",gateway.as_bytes()),
   ("gpu-runtime.cjs",include_bytes!("../../network/gpu-runtime.cjs").as_slice()),
+  ("log-retention.cjs",include_bytes!("../../network/log-retention.cjs").as_slice()),
   ("prompt-cache.cjs",include_bytes!("../../network/prompt-cache.cjs").as_slice()),
   ("config/firewall-helper.ps1",include_bytes!("../../network/firewall-helper.ps1").as_slice()),
  ] {

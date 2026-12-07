@@ -1,0 +1,5 @@
+- Neue Log-Aufbewahrung unter Einstellungen → Protokolle mit automatischer Rotation ab 32 MiB, einstellbaren Archivgrenzen und bestätigtem Löschen der Archive. Standard sind 30 Tage und 500 MiB für Archive.
+- Interne Statusabfragen füllen das Aktivitätsprotokoll nicht mehr. Die Anfragesuche berücksichtigt laufende und archivierte Logs und zeigt die Fehlercodes aus der API.
+- Die Übersicht erfasst die Speicherverteilung beim Laden eines Modells, auch bei geschlossener App.
+- Fehlgeschlagene Streams werden nicht als wiederverwendbarer Prompt-Cache gespeichert.
+- Die Oberfläche aktualisiert sich bei unveränderten Aktivitätsdaten seltener. Das zweisprachige Offline-Handbuch wird erst beim Öffnen geladen.

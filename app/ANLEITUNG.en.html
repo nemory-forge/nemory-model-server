@@ -69,6 +69,9 @@
 <p>Model lists show name and quantization. Context size and the API model ID are separate fields in the profile details. Capability badges identify model-card claims, runtime reports, and verified profile features.</p>
 <p>In <strong>Settings</strong>, configure the app language, folders, Windows startup, whether to reload the last model at server startup, and when an idle model should unload. The next request can load the model again. Closing the window minimizes the app to the Windows notification area. There you can reopen it or quit it. The server can run independently.</p>
 <p>In <strong>My Models</strong>, you can load, unload, and configure profiles. Use <strong>Add all models</strong> to review files already in the model folder and add suitable profiles together. The app skips known profiles. If you confirm a model deletion, the displayed files are permanently removed.</p></section>
+<h3>Log retention</h3>
+<p>Open <strong>Settings → Logs</strong> to see disk usage and change the retention limits. By default, the server keeps up to 30 days and 500 MiB of archives. It removes the oldest archives first when either limit is reached. Active log files rotate at 32 MiB, even when the app is closed.</p>
+<p>Select <strong>Delete log archives now</strong> and confirm to remove archived logs immediately. Active logs are kept. Searching by request ID checks the active log and any retained archives.</p>
 <section id="updates"><h2>Updating the app and runtimes</h2>
 <p>The app checks at startup and every 24 hours while it is open or running in the notification area. You can also check manually in <strong>Settings</strong>. A green check means up to date. A yellow warning icon marks an available update.</p>
 <p>When an app, llama.cpp, CUDA, or AMD/Vulkan update is available, a notification appears. Close it with <strong>×</strong>, or hide notifications for that version. Available updates are still listed in Settings.</p>
