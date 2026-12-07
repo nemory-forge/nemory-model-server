@@ -77,4 +77,14 @@ The standalone setup uses its embedded package when updating an existing install
 
 ## Hosted builds
 
-The same packaging steps can run on GitHub Actions with a GitHub-hosted Windows x64 runner. A future workflow can upload the installer, checksum, and both release notes as a versioned artifact. The release publisher can fetch that artifact for signing after approval. Keep the local build available for testing on actual GPUs.
+Open [Actions → Windows build](https://github.com/nemory-forge/nemory-model-server/actions/workflows/windows-build.yml), select `main`, and choose **Run workflow**. The Windows x64 runner checks the versions, downloads the pinned build inputs, runs the test suites, and packages the desktop app, setup and mDNS helper. The run's **Artifacts** section contains the setup executable, `SHA256SUMS.txt`, and both release notes. The workflow takes the version from the checked-out source and keeps artifacts for 14 days.
+
+The default run produces a preview. For a build intended for publication, set the repository Actions variable `NMS_UPDATE_PUBLIC_KEY` to the official public verification key and select **Embed the official update verification key**. Use the resulting candidate artifact for acceptance testing and signing. Sign after testing, using the existing publisher. The workflow does not have the private signing key or create a release.
+
+The same build entry point is available locally with PowerShell 7.4 or newer and the tools listed above:
+
+```powershell
+pwsh -NoProfile -File app/installer/build_windows.ps1
+```
+
+Use an empty `build/hosted` output directory for each run. Keep local acceptance testing available for install, upgrade, uninstall and real GPUs.
