@@ -2,7 +2,7 @@
 
 Nemory Model Server is a Windows desktop app for running local GGUF models with llama.cpp. It can serve models to Nemory, a self-hosted second brain, and other OpenAI-compatible clients.
 
-- Start and stop the server, see loaded profiles and live GPU status, and view API activity.
+- Start, stop, and restart the server. Monitor generation speed, live GPU status, per-model memory placement, and API activity.
 - Import existing GGUF files or download models from the Hugging Face catalog.
 - Configure model profiles with separate API model IDs, context sizes, and GPU and memory settings.
 - Use the local HTTP or HTTPS API. Private LAN access and API keys are configurable. LAN endpoints are discoverable via DNS-SD.
@@ -10,10 +10,12 @@ Nemory Model Server is a Windows desktop app for running local GGUF models with 
 
 Chat, streaming, tool calls, reasoning, and structured output depend on the selected model, its template, and the installed llama.cpp build. The client executes tools.
 
+![Windows server overview showing the system status and a Qwen model shared across two GPUs](docs/images/windows-overview.png)
+
 ## Getting started
 
 1. Download the Windows x64 installer from [GitHub Releases](https://github.com/nemory-forge/nemory-model-server/releases) and select separate folders for server data and models in the first-run wizard.
-2. In **Settings → Runtimes & updates**, install the llama.cpp runtime for NVIDIA with CUDA or the Vulkan runtime for AMD, according to your GPU. Under **Graphics devices for the model server**, configure up to five GPUs. In **Overview**, select one GPU, run one model per GPU, or split one model across GPUs supported by a common runtime. All modes use the same client API address.
+2. In **Settings → Runtime updates**, install the llama.cpp runtime for NVIDIA with CUDA or the Vulkan runtime for AMD, according to your GPU. Under **Graphics devices for the model server**, configure up to five GPUs. Below the server controls in **Overview**, select **One GPU**, **One model per GPU**, or **One model across GPUs**. The last mode requires a common runtime. All modes use the same client API address.
 3. Under **My models**, add a local GGUF file or download one from the catalog. Start the server and select its profile.
 4. Copy the base URL ending in `/v1` from **API & access** into the client. For HTTPS, import the exported public certificate into that client. If API keys are enabled, configure a bearer key in the client.
 
@@ -29,9 +31,9 @@ For each saved chat, generate a random UUID and send that same header value with
 
 `GET /v1/models` lists profile IDs and their load states. The catalog reads the effective profile preset, the bounded GGUF header, and any matching download manifest. `limits.contextTokens` is the configured context. `limits.maxOutputTokens` is a separate configured output limit. The saved source revision and GGUF quantization are optional.
 
-Confirmed profile capabilities can be recorded in `config/model-api-metadata.json`. A record applies to one effective profile, its local model files and template, and one llama.cpp build/backend. Catalog requests use that record while the model is unloaded. Unknown capabilities are omitted.
+Confirmed profile capabilities are available in the catalog while the model is unloaded. NMS matches most records to the profile, model files, template and llama.cpp build and backend. Practical reasoning results are tied to the model files and chat template, so they can be reused after a runtime or GPU change. A client can request a reasoning check with `verifyReasoning: true` when loading a user-selected profile. Unknown capabilities are omitted.
 
-The file is local to the server installation. With a profile independently verified, use the bundled Node runtime from that server directory to obtain its fingerprint. Replace the ID, backend build, and GPU backend with the verified values.
+Advanced users can record independently verified profile capabilities in the local `config/model-api-metadata.json` file. Use the bundled Node runtime from the server directory to obtain the runtime-specific fingerprint. Replace the ID, backend build, and GPU backend with the verified values.
 
 ```powershell
 .\runtime\node.exe .\profile-metadata.cjs --fingerprint .\config\models-gpu-1.ini verified-profile b12894 cuda
@@ -75,6 +77,8 @@ A JSON error contains the stable `error.code` and the same UUID in `error.reques
 ## GPU and memory
 
 The API routes requests by model ID. Loading checks include the RAM used by integrated GPUs and leave the configured reserve for Windows. Hardware recommendations use the selected devices and model profile. The optional `mmap` setting reads weights from their existing GGUF file. The context and compute buffers still need RAM or VRAM.
+
+**Overview → Model memory** shows backend-reported allocations per loaded model on each GPU and in system RAM. A model shared across GPUs has one bar. **Memory details** shows weights, context and compute buffers, the prompt-cache RAM limit, and saved prompt-cache size when available. File mapping and on-demand SSD reads appear separately from the allocated RAM and GPU buffers.
 
 The tested hardware combination is one NVIDIA card and an AMD integrated GPU. Testing on pairs of dedicated cards is welcome. See the [hardware checks](CONTRIBUTING.md#gpu-testing--gpu-tests).
 
