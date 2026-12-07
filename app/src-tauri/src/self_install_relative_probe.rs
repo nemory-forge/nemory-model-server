@@ -25,10 +25,12 @@ mod tests {
     #[test]
     fn relative_open_uses_original_directory_after_path_replacement() {
         let base = std::env::temp_dir().join(format!("nms-relative-probe-{}-{}", std::process::id(), getrandom::u64().unwrap()));
-        let original = base.join("original"); let moved = base.join("moved");
-        fs::create_dir_all(&original).unwrap(); fs::write(original.join("sample.txt"), b"original").unwrap();
-        let original = dunce::canonicalize(&original).unwrap(); let base = dunce::canonicalize(&base).unwrap();
-        assert_eq!(original.parent(), Some(base.as_path())); assert_eq!(moved.parent(), Some(base.as_path()));
+        fs::create_dir(&base).unwrap();
+        let base = dunce::canonicalize(&base).unwrap();
+        let original = base.join("original");
+        let moved = base.join("moved");
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join("sample.txt"), b"original").unwrap();
         let name: Vec<u16> = original.as_os_str().encode_wide().chain(Some(0)).collect();
         let handle = unsafe { CreateFileW(name.as_ptr(), FILE_GENERIC_READ | FILE_ADD_FILE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, std::ptr::null_mut()) };
         assert_ne!(handle, INVALID_HANDLE_VALUE);

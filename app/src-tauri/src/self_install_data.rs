@@ -215,8 +215,12 @@ fn validate_test_root(path:&Path,protected:&[&Path])->Result<std::path::PathBuf,
  if !path.is_absolute()||path.components().filter(|c|matches!(c,std::path::Component::Normal(_))).count()<2||path.components().any(|c|matches!(c,std::path::Component::ParentDir)){return Err("Der Speicherort ist zu allgemein oder ungültig.".into())}
  for ancestor in path.ancestors(){let meta=std::fs::symlink_metadata(ancestor).map_err(|_|"Speicherort ist nicht vollständig erreichbar.")?;if meta.file_attributes()&0x400!=0{return Err("Verknüpfungen in Speicherorten werden nicht automatisch gelöscht.".into())}}
  let actual=dunce::canonicalize(path).map_err(|_|"Speicherort ist nicht erreichbar.")?;
- let normalize=|p:&Path|p.to_string_lossy().replace('/',"\\").trim_end_matches('\\').to_lowercase();let target=normalize(&actual);
- for item in protected{let other=normalize(item);if target==other||other.starts_with(&(target.clone()+"\\"))||target.starts_with(&(other+"\\")){return Err("Ein geschützter Ordner darf nicht gelöscht werden.".into())}}
+ for item in protected {
+  let protected_root = dunce::canonicalize(item).map_err(|_| "Ein geschützter Ordner konnte nicht eindeutig geprüft werden.")?;
+  if is_within(&actual, &protected_root) || is_within(&protected_root, &actual) {
+   return Err("Ein geschützter Ordner darf nicht gelöscht werden.".into());
+  }
+ }
  Ok(actual)
 }
 /// Preflight prevents a full server cleanup from also traversing a model
@@ -307,6 +311,18 @@ fn disjoint_roots(server:&Path,models:&Path)->Result<(),String>{
   assert!(model_inventory(&models).unwrap_err().contains("Verknüpfungen"));assert_eq!(std::fs::read(other.join("keep.gguf")).unwrap(),b"foreign");std::fs::remove_dir(junction).unwrap();std::fs::remove_file(other.join("keep.gguf")).unwrap();std::fs::remove_dir(models).unwrap();std::fs::remove_dir(other).unwrap();std::fs::remove_dir(base).unwrap();
  }
  #[test]fn rejects_overlapping_model_and_server_folders(){let base=std::env::temp_dir().join(format!("nms-overlap-{}-{}",std::process::id(),getrandom::u64().unwrap()));std::fs::create_dir(&base).unwrap();let server=base.join("server");let models=base.join("models");std::fs::create_dir(&server).unwrap();std::fs::create_dir(&models).unwrap();let nested=server.join("models");std::fs::create_dir(&nested).unwrap();assert!(disjoint_roots(&server,&nested).is_err());assert!(disjoint_roots(&server,&server).is_err());assert!(disjoint_roots(&server,&models).is_ok());std::fs::remove_dir(nested).unwrap();std::fs::remove_dir(server).unwrap();std::fs::remove_dir(models).unwrap();std::fs::remove_dir(base).unwrap();}
- #[test]fn preflight_rejects_broad_or_protected_roots(){let temp=std::env::temp_dir();let root=temp.join(format!("nms-data-preflight-{}",std::process::id()));std::fs::create_dir(&root).unwrap();assert!(validate_test_root(&root,&[temp.as_path()]).is_err());assert!(validate_test_root(Path::new(r"C:\\"),&[]).is_err());assert!(validate_test_root(&root,&[]).is_ok());std::fs::remove_dir(root).unwrap();}
+ #[test]
+ fn preflight_rejects_broad_or_protected_roots() {
+  let temp = std::env::temp_dir();
+  let root = temp.join(format!("nms-data-preflight-{}-{}", std::process::id(), getrandom::u64().unwrap()));
+  std::fs::create_dir(&root).unwrap();
+  let windows_path = std::fs::canonicalize(&temp).unwrap();
+  for protected in [&temp, &windows_path] {
+   assert!(validate_test_root(&root, &[protected.as_path()]).is_err());
+  }
+  assert!(validate_test_root(Path::new(r"C:\"), &[]).is_err());
+  assert!(validate_test_root(&root, &[]).is_ok());
+  std::fs::remove_dir(root).unwrap();
+ }
  #[test]fn discovery_rejects_relative_paths_and_reads_only_the_selected_installation(){let registry=RegKey::predef(HKEY_CURRENT_USER);let name=format!("Software\\NmsDataTest-{}-{}",std::process::id(),getrandom::u64().unwrap());let(parent,created)=registry.create_subkey_with_flags(&name,KEY_ALL_ACCESS).unwrap();assert_eq!(created,REG_CREATED_NEW_KEY);let(key,_)=parent.create_subkey("ab-12").unwrap();key.set_value("ServerRoots",&r#"["D:\\AI\\Server"]"#).unwrap();key.set_value("ModelRoots",&r#"["D:\\AI\\Models"]"#).unwrap();assert_eq!(load(&parent,"ab-12").unwrap().model_roots.len(),1);assert!(load(&parent,"other").is_err());key.set_value("ModelRoots",&r#"["../escape"]"#).unwrap();assert!(load(&parent,"ab-12").is_err());drop(key);parent.delete_subkey("ab-12").unwrap();drop(parent);registry.delete_subkey(name).unwrap();}
 }
