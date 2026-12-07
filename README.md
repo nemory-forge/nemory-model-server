@@ -7,15 +7,18 @@ Nemory Model Server is a Windows desktop app for running local GGUF models with 
 - Configure model profiles with separate API model IDs, context sizes, and GPU and memory settings.
 - Use the local HTTP or HTTPS API. Private LAN access and API keys are configurable. LAN endpoints are discoverable via DNS-SD.
 - Export the public HTTPS certificate for certificate verification on a client such as Nemory.
+- Search API activity by request ID and limit how long log archives stay on disk.
 
 Chat, streaming, tool calls, reasoning, and structured output depend on the selected model, its template, and the installed llama.cpp build. The client executes tools.
 
 ![Windows server overview showing the system status and a Qwen model shared across two GPUs](docs/images/windows-overview.png)
 
+The screenshot shows a test instance with custom ports. Use the addresses shown under **API & Access** in your installation.
+
 ## Getting started
 
 1. Download the Windows x64 installer from [GitHub Releases](https://github.com/nemory-forge/nemory-model-server/releases) and select separate folders for server data and models in the first-run wizard.
-2. In **Settings → Runtime updates**, install the llama.cpp runtime for NVIDIA with CUDA or the Vulkan runtime for AMD, according to your GPU. Under **Graphics devices for the model server**, configure up to five GPUs. Below the server controls in **Overview**, select **One GPU**, **One model per GPU**, or **One model across GPUs**. The last mode requires a common runtime. All modes use the same client API address.
+2. In **Settings → Runtime updates**, install CUDA for NVIDIA or Vulkan for compatible adapters. Under **Graphics devices for the model server**, configure up to five GPUs. In **Overview**, select **One GPU**, **One model per GPU**, or **One model across GPUs**. Sharing one model requires a common runtime across the selected devices. All modes use the same client API address.
 3. Under **My models**, add a local GGUF file or download one from the catalog. Start the server and select its profile.
 4. Copy the base URL ending in `/v1` from **API & access** into the client. For HTTPS, import the exported public certificate into that client. If API keys are enabled, configure a bearer key in the client.
 
@@ -36,7 +39,7 @@ Confirmed profile capabilities are available in the catalog while the model is u
 Advanced users can record independently verified profile capabilities in the local `config/model-api-metadata.json` file. Use the bundled Node runtime from the server directory to obtain the runtime-specific fingerprint. Replace the ID, backend build, and GPU backend with the verified values.
 
 ```powershell
-.\runtime\node.exe .\profile-metadata.cjs --fingerprint .\config\models-gpu-1.ini verified-profile b12894 cuda
+.\runtime\node.exe .\profile-metadata.cjs --fingerprint .\config\models-gpu-1.ini verified-profile BACKEND_BUILD cuda
 ```
 
 Record only values you have verified. This example represents a profile that accepts a Boolean reasoning switch and enables it by default.
@@ -74,6 +77,8 @@ Each HTTP response has a server-generated UUID in `X-Request-ID`. Send an option
 
 A JSON error contains the stable `error.code` and the same UUID in `error.request_id`. If an SSE response has already started, a backend error is sent as `event: error` with that JSON error in its `data` field, when the connection is still open. A failed stream omits the successful `[DONE]` marker. The desktop activity details show the HTTP status separately from the stream outcome.
 
+**Settings → Logs** shows disk usage for active logs and archives. Since 1.0.23, active logs rotate at 32 MiB. By default, archives are kept for up to 30 days and 500 MiB in total. You can adjust both limits or delete archives after confirming. Active logs remain available when archives are deleted.
+
 ## GPU and memory
 
 The API routes requests by model ID. Loading checks include the RAM used by integrated GPUs and leave the configured reserve for Windows. Hardware recommendations use the selected devices and model profile. The optional `mmap` setting reads weights from their existing GGUF file. The context and compute buffers still need RAM or VRAM.
@@ -86,7 +91,7 @@ The tested hardware combination is one NVIDIA card and an AMD integrated GPU. Te
 
 Download installers from [GitHub Releases](https://github.com/nemory-forge/nemory-model-server/releases). See the [release notes](docs/releases/) in English and German.
 
-Starting with version 1.0.21, the app checks GitHub Releases for signed updates. To move from 1.0.20 or earlier, download a signed release installer and run it once over the existing installation. For an offline upgrade, keep the matching `.exe.sig` beside the installer.
+The app checks GitHub Releases for signed updates starting with version 1.0.21. The same Windows installer is used for fresh installations and updates. To move from 1.0.20 or earlier, run the signed installer once over the existing installation. For an offline upgrade, keep the matching `.exe.sig` beside the installer.
 
 ## Development
 

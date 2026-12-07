@@ -1,6 +1,8 @@
 # NMS-API für Profilinformationen und Kontextwahl
 
-## Tokenprüfung und Fähigkeitsangaben ab 1.0.4
+Der aktuelle Vertrag verwendet die versionierten Pfade aus der [API-Übersicht](API.md).
+
+## Tokenprüfung und Fähigkeitsangaben
 
 `GET /v1/server` meldet den Endpunkt unter
 `capabilities.tokenPreflight: {"path":"/v1/profiles/{id}/token-preflight","requiresLoadedModel":true}`.
@@ -78,7 +80,7 @@ als Terminalereignisse. Bei `response.failed` meldet der Gateway ein redigiertes
 SSE-Fehlerereignis mit Anfrage-ID. EOF ohne Terminalereignis bleibt
 `upstream_stream_incomplete`. Für Chat Completions gilt weiterhin `[DONE]`.
 
-Ab NMS 1.0.1 ergänzt dieser Vertrag die Nemory-Integration. HTTP und HTTPS liefern denselben lesenden Modellkatalog. Nemory kann die Angaben auch bei entladenen Profilen abrufen.
+HTTP und HTTPS liefern denselben lesenden Modellkatalog. Nemory kann die Angaben auch bei entladenen Profilen abrufen.
 
 ## Modellkatalog
 
@@ -90,7 +92,7 @@ Ab NMS 1.0.1 ergänzt dieser Vertrag die Nemory-Integration. HTTP und HTTPS lief
 
 ## Kontextwahl in Windows und Nemory
 
-Die Windows-App bietet heute **Standard**, **4K**, **8K**, **16K** und eine direkte Zahleneingabe. **Standard** setzt die Profilkonfiguration auf `0` und übernimmt damit den Modell- oder Serverstandard. Dieselben Optionen soll Nemory aus der API übernehmen können. Die API beschreibt zusätzlich, welche Änderungen für das konkrete Profil freigegeben sind.
+Die Windows-App bietet **Standard**, **4K**, **8K**, **16K** und eine direkte Zahleneingabe. **Standard** setzt die Profilkonfiguration auf `0` und übernimmt damit den Modell- oder Serverstandard. Clients lesen die gültigen Optionen für das ausgewählte Profil aus `contextOptions` und prüfen ihre Schreibberechtigung über `capabilities.contextManagement.authorized`.
 
 - **Vorhandenes Profil auswählen.** Nemory sendet die gewünschte Modell-ID im Feld `model`.
 - **Benutzerdefinierten Wert speichern.** Eine eigene Verwaltungsoperation ändert die Kontextgröße des ausgewählten Windows-Profils. Beispielsweise speichert Nemory `12000` Token für dieses Profil. Die API-ID bleibt stabil. Das Windows-Einstellungsfenster zeigt den gespeicherten Wert nach dem Neuladen an.
@@ -114,11 +116,11 @@ Die dauerhafte Änderung nutzt dieselbe Profilvalidierung wie die Windows-App. N
 
 JSON-Fehler enthalten `error.code` und `error.request_id`. Ab NMS 1.0.2 lautet der gemeinsame Fehlercode `context_management_forbidden` bei fehlender Freigabe oder bei HTTP (Status 403). Weitere Fehlercodes sind `context_changed`, `context_above_model_limit`, `model_switch_busy`, `insufficient_shared_ram` und `context_load_failed`.
 
-## Abnahme
+## Client-Integration prüfen
 
-1. Kontextoptionen, konfigurierte und aktive Größe sowie verwandte Profile lesend bereitstellen und in der Nemory-Modellauswahl anzeigen.
-2. Die dauerhafte benutzerdefinierte Änderung mit demselben Validierungsweg wie in der Windows-App anbinden. Gültigen Wert, Standard, Speichermangel, ein belegtes Profil und fehlenden Verwaltungszugriff prüfen.
-3. Den optionalen Ladeauftrag für einen temporären Wert ergänzen und prüfen, dass ein regulärer Ladevorgang anschließend wieder den gespeicherten Wert verwendet.
+1. Kontextoptionen, konfigurierte und aktive Größe sowie verwandte Profile im Modellkatalog prüfen.
+2. Mit einem Testprofil einen gültigen Wert und den Standard speichern. Speichergrenzen, belegte Profile und fehlenden Verwaltungszugriff prüfen.
+3. Mit einem temporären Wert laden und anschließend prüfen, dass ein regulärer Ladevorgang wieder den gespeicherten Wert verwendet.
 
 Ein Katalogabruf liest die Profildaten. Ein gewöhnlicher Chat-Aufruf nutzt das ausgewählte Profil. Kontextänderungen erfolgen über die dafür vorgesehenen Operationen.
 

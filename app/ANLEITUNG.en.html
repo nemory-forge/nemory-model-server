@@ -88,7 +88,7 @@
 <section id="client"><h2>Set up the client</h2>
 <h3>Import the certificate and API key directly in Nemory</h3>
 <ol>
-<li>Open the model server connection settings in Nemory. Use the HTTPS API URL from <strong>API &amp; Access</strong>, such as <code>https://192.168.1.20:11112/v1</code>.</li>
+<li>Open the model server connection settings in Nemory. Use the HTTPS API URL from <strong>API &amp; Access</strong>, such as <code>https://SERVER_ADDRESS:11112/v1</code>.</li>
 <li>Import the saved public PEM file directly into that connection. Verify the fingerprint as shown below before trusting the certificate. Keep certificate verification enabled.</li>
 <li>If the model server requires an API key, choose <strong>Copy</strong> next to the key under <strong>API &amp; Access → API key</strong> and import it into the same Nemory connection. If authentication is off, leave the API key field empty.</li>
 <li>Save and test the connection in Nemory.</li>
@@ -96,9 +96,9 @@
 <h3>Verify the certificate and use it with other clients</h3>
 <ol><li>Copy the public PEM file to the client over a trusted channel.</li><li>Compare its SHA-256 fingerprint with the one shown in the server app:</li></ol>
 <pre>openssl x509 -in NMS-Zertifikat.pem -noout -fingerprint -sha256</pre>
-<ol start="3"><li>Configure the client to trust this server certificate and keep certificate verification enabled.</li><li>Use the HTTPS URL from <strong>API &amp; Access</strong>. The IP address or hostname must appear in the certificate.</li><li>Test the connection. Change the example IP address and certificate path to match your setup:</li></ol>
-<pre>curl --cacert NMS-Zertifikat.pem https://192.168.1.20:11112/health</pre>
-<p>On success, the server returns <code>{"status":"ok"}</code>. For an OpenAI-compatible client, use the base URL with <code>/v1</code>, for example <code>https://192.168.1.20:11112/v1</code>.</p></section>
+<ol start="3"><li>Configure the client to trust this server certificate and keep certificate verification enabled.</li><li>Use the HTTPS URL from <strong>API &amp; Access</strong>. The IP address or hostname must appear in the certificate.</li><li>Test the connection. Replace SERVER_ADDRESS and, if needed, the port with the values from <strong>API &amp; Access</strong>. Adjust the path to the PEM certificate.</li></ol>
+<pre>curl --cacert NMS-Zertifikat.pem https://SERVER_ADDRESS:11112/health</pre>
+<p>If API keys are enabled, add <code>-H "Authorization: Bearer NMS_API_KEY"</code> and replace <code>NMS_API_KEY</code> with your key. In Windows PowerShell, use <code>curl.exe</code>.</p><p>On success, the server returns <code>{"status":"ok"}</code>. For an OpenAI-compatible client, use the base URL with <code>/v1</code>, for example <code>https://SERVER_ADDRESS:11112/v1</code>.</p></section>
 <section id="fehler"><h2>Troubleshooting</h2>
 <table><thead><tr><th>Symptom</th><th>What to check</th></tr></thead><tbody>
 <tr><td>Server unreachable</td><td>Check that the server is running, and verify the IP address, port, network access, and private-network firewall rules.</td></tr>

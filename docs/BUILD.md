@@ -3,9 +3,8 @@
 ## Prerequisites
 
 - Windows x64 with Microsoft Edge WebView2 Runtime for running development builds.
-- Node.js 24 with npm.
-- Rust stable with the `x86_64-pc-windows-msvc` target, Visual Studio C++ Build Tools, and the Windows SDK.
-- Python 3.10 or newer for packaging and packaging tests.
+- Node.js 24 with npm, Rust with the `x86_64-pc-windows-msvc` target, Visual Studio C++ Build Tools, and the Windows SDK.
+- Python 3.10 or newer for packaging and packaging tests. For the same tool versions as GitHub, see the [Windows build workflow](../.github/workflows/windows-build.yml).
 - [cargo-about 0.9.3](https://github.com/EmbarkStudios/cargo-about/releases/tag/0.9.3) to generate the Rust dependency licenses for the installer. Put `cargo-about.exe` on PATH or pass its path as `--cargo-about` when packaging.
 
 Run the commands in PowerShell. Start at the repository root. The following commands run the UI build and tests that do not require a model server.
@@ -28,10 +27,20 @@ The Rust and gateway suites mark some tests as requiring a dedicated Windows acc
 
 ## Build the installer
 
-These steps use the project's Windows installer. From the repository root, first run `npm ci` and `npm run build` in `app` as above. Then run this from the repository root in a dedicated PowerShell session. Set the release version and choose an empty build-output location.
+Build and accept the release locally before pushing it to GitHub. From the repository root, run the same entry point as the Windows runner with PowerShell 7.4 or newer. It checks the source version and both changelogs, downloads the pinned build inputs, runs the test suites, and creates the Windows installer.
 
 ```powershell
-$releaseVersion = '1.0.21'
+pwsh -NoProfile -File app/installer/build_windows.ps1
+```
+
+Use an empty `build/hosted` output directory for each run. The installer, checksum, and both changelogs are in `build/hosted/artifact`. Test a fresh install, an upgrade, and uninstall in isolation. For changes to model operation, also test the affected profiles and GPU modes with a local server. The default build is a preview. An official release candidate requires the public update key and the `-ReleaseCandidate` switch.
+
+### Package from prepared inputs
+
+Use these steps when the build inputs are already available locally. First run `npm ci` and `npm run build` in `app` as above. Then run this from the repository root in a dedicated PowerShell session with an empty build-output location.
+
+```powershell
+$releaseVersion = (Get-Content -LiteralPath app/package.json -Raw | ConvertFrom-Json).version
 $buildRoot = Join-Path (Get-Location) 'build'
 New-Item -ItemType Directory -Path $buildRoot -Force | Out-Null
 
@@ -51,17 +60,19 @@ cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path a
 if ($LASTEXITCODE -ne 0) { throw 'mDNS build failed.' }
 ```
 
-Prepare a directory containing the Windows x64 Node.js binary at `runtime/node.exe` and the matching release's full license at `licenses/Node-LICENSE.txt`. Obtain the Windows x64 WebView2 installer with the SHA-256 pinned in [the packaging script](../app/installer/build_self_setup.py). The packaging script reads the frontend notices from the dependencies installed by `npm ci`, generates the Rust notices from the pinned Cargo dependencies and includes all three reports in the installer. Set the next two variables to your input paths and make sure `build/package` does not exist before packaging. See [Third-party components](THIRD_PARTY.md).
+Prepare a directory containing the Windows x64 Node.js binary at `runtime/node.exe` and the matching release's full license at `licenses/Node-LICENSE.txt`. Use the WebView2 installer URL and SHA-256 pinned in the [Windows build entry point](../app/installer/build_windows.ps1). Pass that checksum explicitly to the packaging script. The script generates the frontend and Rust dependency notices and includes them in the installer. Set the input paths and checksum below and make sure `build/package` is available as a new directory. See [Third-party components](THIRD_PARTY.md).
 
 ```powershell
 $runtimePayload = 'C:\path\to\gateway-payload'
 $webViewInstaller = 'C:\path\to\WebView2Installer.exe'
+$webViewSha256 = 'SHA256_FROM_WINDOWS_BUILD_SCRIPT'
 py -3 app/installer/build_self_setup.py `
   --runtime $runtimePayload `
   --app (Join-Path $buildRoot 'app/x86_64-pc-windows-msvc/release/app.exe') `
   --starter (Join-Path $buildRoot 'installer/x86_64-pc-windows-msvc/release/app.exe') `
   --mdns (Join-Path $buildRoot 'mdns/x86_64-pc-windows-msvc/release/nms-mdns.exe') `
   --webview $webViewInstaller `
+  --webview-sha256 $webViewSha256 `
   --output (Join-Path $buildRoot 'package')
 ```
 
@@ -77,7 +88,7 @@ The standalone setup uses its embedded package when updating an existing install
 
 ## Hosted builds
 
-Open [Actions → Windows build](https://github.com/nemory-forge/nemory-model-server/actions/workflows/windows-build.yml), select `main`, and choose **Run workflow**. The Windows x64 runner checks the versions, downloads the pinned build inputs, runs the test suites, and packages the desktop app, setup and mDNS helper. The run's **Artifacts** section contains the setup executable, `SHA256SUMS.txt`, and both release notes. The workflow takes the version from the checked-out source and keeps artifacts for 14 days.
+After local acceptance, push the reviewed source to `main`. Open [Actions → Windows build](https://github.com/nemory-forge/nemory-model-server/actions/workflows/windows-build.yml), select `main`, and choose **Run workflow**. GitHub builds and tests the source again. The run's **Artifacts** section contains the setup executable, `SHA256SUMS.txt`, and both release notes. The workflow takes the version from the checked-out source and keeps artifacts for 14 days.
 
 The default run produces a preview. For acceptance testing of an official build, set the repository Actions variable `NMS_UPDATE_PUBLIC_KEY` to the official public verification key and select **Embed the official update verification key**.
 
@@ -87,10 +98,4 @@ Set up the GitHub Actions environment `release` once. Restrict its deployment br
 
 For existing installations of version 1.0.20 or earlier, download the new Windows installer from GitHub Releases and run it once over the existing installation. Keep the matching `.exe.sig` beside it for an offline upgrade. After the upgrade, the app checks GitHub directly.
 
-The same build entry point is available locally with PowerShell 7.4 or newer and the tools listed above:
-
-```powershell
-pwsh -NoProfile -File app/installer/build_windows.ps1
-```
-
-Use an empty `build/hosted` output directory for each run. Keep local acceptance testing available for install, upgrade, uninstall and real GPUs.
+After publication, check the release assets, the installer checksum and signature, and the version in the update manifest. Confirm that the previous app version detects the update from GitHub Releases.

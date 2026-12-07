@@ -14,7 +14,7 @@ Seit 1.0.14 nutzen der Modellkatalog und die Serververwaltung einheitliche `/v1`
 | `POST /v1/embeddings` | Vektoren für passende Profile |
 | `POST /v1/responses`, `POST /v1/completions` | Bestehende Kompatibilitätsrouten. Der Funktionsumfang hängt von Profil und Laufzeit ab. |
 
-Chat und Katalog behalten ihre OpenAI-kompatiblen Pfade. Verwaltungsrouten sind NMS-Erweiterungen. Ab 1.0.15 entfallen die Netzwerk-Aliase aus der Umstellungsphase. Verwende `/v1/server` für Serverinformationen. Pfadangaben mit `{id}` in der Serverantwort sind Vorlagen für eine URL-kodierte Profil-ID.
+Chat und Katalog verwenden OpenAI-kompatible Pfade. Die Profilverwaltung ist eine NMS-Erweiterung. Verwende `/v1/server` und `/v1/models`. Die früheren Netzwerkpfade `/server-info.json` und `/models` liefern ab 1.0.15 HTTP 404 mit `route_not_found`. Ersetze `{id}` in Pfadvorlagen durch die URL-kodierte Profil-ID.
 
 ## Modelleintrag
 
@@ -50,7 +50,7 @@ Chat und Katalog behalten ihre OpenAI-kompatiblen Pfade. Verwaltungsrouten sind 
 | `runtimeSettings` | Optional bei erkannter llama.cpp-Laufzeit. `supportedFields` nennt Optionen des Builds. `configured` nennt die Profilwerte, `loaded` erscheint bei geladenem Profil. `files` meldet die Zuordnung externer Gewichte und eines Entwurfsmodells als boolesche Werte. |
 | `architecture`, `context_length`, `created`, `owned_by`, `aliases`, `tags` | Kompatibilitätsangaben, soweit verfügbar. `context_length` kann die Modellangabe sein. Für den aktiven Kontext verwende `limits.activeContextTokens` oder den Token-Preflight. |
 
-Die Startargumente, das rohe Preset und lokale Datei- und Cache-Pfade des Workers werden im LAN-Katalog ausgelassen. Die Windows-App liest interne Daten über ihren geschützten Loopback-Zugriff. Ein Katalogabruf lädt kein Modell. Das frühere `?reload=1` kann Profile nur am internen Loopback-Port der Windows-App neu einlesen.
+Die Startargumente, das rohe Preset und lokale Datei- und Cache-Pfade des Workers bleiben intern. Die Windows-App liest interne Daten über ihren geschützten Loopback-Zugriff. Der öffentliche Katalogabruf liest Profile, ohne sie zu laden oder neu einzulesen.
 
 Die Runtime-Angaben stehen auch bei entladenen Profilen zur Verfügung. Sie beschreiben die vom Build erkannten Optionen und die konfigurierten Werte. GPU-Belegung und tatsächliche Tensor-Verteilung werden separat gemessen. Die Profilverwaltung bietet die freigegebenen skalaren Felder über `GET /v1/profiles/{id}` an. Dateipfade und freie Tensor-Zuordnungen werden in der Windows-App eingerichtet.
 
@@ -114,3 +114,4 @@ Ab 1.0.17 unterbrechen reine Statusabfragen auf `/props` und `/slots` mit `autol
 - Bei aktivem Schlüsselmodus wird `Authorization: Bearer <Schlüssel>` erwartet. Reguläre Modellaufrufe und Verwaltungsberechtigungen bleiben getrennt. Profilverwaltung und temporäre Überschreibungen behalten ihre HTTPS- und Schlüsselprüfungen.
 - HTTP und HTTPS veröffentlichen denselben Modellkatalog. HTTPS nutzt weiterhin das NMS-Zertifikat. LAN-Erkennung und der Prompt-Cache-Header `X-NMS-Cache-Session` behalten ihr bisheriges Format.
 - Antworten enthalten `X-Request-ID`. Eine gültige UUID aus `X-Correlation-ID` ordnet zusammengehörige Anfragen zu. Fehler enthalten den stabilen `error.code` und `error.request_id`. Ein SSE-Fehler endet ohne erfolgreiches `[DONE]`. Ausführliche Anfragedetails sind in der Windows-App anhand der Anfrage-ID auffindbar.
+- Ab 1.0.23 umfasst die Suche in der Windows-App laufende Logs und vorhandene Archive. Aufbewahrung, Speichergrenze und Löschen der Archive werden unter **Einstellungen → Protokolle** verwaltet. Die Aufbewahrungsregeln haben keinen Einfluss auf den Prompt-Cache.
