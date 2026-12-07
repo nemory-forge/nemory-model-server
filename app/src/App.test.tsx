@@ -907,9 +907,10 @@ describe("Modellkatalog",()=>{
   expect(await screen.findByText("Gespeicherte Profile und lokale GGUF-Dateien.")).toBeTruthy();
   expect(await screen.findByRole("button",{name:"Laden"})).toHaveProperty("disabled",true);
   fireEvent.click(screen.getByRole("button",{name:"Einstellungen für qwen3.8-27b-8k"}));
-  expect(await screen.findByText("Die Einstellungen werden beim nächsten Serverstart übernommen.")).toBeTruthy();
-  fireEvent.click(screen.getByRole("button",{name:"16K"}));
-  fireEvent.click(screen.getByRole("button",{name:"Speichern"}));
+  const settings = within(await screen.findByRole("dialog",{name:"Modelleinstellungen"}));
+  expect(settings.getByText("Die Einstellungen werden beim nächsten Serverstart übernommen.")).toBeTruthy();
+  fireEvent.click(settings.getByRole("button",{name:"16K"}));
+  fireEvent.click(settings.getByRole("button",{name:"Speichern"}));
   expect(await screen.findByText(/Sie gelten ab dem nächsten Serverstart/)).toBeTruthy();
   await answerConfirmation("Bestätigen");
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("set_profile_settings",expect.objectContaining({
