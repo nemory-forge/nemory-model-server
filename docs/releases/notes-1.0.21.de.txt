@@ -1,0 +1,3 @@
+- App-Updates werden über GitHub Releases gesucht und heruntergeladen.
+- Für den Wechsel von Version 1.0.20 oder älter einmal das neue Windows-Setup starten. Modelle und Einstellungen bleiben beim Update erhalten.
+- Die Windows-Tests für geschützte Ordner berücksichtigen unterschiedliche Schreibweisen desselben Pfads.

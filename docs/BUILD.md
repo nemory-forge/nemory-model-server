@@ -31,7 +31,7 @@ The Rust and gateway suites mark some tests as requiring a dedicated Windows acc
 These steps use the project's Windows installer. From the repository root, first run `npm ci` and `npm run build` in `app` as above. Then run this from the repository root in a dedicated PowerShell session. Set the release version and choose an empty build-output location.
 
 ```powershell
-$releaseVersion = '1.0.20'
+$releaseVersion = '1.0.21'
 $buildRoot = Join-Path (Get-Location) 'build'
 New-Item -ItemType Directory -Path $buildRoot -Force | Out-Null
 
@@ -69,7 +69,7 @@ The resulting executable is `build/package/Nemory-Model-Server-Setup.exe`. Insta
 
 ## Signed updates
 
-For an official build, set `NMS_UPDATE_PUBLIC_KEY` to the production **public** update key before running the Cargo commands. The official updater uses the HTTPS feed defined in `app/src-tauri/src/app_updates.rs`. Publication signs the executable and binds its version in the signed comment. The update feed, package filename, and signer must match the app's configuration. Keep private signing keys and passwords outside this repository and the build payload. Local test fixtures use a dedicated public verification key and signature.
+For an official build, set `NMS_UPDATE_PUBLIC_KEY` to the production **public** update key before running the Cargo commands. The official updater reads [the latest GitHub release manifest](https://github.com/nemory-forge/nemory-model-server/releases/latest/download/latest.json). Publication signs the executable and binds its version in the signed comment. The update feed, package filename, and signer must match the app's configuration. Keep private signing keys and passwords out of the source and build payload. Local test fixtures use a dedicated public verification key and signature.
 
 The standalone installer and the updater use the same executable, named `nemory-model-server_x64-setup.exe` for distribution. Publish it with the German and English release notes for that exact version.
 
@@ -79,7 +79,13 @@ The standalone setup uses its embedded package when updating an existing install
 
 Open [Actions → Windows build](https://github.com/nemory-forge/nemory-model-server/actions/workflows/windows-build.yml), select `main`, and choose **Run workflow**. The Windows x64 runner checks the versions, downloads the pinned build inputs, runs the test suites, and packages the desktop app, setup and mDNS helper. The run's **Artifacts** section contains the setup executable, `SHA256SUMS.txt`, and both release notes. The workflow takes the version from the checked-out source and keeps artifacts for 14 days.
 
-The default run produces a preview. For a build intended for publication, set the repository Actions variable `NMS_UPDATE_PUBLIC_KEY` to the official public verification key and select **Embed the official update verification key**. Use the resulting candidate artifact for acceptance testing and signing. Sign after testing, using the existing publisher. The workflow does not have the private signing key or create a release.
+The default run produces a preview. For acceptance testing of an official build, set the repository Actions variable `NMS_UPDATE_PUBLIC_KEY` to the official public verification key and select **Embed the official update verification key**.
+
+To publish, select **Sign and publish this version to GitHub Releases** on `main`. GitHub uses the installer from that run, verifies its checksum, signs it with Minisign, and verifies the signature against the official public key. It creates a draft for the version's Git tag, uploads the installer, its signature, the checksum, `latest.json`, and both changelogs, then publishes the complete release. The version must be higher than the latest published version.
+
+Set up the GitHub Actions environment `release` once. Restrict its deployment branches to `main`. In that environment, set `NMS_UPDATE_PRIVATE_KEY_B64` to the base64 encoding of the raw Minisign private-key file that matches the public key already distributed in NMS. For an encrypted key, set `NMS_UPDATE_PRIVATE_KEY_PASSWORD` there as well. The Windows build uses the public key. The private key is available in the signing step on the hosted Linux runner.
+
+For existing installations of version 1.0.20 or earlier, download the new Windows installer from GitHub Releases and run it once over the existing installation. Keep the matching `.exe.sig` beside it for an offline upgrade. After the upgrade, the app checks GitHub directly.
 
 The same build entry point is available locally with PowerShell 7.4 or newer and the tools listed above:
 

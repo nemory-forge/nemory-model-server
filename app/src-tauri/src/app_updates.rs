@@ -3,7 +3,70 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use tokio::sync::oneshot;
-pub(crate) const ENDPOINT:&str=if cfg!(feature="local-update-test") {"http://127.0.0.1:49381/latest.json"} else {"https://nemory.bityou.de/nms/latest.json"};
+const RELEASE_PATH: &str = "/nemory-forge/nemory-model-server/releases";
+const PACKAGE_NAME: &str = "nemory-model-server_x64-setup.exe";
+pub(crate) const ENDPOINT: &str = if cfg!(feature = "local-update-test") {
+    "http://127.0.0.1:49381/latest.json"
+} else {
+    "https://github.com/nemory-forge/nemory-model-server/releases/latest/download/latest.json"
+};
+
+pub(crate) fn release_asset_url(version: &semver::Version, name: &str) -> String {
+    if cfg!(feature = "local-update-test") {
+        return format!("http://127.0.0.1:49381/releases/{version}/{name}");
+    }
+    format!("https://github.com{RELEASE_PATH}/download/v{version}/{name}")
+}
+
+pub(crate) fn package_url(version: &semver::Version) -> String {
+    release_asset_url(version, PACKAGE_NAME)
+}
+
+fn release_asset_name(url: &reqwest::Url) -> Option<&str> {
+    if !update_https(url) || url.host_str() != Some("github.com") || url.query().is_some() {
+        return None;
+    }
+    let path = url.path().strip_prefix(RELEASE_PATH)?;
+    if path == "/latest/download/latest.json" {
+        return Some("latest.json");
+    }
+    let (version, asset) = path.strip_prefix("/download/v")?.split_once('/')?;
+    semver::Version::parse(version).ok()?;
+    matches!(asset, "latest.json" | PACKAGE_NAME | "nemory-model-server_x64-setup.exe.sig").then_some(asset)
+}
+
+fn update_https(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+}
+
+fn update_redirect_allowed(previous: &reqwest::Url, next: &reqwest::Url) -> bool {
+    let Some(asset) = release_asset_name(previous) else { return false };
+    if !update_https(next) {
+        return false;
+    }
+    match next.host_str() {
+        Some("github.com") => release_asset_name(next) == Some(asset),
+        Some("release-assets.githubusercontent.com") => !next.path().is_empty(),
+        _ => false,
+    }
+}
+
+pub(crate) fn update_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::custom(|redirect| {
+        let previous = redirect.previous();
+        if previous.len() <= 3
+            && previous.last().is_some_and(|url| update_redirect_allowed(url, redirect.url()))
+        {
+            redirect.follow()
+        } else {
+            redirect.error("Update-Weiterleitung ist nicht vertrauenswürdig.")
+        }
+    }))
+}
 pub(crate) fn build_version()->&'static str { option_env!("NMS_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")) }
 pub(crate) fn public_key()->Option<&'static str> {
     if cfg!(feature="local-update-test") {
@@ -39,8 +102,8 @@ fn interpret(value:&Value,current:&str)->Result<UpdateStatus,String>{
  let p=value.get("platforms").and_then(|p|p.get("windows-x86_64")).ok_or("Das Update für Windows x64 fehlt.")?;
  let signature=p.get("signature").and_then(Value::as_str).filter(|s|!s.trim().is_empty()&&s.len()<16384).ok_or("Die Update-Signatur fehlt oder ist ungültig.")?;
 
- let url=p.get("url").and_then(Value::as_str).and_then(|s|reqwest::Url::parse(s).ok()).ok_or("Die Adresse des Updatepakets ist ungültig.")?;
- if !(url.scheme()=="https"&&url.host_str()==Some("nemory.bityou.de")&&url.port_or_known_default()==Some(443)&&url.path().starts_with("/nms/releases/")||cfg!(feature="local-update-test")&&url.scheme()=="http"&&url.host_str()==Some("127.0.0.1")&&url.port()==Some(49381))||url.query().is_some()||url.fragment().is_some()||!url.username().is_empty()||url.password().is_some(){return Err("Die Adresse des Updatepakets ist nicht vertrauenswürdig.".into())}
+ let url = p.get("url").and_then(Value::as_str).ok_or("Die Adresse des Updatepakets ist ungültig.")?;
+ if url != package_url(&version) { return Err("Die Adresse des Updatepakets ist nicht vertrauenswürdig.".into()); }
  let available=version.cmp_precedence(&current_version).is_gt();
  let (notes, notes_en) = if available || version == current_version {
      (release_notes(value, "notes"), release_notes(value, "notes_en"))
@@ -50,7 +113,7 @@ fn interpret(value:&Value,current:&str)->Result<UpdateStatus,String>{
  Ok(UpdateStatus{current_version:current.into(),available_version:Some(version.to_string()),state:if available{"available"}else{"current"},install_ready:public_key().is_some(),notes,notes_en,package:Some((url.to_string(),signature.to_owned()))})
 }
 async fn fetch(endpoint:&str,current:&str)->Result<UpdateStatus,String>{
- let client=reqwest::Client::builder().user_agent("Nemory-Model-Server/update-check").timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_|"Updateprüfung konnte nicht vorbereitet werden.")?;
+ let client=update_client().user_agent("Nemory-Model-Server/update-check").timeout(Duration::from_secs(15)).build().map_err(|_|"Updateprüfung konnte nicht vorbereitet werden.")?;
  let mut response=client.get(endpoint).send().await.map_err(|_|"Updatequelle ist nicht erreichbar. Bitte Internetverbindung prüfen.")?;
  if response.status()==reqwest::StatusCode::NOT_FOUND{return Ok(UpdateStatus{current_version:current.into(),available_version:None,state:"unpublished",install_ready:false,notes:None,notes_en:None,package:None})}
  if !response.status().is_success(){return Err(format!("Updatequelle antwortet mit HTTP {}.",response.status().as_u16()))}
@@ -62,7 +125,29 @@ async fn fetch(endpoint:&str,current:&str)->Result<UpdateStatus,String>{
 pub async fn check_app_update(app:tauri::AppHandle)->Result<UpdateStatus,String>{{let _=app;let mut status=fetch(ENDPOINT,build_version()).await?;status.install_ready &= registered_helper().is_ok();Ok(status)}}
 #[cfg(test)] mod tests{
  use super::*;use serde_json::json;
- fn manifest(version:&str)->Value{json!({"version":version,"pub_date":"2026-11-19T10:00:00Z","platforms":{"windows-x86_64":{"url":"https://nemory.bityou.de/nms/releases/1.0.0/nemory-model-server_x64-setup.exe","signature":"test-signature"}}})}
+ fn manifest(version:&str)->Value{json!({"version":version,"pub_date":"2026-11-19T10:00:00Z","platforms":{"windows-x86_64":{"url":package_url(&semver::Version::parse(version).unwrap_or_else(|_| semver::Version::new(1,0,0))),"signature":"test-signature"}}})}
+ #[test]
+ fn github_update_redirects_stay_with_release_assets() {
+     let url = |raw: &str| reqwest::Url::parse(raw).unwrap();
+     let feed = url("https://github.com/nemory-forge/nemory-model-server/releases/latest/download/latest.json");
+     let tagged = url("https://github.com/nemory-forge/nemory-model-server/releases/download/v1.0.21/latest.json");
+     let cdn = url("https://release-assets.githubusercontent.com/github-production-release-asset/asset?token=short-lived");
+     assert!(update_redirect_allowed(&feed, &tagged));
+     assert!(update_redirect_allowed(&tagged, &cdn));
+     for other in [
+         "https://github.com/other/nemory-model-server/releases/download/v1.0.21/latest.json",
+         "https://github.com/nemory-forge/nemory-model-server/releases/download/v1.0.21/nemory-model-server_x64-setup.exe",
+         "https://raw.githubusercontent.com/nemory-forge/nemory-model-server/main/latest.json",
+         "http://release-assets.githubusercontent.com/asset",
+         "https://release-assets.githubusercontent.com:8443/asset",
+     ] {
+         assert!(!update_redirect_allowed(&tagged, &url(other)));
+     }
+     assert!(!update_redirect_allowed(&cdn, &tagged));
+     let mut mismatched = manifest("1.0.21");
+     mismatched["platforms"]["windows-x86_64"]["url"] = json!(package_url(&semver::Version::new(1,0,22)));
+     assert!(interpret(&mismatched, "1.0.20").is_err());
+ }
  #[test]
  fn reads_short_optional_notes_for_newer_versions() {
      let mut latest = manifest("0.1.13");
@@ -273,8 +358,8 @@ async fn prepare_update(version:String,report:impl Fn(AppUpdateProgress))->Resul
     let output=std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)
         .map_err(|_|"Temporäre Update-Datei konnte nicht angelegt werden.")?;
     let path=DownloadPath(path);
-    let client=reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(60))
-        .timeout(Duration::from_secs(1800)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_|"Download konnte nicht vorbereitet werden.")?;
+    let client=update_client().connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(1800)).build().map_err(|_|"Download konnte nicht vorbereitet werden.")?;
     let file=download_verified_into(&client,&url,output,key,&signature,&version,report).await?;
     Ok(PreparedUpdate { version, signature, id, path, file })
 }

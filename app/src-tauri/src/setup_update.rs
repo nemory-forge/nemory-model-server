@@ -4,12 +4,6 @@ use std::{io::Read, path::{Path, PathBuf}, time::Duration};
 use winreg::{enums::{KEY_READ, KEY_WRITE}, RegKey};
 
 const SIGNATURE_LIMIT: usize = 16_384;
-const PACKAGE_NAME: &str = "nemory-model-server_x64-setup.exe";
-const RELEASES: &str = if cfg!(feature = "local-update-test") {
-    "http://127.0.0.1:49381/releases"
-} else {
-    "https://nemory.bityou.de/nms/releases"
-};
 const MISSING_SIGNATURE: &str = "Für diese Setup-Version ist keine Update-Signatur verfügbar.";
 
 #[derive(Clone, PartialEq)]
@@ -64,8 +58,8 @@ fn manifest_signature(body: &[u8], version: &Version, package_url: &str) -> Opti
     signature_text(windows.get("signature")?.as_str()?)
 }
 
-async fn server_signature(client: &reqwest::Client, releases: &str, feed: &str, version: &Version) -> Option<String> {
-    let package_url = format!("{releases}/{version}/{PACKAGE_NAME}");
+async fn server_signature(client: &reqwest::Client, version: &Version) -> Option<String> {
+    let package_url = app_updates::package_url(version);
     if let Ok(response) = client.get(format!("{package_url}.sig")).send().await {
         if let Some(signature) = bounded_response(response, SIGNATURE_LIMIT).await
             .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -73,7 +67,7 @@ async fn server_signature(client: &reqwest::Client, releases: &str, feed: &str, 
             return Some(signature);
         }
     }
-    let response = client.get(feed).send().await.ok()?;
+    let response = client.get(app_updates::ENDPOINT).send().await.ok()?;
     manifest_signature(&bounded_response(response, 65_536).await?, version, &package_url)
 }
 
@@ -87,10 +81,10 @@ fn local_signature(source: &Path) -> Option<String> {
 }
 
 pub(crate) async fn signature(source: &Path, version: &Version) -> Result<String, String> {
-    let client = reqwest::Client::builder().user_agent("Nemory-Model-Server/setup-update")
-        .timeout(Duration::from_secs(12)).redirect(reqwest::redirect::Policy::none()).build()
+    let client = app_updates::update_client().user_agent("Nemory-Model-Server/setup-update")
+        .timeout(Duration::from_secs(12)).build()
         .map_err(|_| "Updateprüfung konnte nicht vorbereitet werden.")?;
-    server_signature(&client, RELEASES, app_updates::ENDPOINT, version).await
+    server_signature(&client, version).await
         .or_else(|| local_signature(source)).ok_or_else(|| MISSING_SIGNATURE.into())
 }
 
@@ -126,7 +120,8 @@ mod tests {
     #[test]
     fn latest_manifest_must_match_version_and_package() {
         let version = Version::new(1, 0, 20);
-        let url = "https://nemory.bityou.de/nms/releases/1.0.20/nemory-model-server_x64-setup.exe";
+        let package = app_updates::package_url(&version);
+        let url = package.as_str();
         let manifest = |number: &str, address: &str| serde_json::json!({
             "version": number,
             "platforms":{"windows-x86_64":{"url":address,"signature":"YWJjZA=="}}
