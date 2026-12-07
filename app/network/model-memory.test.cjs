@@ -119,7 +119,12 @@ test('charges unified Vulkan allocations to host RAM and keeps discrete VRAM sep
   assert.equal(await checkBudget('fixture',noBudget,async()=>2700,()=>5500,true),2700);
   await assert.rejects(checkBudget('fixture',noBudget,async()=>2700,()=>3800,true),{code:'insufficient_shared_ram'});
   const staged = async () => ({host:340,load:2818});
-  await assert.rejects(checkBudget('fixture',noBudget,staged,()=>4000,true),{code:'insufficient_shared_ram'});
+  await assert.rejects(checkBudget('fixture',noBudget,staged,()=>4000,true),error=>{
+    assert.equal(error.code,'insufficient_shared_ram');
+    assert.equal(error.details.hostMiB,340);
+    assert.equal(error.details.loadingAllowanceMiB,2478);
+    return true;
+  });
   assert.equal(await checkBudget('fixture',noBudget,staged,()=>5000,true),2818);
 });
 
@@ -285,7 +290,7 @@ test('protects active chats and measures RAM after the same-worker model has unl
     const rejected = await load('large');
     assert.equal(rejected.status,503);
     assert.deepEqual((await rejected.json()).error.details,
-      {requiredMiB:12620,freeMiB:12200,reserveMiB:1536,availableMiB:10664,shortageMiB:1956});
+      {requiredMiB:12620,freeMiB:12200,reserveMiB:1536,availableMiB:10664,shortageMiB:1956,hostMiB:450,loadingAllowanceMiB:12170});
     assert.deepEqual(transitions,[
       ['unload','old'],['estimate','target',12200],['load','target'],
       ['unload','target'],['estimate','old',12200],['load','old'],

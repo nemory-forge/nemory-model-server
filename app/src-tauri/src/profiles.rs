@@ -342,9 +342,14 @@ pub(crate) fn external_weight_file(path: &str) -> bool {
     !requires_external_weights(&name) && name.split(['-', '_', '.']).any(|part| matches!(part,"ple"|"engram"))
 }
 
+pub(crate) fn external_gguf_file(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    path.ends_with(".gguf_file") && external_weight_file(&path)
+}
+
 pub(crate) fn auto_candidate(file:&str)->Result<Option<String>,String>{
  let path=Path::new(file);let name=path.file_name().and_then(|v|v.to_str()).ok_or("Modellname ist ungültig.")?;let lower=name.to_ascii_lowercase();
- if external_weight_file(&lower)||lower.contains("mmproj")||lower.starts_with("eagle3-")||lower.contains("-eagle3-")||lower.starts_with("draft-")||lower.contains("-draft-")||lower.contains("speculator"){return Ok(None)}
+ if external_weight_file(&lower)||lower.contains("mmproj")||lower.starts_with("eagle3-")||lower.contains("-eagle3-")||lower.starts_with("draft-")||lower.contains("-draft-")||lower.contains("speculator")||lower.starts_with("mtp-")||lower.contains("-mtp-")||lower.ends_with("-mtp.gguf")||lower.contains("tokenizer")||lower.contains("vocab")||lower.contains("lora")||lower.contains("adapter"){return Ok(None)}
  if let Some((left,right))=name.rsplit_once("-of-") {
   let count=right.strip_suffix(".gguf").or_else(||right.strip_suffix(".GGUF")).ok_or("Ungültiger Name der Teildatei.")?;
   let (prefix,index)=left.rsplit_once('-').ok_or("Ungültiger Name der Teildatei.")?;
@@ -386,6 +391,13 @@ pub(crate) async fn auto_register_package(server_root:String,model_root:String,f
  let snapshot=server_snapshot(server_root.clone()).await?;let entries=snapshot["profiles"].as_array().ok_or("Serverprofil-Liste nicht verfügbar.")?;
  for p in entries {if let Some(path)=p["path"].as_str(){if let Ok(resolved)=dunce::canonicalize(path){if resolved.to_string_lossy().eq_ignore_ascii_case(&candidate){
   let id=p["id"].as_str().unwrap_or("").to_owned();
+  if let Some(projector)=&projector {
+   let actual=get_profile_settings(server_root.clone(),id.clone())?;
+   let configured=actual.projector.as_deref().and_then(|path|dunce::canonicalize(path).ok());
+   if configured.as_ref()!=dunce::canonicalize(projector).ok().as_ref() || configured.is_none() {
+    return Err("Das Modell ist bereits vorhanden. Ordne die Vision-Zusatzdatei in den Modelleinstellungen zu.".into());
+   }
+  }
   if let Some(shards)=&shards {
    let actual=get_profile_settings(server_root.clone(),id.clone())?;
    if actual.tuning.get("extraShard").and_then(serde_json::Value::as_str)!=Some(shards) {

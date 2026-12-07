@@ -1,0 +1,5 @@
+Modellkatalog und Meine Modelle kennzeichnen Fähigkeiten nach ihrer Quelle. Vision zeigt verfügbare, zugeordnete oder fehlende Zusatzdateien am jeweiligen Modell.
+Der Katalog erkennt Reasoning bei weiteren Modellfamilien und blendet unbelegte Audio- und unpassende JSON-Schema-Angaben aus.
+Mehrteilige GGUF-Pakete und externe Gewichte werden der gewählten Variante zugeordnet. Textpakete lassen sich ohne Vision-Zusatzdatei herunterladen.
+Die Prüfanzeige vorhandener Dateien zeigt GiB-Fortschritt und Prüftempo. Die Scrollleisten der Modellseiten sitzen am Fensterrand.
+Die Speicherprüfung unterscheidet den geschätzten RAM-Bedarf vom vorübergehend erlaubten Speicher.

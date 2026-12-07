@@ -46,7 +46,7 @@ export function fileBadges(path: string): Badge[] {
   const badges: Badge[] = [];
   if (isVisionProjector(path)) badges.push({label:t("Vision-Zusatzdatei"),tone:'warning',detail:t("Aus dem Dateinamen erkannt: benötigt ein passendes Hauptmodell und ist kein eigenständiges Chatmodell.")});
   if (name.startsWith('eagle3-') || name.includes('-eagle3-') || name.startsWith('draft-') || name.includes('-draft-') || name.includes('speculator')) badges.push({label:t("EAGLE-/Draft-Zusatzmodell"),tone:'warning',detail:t("Aus dem Dateinamen vermutet: benötigt ein passendes Hauptmodell und ist kein eigenständiges Chatmodell.")});
-  if (name.startsWith('mtp-') || name.includes('-mtp-') || name.endsWith('-mtp.gguf') || name.startsWith('ple-') || name.includes('-ple-') || name.startsWith('no-ple-') || name.includes('tokenizer') || name.includes('vocab') || name.includes('lora') || name.includes('adapter')) badges.push({label:t("Mögliche Spezial-/Zusatzdatei"),tone:'warning',detail:t("Der Dateiname deutet auf ein Spezialmodell oder separate Komponenten hin. Die Vollständigkeit ist nicht automatisch bestimmbar.")});
+  if (isExternalWeightFile(path) || name.startsWith('mtp-') || name.includes('-mtp-') || name.endsWith('-mtp.gguf') || name.startsWith('no-ple-') || name.includes('tokenizer') || name.includes('vocab') || name.includes('lora') || name.includes('adapter')) badges.push({label:t("Mögliche Spezial-/Zusatzdatei"),tone:'warning',detail:t("Der Dateiname deutet auf ein Spezialmodell oder separate Komponenten hin. Die Vollständigkeit ist nicht automatisch bestimmbar.")});
   const shard = /-(\d{5})-of-(\d{5})\.gguf$/i.exec(name);
   if (shard) badges.push({label:t("Teil {0} von {1}", [Number(shard[1]), Number(shard[2])]),tone:'warning',detail:t("Aus dem Dateinamen erkannt: alle Teile müssen vollständig im selben Ordner liegen.")});
   if (!badges.length) badges.push({label:t("Einzeldatei · ungeprüft"),tone:'text',detail:t("Nach dem Dateinamen keine bekannte Zusatz- oder Teildatei. Das belegt weder Vollständigkeit noch Kompatibilität.")});
@@ -59,11 +59,14 @@ export function isExternalWeightFile(path:string) {
   return !requiresExternalWeights(path) && /(?:^|[-_])(?:ple|engram)(?:[-_.]|$)/i.test(name);
 }
 
+export function isAuxiliaryModelFile(path:string):boolean {
+  const name=path.split(/[\\/]/).pop()?.toLowerCase()??"";
+  return isExternalWeightFile(path)||name.includes('mmproj')||name.startsWith('eagle3-')||name.includes('-eagle3-')||name.startsWith('draft-')||name.includes('-draft-')||name.includes('speculator')||name.startsWith('mtp-')||name.includes('-mtp-')||name.endsWith('-mtp.gguf')||name.includes('tokenizer')||name.includes('vocab')||name.includes('lora')||name.includes('adapter');
+}
 export function modelVariants(files:CatalogFile[]):ModelVariant[]{
   const byPath=new Map(files.map(f=>[f.path,f]));const result:ModelVariant[]=[];
   for(const file of files){
-    const name=file.path.split(/[\\/]/).pop()?.toLowerCase()??'';
-    if(isExternalWeightFile(file.path)||name.includes('mmproj')||name.startsWith('eagle3-')||name.includes('-eagle3-')||name.startsWith('draft-')||name.includes('-draft-')||name.includes('speculator')||name.startsWith('mtp-')||name.includes('-mtp-')||name.endsWith('-mtp.gguf')||name.includes('tokenizer')||name.includes('vocab')||name.includes('lora')||name.includes('adapter'))continue;
+    if(isAuxiliaryModelFile(file.path))continue;
     const match=/^(.*)-(\d{5})-of-(\d{5})(\.gguf)$/i.exec(file.path);let parts=[file];let complete=true;
     if(match){const count=Number(match[3]);if(Number(match[2])!==1||count<2||count>256)continue;parts=[];for(let n=1;n<=count;n++){const p=byPath.get(`${match[1]}-${String(n).padStart(5,'0')}-of-${match[3]}${match[4]}`);if(p)parts.push(p);else complete=false}}
     complete=complete&&parts.every(p=>Number.isFinite(p.size)&&p.size>0&&!!p.sha256&&/^[a-f0-9]{64}$/i.test(p.sha256));
@@ -77,7 +80,7 @@ export function modelVariants(files:CatalogFile[]):ModelVariant[]{
 }
 export function projectorFiles(files:CatalogFile[],modelPath?:string):CatalogFile[]{
  const dir=(path:string)=>path.replace(/\\/g,'/').split('/').slice(0,-1).join('/');
- return files.filter(f=>isVisionProjector(f.path)&&(!modelPath||dir(f.path)===dir(modelPath))).sort((a,b)=>{const rank=(x:CatalogFile)=>(!x.sha256||!Number.isFinite(x.size)||x.size<=0?100:0)+(/(?:^|[-_.])f16(?:[-_.]|$)/i.test(x.path.split(/[\\/]/).pop()??'')?0:/q8/i.test(x.path)?1:2);return rank(a)-rank(b)||a.size-b.size});
+ return files.filter(f=>isVisionProjector(f.path)&&(!modelPath||dir(f.path)===""||dir(f.path)===dir(modelPath))).sort((a,b)=>{const rank=(x:CatalogFile)=>(!x.sha256||!Number.isFinite(x.size)||x.size<=0?100:0)+(/(?:^|[-_.])f16(?:[-_.]|$)/i.test(x.path.split(/[\\/]/).pop()??'')?0:/q8/i.test(x.path)?1:2);return rank(a)-rank(b)||a.size-b.size});
 }
 
 export function quantizationHint(path:string):string {
@@ -149,7 +152,7 @@ type CapabilityEvidence = {
   confirmed?: ConfirmedCapabilities | null;
   template?: CapabilityHints | null;
   readme?: string | null;
-  projector?: "available" | "configured";
+  projector?: "available" | "unavailable" | "configured" | "missing" | "unreadable";
   catalog?: boolean;
   profileSchema?: boolean;
 } & CardEvidence;
@@ -174,7 +177,6 @@ export function modelCardCapabilities(readme?: string | null): CardCapabilities 
     reasoning: {
       label:"reasoning|thinking(?: mode)?",
       prose:/\b(?:supports?|enables?|provides?)\s+(?:a |both |native )?(?:reasoning|thinking(?: mode)?)(?=\s+and\b|\s*[,.;]|\s*$)|\bthinking mode is (?:enabled|on|active) by default\b/i,
-      special:/^\s*#{2,6}\s+switching between thinking and non-thinking mode\s*$/i,
     },
     jsonSchema: {
       label:"json[ -]schema(?: (?:output|support))?|schema[- ]constrained json",
@@ -201,7 +203,10 @@ export function modelCardCapabilities(readme?: string | null): CardCapabilities 
       const match = row.exec(line);
       const word = match?.[2]?.toLowerCase();
       const sign = match?.[1];
+      const documentedReasoningControl = key === "reasoning" &&
+        /\bsupports? controlling (?:thinking|reasoning) behaviou?r (?:via|with|using)\s+(?:reasoning_effort|enable_thinking)\b|\b(?:operates?|runs?) in thinking mode by default\b|\bwill think by default before (?:response|responding)\b|\b(?:you can|users can) (?:adjust|set|select|choose) (?:the |a )?reasoning (?:level|effort)\b|\breasoning (?:level|effort) can be (?:set|adjusted|selected)\b/i.test(line);
       positive ||= special?.test(line) || (affirmative(line) && prose.test(line)) ||
+        (affirmative(line) && documentedReasoningControl) ||
         word === "supported" || word === "yes" || !!sign && /[✅✔☑]/.test(sign);
       negative ||= absent.test(line) || word === "unsupported" || word === "not supported" || word === "no" ||
         !!sign && /[❌✗✖]/.test(sign);
@@ -236,20 +241,49 @@ function resolveCapabilities(
       const label = t(name) + ": " + t(capabilityLabels[state]) + (source ? " · " + source : "");
       return {state, badge:{label, tone: value === undefined ? "unknown" : value ? tone : "warning", detail}};
     };
+    const documented = card[key];
+    const tagged = markers.find(marker => all.has(marker));
+    // Audio placeholders can come from shared templates used by text and vision models.
+    const usesTemplateEvidence = key !== "audioInput" && key !== "audioOutput";
+    const localTemplate = usesTemplateEvidence && evidence.template?.[key] === true;
+    const hubTemplate = usesTemplateEvidence && evidence.hubTemplate?.[key] === true;
+    const baseSource = evidence.baseModel;
+    const base = baseSource?.capabilities[key];
     const confirmed = key in confirmedValues ? confirmedValues[key as keyof typeof confirmedValues] : undefined;
+    const reported = key in reportedValues ? reportedValues[key as keyof typeof reportedValues] : undefined;
+    const projectorBadge = (label: string, detail: string, ready: boolean) => ({
+      state: "unknown" as const, badge: {label:t(name) + ": " + t(label), tone:ready ? "vision" : "warning", detail:t(detail)},
+    });
+    if (key === "vision" && evidence.projector === "unreadable") {
+      return projectorBadge("Zusatzdatei fehlt", "Die zugeordnete Vision-Zusatzdatei ist nicht als lokale Datei verfügbar.", false);
+    }
     if (confirmed !== undefined && confirmed !== null) {
       const fixed = typeof confirmed === "object" && "mode" in confirmed && confirmed.mode === "fixed";
-      return result(confirmed !== false, t(fixed ? "Für dieses Serverprofil bestätigt. Reasoning ist fest aktiv." : "Für dieses Serverprofil und den aktuellen Laufzeitstand bestätigt."));
+      return result(confirmed !== false, t(fixed ? "Für dieses Serverprofil bestätigt. Reasoning ist fest aktiv." : "Für dieses Serverprofil und den aktuellen Laufzeitstand bestätigt."), t("Geprüft"));
+    }
+    if (key === "vision") {
+      const projector = evidence.projector;
+      const indicatesVision = documented === true || !!tagged || localTemplate || hubTemplate || base === true || reported === true;
+      if (projector === "configured" && reported !== false) return projectorBadge("Zusatzdatei zugeordnet", "Eine Vision-Zusatzdatei ist zugeordnet. Bildeingaben sind noch nicht bestätigt.", true);
+      if (documented !== false && documented !== null && reported !== false) {
+        if (indicatesVision && projector === "available") return projectorBadge("Zusatzdatei verfügbar", "Eine Vision-Zusatzdatei wird angeboten. Ihre Eignung ist noch nicht bestätigt.", true);
+        if (indicatesVision && projector === "missing") return projectorBadge("Zusatzdatei fehlt", "Für dieses Profil ist keine Vision-Zusatzdatei zugeordnet.", false);
+        if (indicatesVision && projector === "unavailable") return projectorBadge("Zusatzdatei nicht gefunden", "Für diese Variante wurde keine herunterladbare Vision-Zusatzdatei erkannt.", false);
+      }
     }
     if (key === "reasoning") {
       if (showCatalogReasoning) {
         const tagged = markers.some(marker => all.has(marker));
-        if (card.reasoning === false && !tagged) {
+        const fromTemplate = evidence.hubTemplate?.reasoning === true;
+        if (card.reasoning === false && !tagged && !fromTemplate) {
           const absent = result(false, t("In der Hugging-Face-Modellkarte beschrieben. Die Unterstützung im Serverprofil muss getrennt geprüft werden."));
           return {...absent,badge:{...absent.badge,tone:"unknown"}};
         }
         if (card.reasoning === true || (card.reasoning === undefined && tagged)) {
           return result(true, t("Die Katalogangaben stammen von Hugging Face. Ob die GGUF-Datei auf deinem Server läuft, hängt von der Laufzeit und der Hardware ab."), t("Laut Hugging Face"));
+        }
+        if (card.reasoning === undefined && fromTemplate) {
+          return result(true, t("Die auf Hugging Face veröffentlichte Chat-Vorlage enthält diese Funktion. Die Unterstützung der ausgewählten Datei und des Serverprofils muss getrennt geprüft werden."), t("Laut Chat-Vorlage"));
         }
         if (card.reasoning === undefined && evidence.baseModel?.capabilities.reasoning === true) {
           return result(true, t("Angabe zum Basismodell {0}. Für diese GGUF-Variante ist die Funktion noch nicht bestätigt.", [evidence.baseModel.repo]), t("Laut Basismodell"));
@@ -257,39 +291,32 @@ function resolveCapabilities(
       }
       return result(undefined, t("Keine verlässliche Angabe zur Fähigkeit vorhanden."));
     }
-    const reported = key in reportedValues ? reportedValues[key as keyof typeof reportedValues] : undefined;
     if (typeof reported === "boolean") {
-      return result(reported, t("Gemeldet vom geladenen Profil. Die Funktion wurde damit noch nicht praktisch getestet."));
+      return result(reported, t("Gemeldet vom geladenen Profil. Die Funktion wurde damit noch nicht praktisch getestet."), t("Vom Server gemeldet"));
     }
-    if (evidence.template?.[key] === true) {
-      return result(true, t("Die eingebettete GGUF-Chat-Vorlage enthält diese Funktion. Ob sie im Serverprofil funktioniert, muss separat geprüft werden."));
-    }
-    const documented = card[key];
-    const hubTemplate = evidence.hubTemplate?.[key] === true;
-    if (documented === null || (documented === false && hubTemplate)) {
+    if (documented === null || (documented === false && (hubTemplate || localTemplate || tagged))) {
       return result(undefined, t("Hugging Face enthält widersprüchliche Angaben zu dieser Fähigkeit."));
     }
+    if (localTemplate) {
+      return result(true, t("Die eingebettete GGUF-Chat-Vorlage enthält diese Funktion. Ob sie im Serverprofil funktioniert, muss separat geprüft werden."), t("Laut Chat-Vorlage"));
+    }
     if (hubTemplate) {
-      return result(true, t("Die auf Hugging Face veröffentlichte Chat-Vorlage enthält diese Funktion. Die Unterstützung der ausgewählten Datei und des Serverprofils muss getrennt geprüft werden."));
+      return result(true, t("Die auf Hugging Face veröffentlichte Chat-Vorlage enthält diese Funktion. Die Unterstützung der ausgewählten Datei und des Serverprofils muss getrennt geprüft werden."), t("Laut Chat-Vorlage"));
     }
     if (documented !== undefined) {
-      return result(documented, t("In der Hugging-Face-Modellkarte beschrieben. Die Unterstützung im Serverprofil muss getrennt geprüft werden."), key==="jsonSchema"?t("Laut Modellkarte"):undefined);
+      return result(documented, t("In der Hugging-Face-Modellkarte beschrieben. Die Unterstützung im Serverprofil muss getrennt geprüft werden."), t("Laut Modellkarte"));
     }
-    const found = markers.find(marker => all.has(marker));
-    if (found) {
-      return result(true, t("Hugging-Face-Metadatum „{0}“; diese Funktion wurde am Server nicht getestet.", [found]));
+    if (tagged) {
+      return result(true, t("Hugging-Face-Metadatum „{0}“; diese Funktion wurde am Server nicht getestet.", [tagged]), t("Laut Hugging Face"));
     }
-    const baseSource = evidence.baseModel;
-    const base = baseSource?.capabilities[key];
     if (base !== undefined) {
       return result(base, t("Angabe zum Basismodell {0}. Für diese GGUF-Variante ist die Funktion noch nicht bestätigt.", [baseSource?.repo]), t("Laut Basismodell"));
     }
-    if (key === "jsonSchema" && (evidence.catalog || evidence.profileSchema)) {
+    const task = pipeline?.trim().toLowerCase();
+    const chatTask = !task || ["text-generation","text2text-generation","conversational","image-text-to-text","audio-text-to-text","video-text-to-text","visual-question-answering"].includes(task);
+    if (key === "jsonSchema" && (evidence.profileSchema || evidence.catalog) && chatTask) {
       return {state:"unknown", badge:{label:t("JSON-Schema: Laufzeitabhängig"), tone:"runtime",
         detail:t("Die Ausgabe nach JSON-Schema hängt von der Server-Laufzeit und ihrer Konfiguration ab.")}};
-    }
-    if (key === "vision" && evidence.projector) {
-      return result(undefined, t(evidence.projector === "configured" ? "Eine Vision-Zusatzdatei ist zugeordnet. Bildeingaben sind noch nicht bestätigt." : "Eine Vision-Zusatzdatei wird angeboten. Ihre Eignung ist noch nicht bestätigt."));
     }
     return result(undefined, t("Keine verlässliche Angabe zur Fähigkeit vorhanden."));
   });

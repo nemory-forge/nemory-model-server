@@ -1,0 +1,5 @@
+The model catalog and My Models show the source of each capability. Vision indicates whether a projector is available, configured, or missing for the selected model.
+The catalog recognizes reasoning in more model families and hides unsupported audio claims and irrelevant JSON schema hints.
+Split GGUF packages and external weights are matched to the selected variant. Text packages can be downloaded without a vision projector.
+Verification of existing files shows progress in GiB and verification speed. Model pages align their scrollbars with the window edge.
+The memory check distinguishes estimated RAM use from the temporary memory allowance.

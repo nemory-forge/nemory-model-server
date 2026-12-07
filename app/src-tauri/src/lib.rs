@@ -195,6 +195,11 @@ fn reported_capabilities(props: &Value) -> Value {
     })
 }
 
+fn configured_projector_present(root: &Path, value: Option<&str>) -> Option<bool> {
+    value.filter(|path| !path.trim().is_empty())
+        .map(|path| root.join(path).is_file())
+}
+
 fn configured_profiles(root: &Path, state: &str) -> Result<Vec<Value>, String> {
     let path = root.join("config/models.ini");
     let text = match fs::read_to_string(path) {
@@ -221,6 +226,7 @@ fn configured_profiles(root: &Path, state: &str) -> Result<Vec<Value>, String> {
             "gpuSlot": assigned,
             "gpuAssignmentMissing": gpu.mode()==gpu_runtime::Mode::Separate && assigned.is_some_and(|slot|!active_slots.contains(&slot)),
             "configuredProjector": option("mmproj"),
+            "configuredProjectorPresent": configured_projector_present(root, option("mmproj")),
             "loadedContext": null, "modelContext": null, "meta": null,
         }));
     }
@@ -353,6 +359,7 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
                "gpuAssignmentMissing":m["nmsGpuAssignmentMissing"].as_bool().unwrap_or(false),
                "displayName":m.get("displayName"),"quantization":m.get("quantization"),
               "configuredContext":get_arg("--ctx-size").and_then(|n|n.parse::<u64>().ok()),"gpuLayers":get_arg("--n-gpu-layers"),"configuredTemperature":get_arg("--temp").or_else(||get_arg("--temperature")),"configuredMaxTokens":get_arg("--n-predict").or_else(||get_arg("--predict")),"configuredReasoning":get_arg("--reasoning"),"configuredFlash":get_arg("--flash-attn"),"configuredProjector":get_arg("--mmproj"),
+              "configuredProjectorPresent": configured_projector_present(root, get_arg("--mmproj").as_deref()),
               "configuredOptions": {
                 "topP": get_arg("--top-p"), "topK": get_arg("--top-k"), "minP": get_arg("--min-p"),
                 "repeatPenalty": get_arg("--repeat-penalty"), "seed": get_arg("--seed"),

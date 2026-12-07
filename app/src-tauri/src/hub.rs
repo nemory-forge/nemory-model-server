@@ -88,7 +88,7 @@ pub async fn hub_details(repo:String,hf_token:Option<String>)->Result<Value,Stri
  if revision.len()!=40||!revision.chars().all(|x|x.is_ascii_hexdigit()){return Err("Ungültige Repository-Revision.".into())}
  let public = client(None)?;
  let (entries,readme,base_model,template)=tokio::join!(tree_files(&c,&repo,revision),read_card_text(&c,&repo,revision),read_base_model(&public,declared_base_model(&meta)),read_model_template(&c,&repo,revision,&meta));let (entries,truncated)=entries?;
- let list:Vec<_>=entries.iter().filter(|x|x["type"]=="file"&&x["path"].as_str().is_some_and(|p|p.to_ascii_lowercase().ends_with(".gguf"))).map(|x|json!({"path":x["path"],"size":x["size"],"sha256":x.pointer("/lfs/oid")})).collect();
+ let list:Vec<_>=entries.iter().filter(|x|x["type"]=="file"&&x["path"].as_str().is_some_and(|p|p.to_ascii_lowercase().ends_with(".gguf")||crate::profiles::external_gguf_file(p))).map(|x|json!({"path":x["path"],"size":x["size"],"sha256":x.pointer("/lfs/oid")})).collect();
  Ok(json!({"id":meta["id"],"revision":revision,"gated":meta["gated"],"pipeline":model_pipeline(&meta),"card":meta["cardData"],"tags":model_tags(&meta),"gguf":{"architecture":meta.pointer("/gguf/architecture"),"total":meta.pointer("/gguf/total"),"context_length":meta.pointer("/gguf/context_length")},"readme":readme,"hubTemplate":template,"baseModel":base_model,"downloads":meta["downloads"],"files":list,"limitReached":truncated}))
 }
 
@@ -246,18 +246,18 @@ pub async fn hub_capability_cards(models: Vec<CardRevision>) -> Result<Vec<Optio
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
 struct Job {id:String,repo:String,revision:String,file:String,status:String,downloaded:u64,total:u64,message:String,target:String,package_file:bool}
-struct TransferRate {
+pub(crate) struct TransferRate {
     sample_started: Instant,
     sample_bytes: u64,
     last_progress: Instant,
     bytes_per_second: Option<u64>,
 }
 impl TransferRate {
-    fn new(now: Instant, downloaded: u64) -> Self {
+    pub(crate) fn new(now: Instant, downloaded: u64) -> Self {
         Self { sample_started: now, sample_bytes: downloaded, last_progress: now, bytes_per_second: None }
     }
 
-    fn record(&mut self, now: Instant, downloaded: u64) {
+    pub(crate) fn record(&mut self, now: Instant, downloaded: u64) {
         let elapsed = now.duration_since(self.sample_started);
         self.last_progress = now;
         if elapsed >= Duration::from_secs(1) {
@@ -268,7 +268,7 @@ impl TransferRate {
         }
     }
 
-    fn speed(&self, now: Instant) -> Option<u64> {
+    pub(crate) fn speed(&self, now: Instant) -> Option<u64> {
         if now.duration_since(self.last_progress) >= Duration::from_secs(2) {
             return Some(0);
         }
@@ -412,7 +412,6 @@ struct ModelInfo {
 }
 fn info_path(file:&Path)->Result<PathBuf,String>{let name=file.file_name().and_then(|s|s.to_str()).ok_or("Dateiname ungültig.")?;Ok(file.with_file_name(format!("{name}.nms-info.json")))}
 fn chat_task(pipeline:Option<&str>)->bool {matches!(pipeline,Some("text-generation"|"conversational"|"image-text-to-text"))}
-fn auto_chat_task(pipeline:Option<&str>)->bool {matches!(pipeline,Some("text-generation"|"conversational"))}
 fn read_info(file:&Path)->Result<Option<ModelInfo>,String>{let path=info_path(file)?;match fs::read(path){Ok(b)=>{let info:ModelInfo=serde_json::from_slice(&b).map_err(|_|"Gespeicherte Modellinformationen sind ungültig.")?;if Path::new(&info.manifest.file).file_name()!=file.file_name()||fs::metadata(file).map_err(|_|"Modelldatei nicht lesbar.")?.len()!=info.manifest.size{return Err("Gespeicherte Modellinformationen passen nicht zur Datei.".into())}Ok(Some(info))},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),Err(_)=>Err("Gespeicherte Modellinformationen sind nicht lesbar.".into())}}
 pub(crate) fn local_info(file:&Path)->Option<Value>{read_info(file).ok().flatten().map(|i|json!({"repo":i.manifest.repo,"pipeline":i.pipeline,"revision":i.manifest.revision,"tags":i.tags}))}
 pub(crate) fn check_manual_chat(file:&Path)->Result<(),String>{
@@ -431,7 +430,7 @@ pub async fn start_download(repo:String,revision:String,file:String,model_root:S
  start_download_internal(repo,revision,file,model_root,hf_token,server_root,Some(reserve_slot()?)).await
 }
 pub(crate) async fn start_download_internal(repo:String,revision:String,file:String,model_root:String,hf_token:Option<String>,server_root:Option<String>,slot:Option<tokio::sync::OwnedSemaphorePermit>)->Result<String,String>{
- repository(&repo)?;safe_path(&repo)?;let parts=safe_path(&file)?;if !file.to_ascii_lowercase().ends_with(".gguf"){return Err("Nur GGUF-Dateien werden unterstützt.".into())}
+ repository(&repo)?;safe_path(&repo)?;let parts=safe_path(&file)?;if !file.to_ascii_lowercase().ends_with(".gguf")&&!crate::profiles::external_gguf_file(&file){return Err("Nur GGUF-Dateien werden unterstützt.".into())}
  if revision.len()!=40||!revision.chars().all(|x|x.is_ascii_hexdigit()){return Err("Ungültige Revision.".into())}
  let c=client(hf_token.as_deref())?;let metadata=response_json(&c,url(&repo,"metadata",Some(&revision),None)?).await?;
  if metadata["sha"].as_str()!=Some(revision.as_str()){return Err("Modellinformationen gehören nicht zur ausgewählten Revision.".into())}
@@ -471,7 +470,7 @@ pub(crate) async fn start_download_internal(repo:String,revision:String,file:Str
  if !partial.exists(){let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|_|"Temporäre Datei konnte nicht erstellt werden.")?;f.flush().map_err(|_|"Temporäre Datei konnte nicht geschrieben werden.")?;fs::write(&manifest_path,serde_json::to_vec(&manifest).map_err(|_|"Metadatenfehler.")?).map_err(|_|"Downloadmetadaten konnten nicht gespeichert werden.")?;}
  let target_for_auto=target.clone();
  let info=ModelInfo{manifest:manifest.clone(),pipeline:pipeline.clone(),tags:model_tags(&metadata)};
- let auto_manifest=if server_root.is_some() && auto_chat_task(pipeline.as_deref()) && crate::profiles::auto_candidate(&target.to_string_lossy())?.is_some(){Some(manifest.clone())}else{None};
+ let auto_manifest=if server_root.is_some() && chat_task(pipeline.as_deref()) && !crate::profiles::requires_external_weights(&target.to_string_lossy()) && crate::profiles::auto_candidate(&target.to_string_lossy())?.is_some(){Some(manifest.clone())}else{None};
  let id=new_job_id();
  let stop=Arc::new(AtomicBool::new(false));
  let wake=Arc::new(tokio::sync::Notify::new());
@@ -498,7 +497,7 @@ pub(crate) async fn start_download_internal(repo:String,revision:String,file:Str
     Err(e)=>("registration_pending",format!("Datei geprüft; automatisches Hinzufügen ausstehend: {e}")),
    }
   } else {
-   ("complete",if crate::profiles::auto_candidate(&target_for_auto.to_string_lossy()).ok().flatten().is_none(){"SHA-256 geprüft. Zusatzdatei gespeichert; kein eigenständiges Chatmodell.".into()}else if pipeline.is_none(){"SHA-256 geprüft. Modelltyp unbekannt; bitte vor dem manuellen Hinzufügen prüfen.".into()}else if pipeline.as_deref()==Some("image-text-to-text"){"SHA-256 geprüft. Vision-Modell bitte mit passender Zusatzdatei manuell hinzufügen.".into()}else if !auto_chat_task(pipeline.as_deref()){format!("SHA-256 geprüft. Modelltyp {} wird nicht automatisch als Chat eingerichtet.",pipeline.as_deref().unwrap_or("unbekannt"))}else{"SHA-256 geprüft. Datei gespeichert.".into()})
+   ("complete",if crate::profiles::auto_candidate(&target_for_auto.to_string_lossy()).ok().flatten().is_none(){"SHA-256 geprüft. Zusatzdatei gespeichert; kein eigenständiges Chatmodell.".into()}else if pipeline.is_none(){"SHA-256 geprüft. Modelltyp unbekannt; bitte vor dem manuellen Hinzufügen prüfen.".into()}else if crate::profiles::requires_external_weights(&target_for_auto.to_string_lossy()){"SHA-256 geprüft. Lade das Modellpaket mit den erforderlichen externen Gewichten herunter.".into()}else if !chat_task(pipeline.as_deref()){format!("SHA-256 geprüft. Modelltyp {} wird nicht automatisch als Chat eingerichtet.",pipeline.as_deref().unwrap_or("unbekannt"))}else{"SHA-256 geprüft. Datei gespeichert.".into()})
   };
   change(&task_id, |job| {job.status=status.into();job.message=message;});
  });
@@ -520,7 +519,7 @@ async fn register_file(server_root:String,model_root:String,file:PathBuf,reverif
  for item in files {
   let marker=marker_path(&item)?;let data=match fs::read(&marker){Ok(v)=>v,Err(_)=>return Ok(crate::profiles::AutoOutcome::AwaitingParts)};
   let m:Manifest=serde_json::from_slice(&data).map_err(|_|"Registrierungsdaten ungültig.")?;repository(&m.repo)?;let parts=safe_path(&m.file)?;
-  let info=read_info(&item)?.ok_or("Modelltyp nicht belegt; bitte das Modell manuell prüfen und hinzufügen.")?;if info.manifest!=m||!auto_chat_task(info.pipeline.as_deref()){return Err("Modelltyp erlaubt keine automatische Chat-Einrichtung.".into())}
+  let info=read_info(&item)?.ok_or("Modelltyp nicht belegt; bitte das Modell manuell prüfen und hinzufügen.")?;if info.manifest!=m||!chat_task(info.pipeline.as_deref()){return Err("Modelltyp erlaubt keine automatische Chat-Einrichtung.".into())}
   if let Some((repo,revision))=&group_source {if repo!=&m.repo||revision!=&m.revision{return Err("Modellteile stammen aus unterschiedlichen Repository-Revisionen und werden nicht automatisch kombiniert.".into())}}else{group_source=Some((m.repo.clone(),m.revision.clone()));}
   let mut expected=root.clone();for part in m.repo.split('/').chain(parts.iter().copied()){expected.push(part)}
   let actual=dunce::canonicalize(&item).map_err(|_|"Modelldatei fehlt.")?;let expected=dunce::canonicalize(expected).map_err(|_|"Modelldatei fehlt.")?;
@@ -554,7 +553,32 @@ fn move_no_replace(source:&Path,target:&Path)->std::io::Result<()>{
 }
 #[cfg(not(windows))]
 fn move_no_replace(source:&Path,target:&Path)->std::io::Result<()>{fs::hard_link(source,target)?;fs::remove_file(source)}
-pub(crate) fn verify_checksum(partial:&Path,sha:&str)->Result<(),String>{let mut f=fs::File::open(partial).map_err(|_|"Teildatei nicht lesbar.")?;let mut hash=Sha256::new();let mut b=vec![0u8;1024*1024];loop{let n=f.read(&mut b).map_err(|_|"Dateiprüfung fehlgeschlagen.")?;if n==0{break}hash.update(&b[..n]);}let actual=hash.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>();if !actual.eq_ignore_ascii_case(sha){return Err("SHA-256 stimmt nicht; Datei bleibt als unvollständig erhalten.".into())}Ok(())}
+pub(crate) fn verify_checksum(partial:&Path,sha:&str)->Result<(),String>{
+    verify_checksum_with_progress(partial,sha,|_|Ok(()))
+}
+
+pub(crate) fn verify_checksum_with_progress(
+    path: &Path,
+    sha: &str,
+    mut report: impl FnMut(u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut file = fs::File::open(path).map_err(|_|"Teildatei nicht lesbar.")?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut bytes = 0;
+    loop {
+        let count = file.read(&mut buffer).map_err(|_|"Dateiprüfung fehlgeschlagen.")?;
+        if count == 0 { break; }
+        hash.update(&buffer[..count]);
+        bytes += count as u64;
+        report(bytes)?;
+    }
+    let actual = hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    if !actual.eq_ignore_ascii_case(sha) {
+        return Err("SHA-256 stimmt nicht; Datei bleibt als unvollständig erhalten.".into());
+    }
+    Ok(())
+}
 async fn download(id:&str,c:reqwest::Client,source:reqwest::Url,partial:PathBuf,manifest:PathBuf,target:PathBuf,size:u64,sha:String,offset:u64,stop:Arc<AtomicBool>,wake:Arc<tokio::sync::Notify>,auto_manifest:Option<Manifest>,info:ModelInfo)->Result<bool,String>{
  if offset<size {
   let mut request=c.get(source);if offset>0{request=request.header(reqwest::header::RANGE,format!("bytes={offset}-"));}
@@ -744,7 +768,7 @@ mod tests {
  #[test] fn rejects_unsafe_paths(){for p in ["../a.gguf","a/../../b.gguf","c:\\file.gguf","/absolute.gguf","a/../b.gguf"]{assert!(safe_path(p).is_err(),"{p}");}}
  #[test] fn rejects_invalid_repository(){for p in ["../x","x/../y","x y/z","x"]{assert!(repository(p).is_err(),"{p}");}}
  #[test] fn chat_registration_requires_known_suitable_hub_task(){
-  assert!(auto_chat_task(Some("text-generation")));assert!(!auto_chat_task(Some("image-text-to-text")));assert!(chat_task(Some("image-text-to-text")));
+  assert!(chat_task(Some("text-generation")));assert!(chat_task(Some("image-text-to-text")));
   for task in [None,Some("feature-extraction"),Some("sentence-similarity"),Some("text-to-image"),Some("automatic-speech-recognition"),Some("unrecognized")] {assert!(!chat_task(task));}
  }
  #[test] fn non_chat_provenance_blocks_manual_chat_registration(){
@@ -877,7 +901,7 @@ mod tests {
    let d=hub_details(repo.into(),None).await.unwrap();assert_eq!(d["pipeline"],"image-text-to-text");let rev=d["revision"].as_str().unwrap().to_owned();
    for file in [model,projector] {start_download(repo.into(),rev.clone(),file.into(),temp.to_string_lossy().into_owned(),None,Some(root.into())).await.unwrap();let mut done=false;for _ in 0..3600 {let j=download_status().pop().unwrap();match j["status"].as_str().unwrap_or(""){"complete"=>{done=true;break},"error"|"registration_pending"=>panic!("{}",j["message"]),_=>tokio::time::sleep(Duration::from_millis(100)).await}}assert!(done);}
    let model_path=temp.join(repo).join(model);let projector_path=temp.join(repo).join(projector);assert!(!marker_path(&model_path).unwrap().exists());assert!(!marker_path(&projector_path).unwrap().exists());
-   let added=crate::profiles::add_local_model(root.into(),temp.to_string_lossy().into_owned(),model_path.to_string_lossy().into_owned(),None).await.unwrap();let id=added.split("API-Modell-ID: ").nth(1).unwrap().to_owned();let before=crate::profiles::get_profile_settings(root.into(),id.clone()).unwrap();let mut after=before.clone();after.projector=Some(projector_path.to_string_lossy().into_owned());crate::profiles::set_profile_settings(root.into(),id.clone(),temp.to_string_lossy().into_owned(),before,after).await.unwrap();
+   let snapshot=crate::server_snapshot(root.into()).await.unwrap();let id=snapshot["profiles"].as_array().unwrap().iter().find(|p|p["path"].as_str().and_then(|path|dunce::canonicalize(path).ok())==dunce::canonicalize(&model_path).ok()).unwrap()["id"].as_str().unwrap().to_owned();let before=crate::profiles::get_profile_settings(root.into(),id.clone()).unwrap();let mut after=before.clone();after.projector=Some(projector_path.to_string_lossy().into_owned());crate::profiles::set_profile_settings(root.into(),id.clone(),temp.to_string_lossy().into_owned(),before,after).await.unwrap();
    let mut loaded=false;for _ in 0..120 {match crate::model_action(root.into(),id.clone(),"load".into()).await {Ok(_)=>{loaded=true;break},Err(e) if e.contains("bearbeitet gerade")||e.contains("noch nicht abgeschlossen")=>tokio::time::sleep(Duration::from_secs(1)).await,Err(e)=>panic!("{e}")}}assert!(loaded);
    let image="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCACAAIADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD50ooor8MP9UwooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigD/2Q==";
    let response=crate::client().unwrap().post("http://127.0.0.1:11113/v1/chat/completions").timeout(Duration::from_secs(120)).json(&json!({"model":id,"messages":[{"role":"user","content":[{"type":"text","text":"Describe the image briefly."},{"type":"image_url","image_url":{"url":image}}]}],"max_tokens":32})).send().await.unwrap();let status=response.status();let body:Value=response.json().await.unwrap();assert!(status.is_success(),"{body}");assert!(!body.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("").trim().is_empty(),"{body}");

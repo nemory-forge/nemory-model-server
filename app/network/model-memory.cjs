@@ -259,9 +259,12 @@ async function checkBudget(root, profile, estimate = estimateHost, free = () => 
   }
   const reserve = shared ? ramReserveMiB(root) : 0;
   if (shared && required > Math.max(0, available - reserve)) {
-    throw new MemoryAdmissionError('insufficient_shared_ram', 'Zu wenig gemeinsamer RAM: geschätzt ' + required +
-      ' MiB, frei ' + available + ' MiB, Windows-Reserve ' + reserve + ' MiB.',
-      ramDetails(required, available, reserve));
+    const loadingAllowance = Math.max(0, required - host);
+    throw new MemoryAdmissionError('insufficient_shared_ram',
+      'Zu wenig RAM zum Laden: geschätzt ' + required + ' MiB (' + host +
+      ' MiB Hostbedarf + ' + loadingAllowance + ' MiB Ladepuffer), frei ' + available +
+      ' MiB, Windows-Reserve ' + reserve + ' MiB.',
+      {...ramDetails(required, available, reserve), hostMiB:host, loadingAllowanceMiB:loadingAllowance});
   }
   if (host > available) {
     throw new MemoryAdmissionError('insufficient_available_ram', 'Zu wenig freier RAM: geschätzt ' + host + ' MiB, aktuell frei ' + available + ' MiB.',

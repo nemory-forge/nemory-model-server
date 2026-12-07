@@ -73,7 +73,9 @@ pub(crate) fn validate_files(root: &str, tuning: &Tuning, previous: &Tuning) -> 
             if !Path::new(item.trim()).is_absolute() { return Err("Gib den vollständigen Pfad zur GGUF-Zusatzdatei an.".into()); }
             let file = dunce::canonicalize(item.trim()).map_err(|_| "Zusatzdatei zum Modell nicht lesbar.")?;
             if !file.starts_with(&root) || !file.is_file()
-                || !file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")) || !files.insert(file.clone()) {
+                || !(file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+                    || name == "extraShard" && crate::profiles::external_gguf_file(&file.to_string_lossy()))
+                || !files.insert(file.clone()) {
                 return Err("Wähle eindeutige GGUF-Zusatzdateien innerhalb des Modellordners.".into());
             }
             crate::profiles::validate_gguf(&file.to_string_lossy())?;

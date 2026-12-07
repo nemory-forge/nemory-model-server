@@ -43,7 +43,7 @@ pub(crate) fn plan(original:&str, model_root:&Path)->Result<BulkPlan,String>{
   if !path.starts_with(&root)||!path.is_file(){skipped.push(reject("Datei liegt außerhalb des Modellordners.".into()));continue}
   if candidate.contains(['\r','\n','#',';']){skipped.push(reject("Dateipfad enthält für das Profil ungeeignete Zeichen.".into()));continue}
   if configured.contains(&key){skipped.push(reject("Bereits als Profil vorhanden.".into()));continue}
-  if item["modelTask"].as_str()==Some("image-text-to-text"){skipped.push(reject("Vision-Modell: passende Zusatzdatei einzeln zuordnen.".into()));continue}
+  if profiles::requires_external_weights(&candidate){skipped.push(reject("Dieses Modell benötigt eine externe PLE-GGUF-Datei.".into()));continue}
   // Every resolved shard must remain within the selected directory; do not
   // follow a secondary shard that redirects elsewhere.
   let filename=path.file_name().and_then(|s|s.to_str()).ok_or("Ungültiger Modellname.")?;

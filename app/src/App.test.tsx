@@ -440,12 +440,12 @@ describe("Modellkatalog",()=>{
  });
  it("starts one package with all detected parts and the selected vision file",async()=>{
   const previous=backend.invoke.getMockImplementation()!;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
-   if(name==="hub_details")return {id:"publisher/example-GGUF",revision:"a".repeat(40),gated:false,pipeline:"image-text-to-text",card:null,tags:[],gguf:null,readme:null,limitReached:false,files:[{path:"model-Q4_K_M-00001-of-00002.gguf",size:100,sha256:"a".repeat(64)},{path:"model-Q4_K_M-00002-of-00002.gguf",size:100,sha256:"b".repeat(64)},{path:"mmproj-F16.gguf",size:30,sha256:"c".repeat(64)},{path:"mmproj-Q8.gguf",size:20,sha256:"d".repeat(64)}]};return previous(name,args)
+   if(name==="hub_details")return {id:"publisher/example-GGUF",revision:"a".repeat(40),gated:false,pipeline:"image-text-to-text",card:null,tags:[],gguf:null,readme:null,limitReached:false,files:[{path:"variant/model-Q4_K_M-00001-of-00002.gguf",size:100,sha256:"a".repeat(64)},{path:"variant/model-Q4_K_M-00002-of-00002.gguf",size:100,sha256:"b".repeat(64)},{path:"mmproj-F16.gguf",size:30,sha256:"c".repeat(64)},{path:"mmproj-Q8.gguf",size:20,sha256:"d".repeat(64)}]};return previous(name,args)
   });
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Modellkatalog"}));fireEvent.change(screen.getByPlaceholderText(/Modelle suchen/),{target:{value:"example"}});fireEvent.click(screen.getByRole("button",{name:"Suchen"}));fireEvent.click(await screen.findByRole("button",{name:/publisher\/example-GGUF/}));
-  const button=await screen.findByRole("button",{name:"Modellpaket herunterladen"});const toggle=screen.getByRole("button",{name:/Dateien und Optionen anzeigen/});expect(toggle.getAttribute("aria-expanded")).toBe("false");expect(screen.getByText(/Vision-Zusatz: mmproj-F16/)).toBeTruthy();expect(screen.queryByRole("combobox",{name:"Vision-Zusatzdatei für Download"})).toBeNull();
-  fireEvent.click(toggle);expect(screen.getByRole("button",{name:/Dateien und Optionen ausblenden/}).getAttribute("aria-expanded")).toBe("true");expect(screen.getByRole("combobox",{name:"Vision-Zusatzdatei für Download"})).toHaveProperty("value","mmproj-F16.gguf");fireEvent.change(screen.getByRole("combobox",{name:"Vision-Zusatzdatei für Download"}),{target:{value:"mmproj-Q8.gguf"}});fireEvent.click(screen.getByRole("button",{name:/Dateien und Optionen ausblenden/}));expect(screen.queryByRole("combobox",{name:"Vision-Zusatzdatei für Download"})).toBeNull();expect(screen.getByText(/Vision-Zusatz: mmproj-Q8/)).toBeTruthy();fireEvent.click(button);
-  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_package_download",expect.objectContaining({repo:"publisher/example-GGUF",modelFile:"model-Q4_K_M-00001-of-00002.gguf",projectorFile:"mmproj-Q8.gguf",hfToken:null})));await waitFor(()=>{const persisted=localStorage.getItem("nmsPackagePlan");expect(persisted).toBeTruthy();expect(persisted).not.toContain("hfToken");});
+  const button=await screen.findByRole("button",{name:"Modellpaket herunterladen"});const toggle=screen.getByRole("button",{name:/Dateien und Optionen anzeigen/});expect(toggle.getAttribute("aria-expanded")).toBe("false");expect(screen.queryByText(/Vision-Zusatz: mmproj-F16/)).toBeNull();expect(screen.queryByRole("combobox",{name:"Vision-Zusatzdatei für Download"})).toBeNull();
+  fireEvent.click(toggle);expect(screen.getByRole("button",{name:/Dateien und Optionen ausblenden/}).getAttribute("aria-expanded")).toBe("true");expect(screen.getByRole("combobox",{name:"Vision-Zusatzdatei für Download"})).toHaveProperty("value","");fireEvent.change(screen.getByRole("combobox",{name:"Vision-Zusatzdatei für Download"}),{target:{value:"mmproj-Q8.gguf"}});fireEvent.click(screen.getByRole("button",{name:/Dateien und Optionen ausblenden/}));expect(screen.queryByRole("combobox",{name:"Vision-Zusatzdatei für Download"})).toBeNull();expect(screen.getByText(/Vision-Zusatz: mmproj-Q8/)).toBeTruthy();fireEvent.click(button);
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_package_download",expect.objectContaining({repo:"publisher/example-GGUF",modelFile:"variant/model-Q4_K_M-00001-of-00002.gguf",projectorFile:"mmproj-Q8.gguf",hfToken:null})));await waitFor(()=>{const persisted=localStorage.getItem("nmsPackagePlan");expect(persisted).toBeTruthy();expect(persisted).not.toContain("hfToken");});
  });
  it("offers the saved package after restarting the app without storing the HF token",async()=>{
   const plan={repo:"publisher/example-GGUF",revision:"a".repeat(40),modelFile:"model-Q4_K_M.gguf",projectorFile:null,modelRoot:"D:\\AI\\Models",serverRoot:"D:\\AI\\Server"};localStorage.setItem("nmsPackagePlan",JSON.stringify(plan));
@@ -693,7 +693,7 @@ describe("Modellkatalog",()=>{
   render(<App/>);
   fireEvent.click(await screen.findByRole("button",{name:"Meine Modelle"}));
   const detail=screen.getByRole("region",{name:/Meine Modelldetails/});
-  expect((await within(detail).findByText("Tool-Aufrufe: Unterstützt")).title).toContain("Hugging-Face-Modellkarte");
+  expect((await within(detail).findByText("Tool-Aufrufe: Unterstützt · Laut Modellkarte")).title).toContain("Hugging-Face-Modellkarte");
   expect(within(detail).queryByText(/Reasoning:/)).toBeNull();
   expect(within(detail).queryByText("Audio-Ausgabe: Unbekannt")).toBeNull();
   expect(within(detail).queryByText(/Weitere Fähigkeiten ohne Angaben/)).toBeNull();
@@ -717,7 +717,7 @@ describe("Modellkatalog",()=>{
   const sha = "1".repeat(40);
   const first = ["supported", "unsupported", "unknown"].map(name => ({id:`test/${name}`,sha,baseModelRepo:name === "supported" ? "original/base" : undefined}));
   const next = {id:"test/next",sha};
-  const baseModel = {repo:"original/base",readme:"Supports tool calling.\nThinking mode is enabled by default and can be turned off.\nVision: Yes.",tags:[]};
+  const baseModel = {repo:"original/base",readme:"Supports tool calling.\nThis model supports controlling thinking behavior via reasoning_effort and preserve_thinking.\nVision: Yes.",tags:[]};
   let finishSearch: (page: unknown) => void = () => {};
   backend.invoke.mockImplementation(async (name, args) => {
    if (name === "search_huggingface") return args.cursor ? {models:[next],nextCursor:null} : new Promise(resolve => {finishSearch=resolve;});
@@ -755,7 +755,7 @@ describe("Modellkatalog",()=>{
   expect(await screen.findByRole("button",{name:/test\/next/})).toBeTruthy();
   expect(screen.queryByText("Reasoning: Nicht unterstützt")).toBeNull();
   fireEvent.click(tools);
-  expect(screen.getByText("Tool-Aufrufe: Nicht unterstützt")).toBeTruthy();
+  expect(screen.getByText("Tool-Aufrufe: Nicht unterstützt · Laut Modellkarte")).toBeTruthy();
   expect(screen.getByRole("button",{name:/test\/unknown/})).toBeTruthy();
   expect(screen.queryByText("Tool-Aufrufe: Unbekannt")).toBeNull();
   fireEvent.click(screen.getByRole("button",{name:/test\/supported/}));
@@ -844,7 +844,7 @@ describe("Modellkatalog",()=>{
   fireEvent.click(screen.getByRole("button",{name:"Download"}));
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_download",expect.objectContaining({repo:"publisher/example-GGUF",file:"model-Q4_K_M.gguf",modelRoot:"D:\\AI\\Models",serverRoot:"D:\\AI\\Server"})));
  });
- it("shows capability hints in search and omits unverified Reasoning in the details",async()=>{
+ it("shows sourced catalog capability hints in search and details",async()=>{
   const previous=backend.invoke.getMockImplementation()!;
   const repo="test/multimodal";
   const hubTemplate={vision:true,tools:true,reasoning:true};
@@ -858,9 +858,10 @@ describe("Modellkatalog",()=>{
   fireEvent.click(await screen.findByRole("button",{name:"Modellkatalog"}));
   fireEvent.click(screen.getByRole("button",{name:"Suchen"}));
   const result=await screen.findByRole("button",{name:/test\/multimodal/});
-  expect(within(result).queryByText(/Reasoning:/)).toBeNull();
+  expect(within(result).getByText("Reasoning: Unterstützt · Laut Chat-Vorlage")).toBeTruthy();
   fireEvent.click(result);
   const detail=screen.getByRole("region",{name:/Modelldetails/});
+  expect(await within(detail).findByText("Reasoning: Unterstützt · Laut Chat-Vorlage")).toBeTruthy();
   for(const name of ["Bildeingabe (Vision)","Tool-Aufrufe","JSON-Schema","Audio-Eingabe","Audio-Ausgabe"]){
     expect(await within(detail).findByText(text=>text.startsWith(name+": Unterstützt"))).toBeTruthy();
   }
@@ -912,6 +913,21 @@ describe("Modellkatalog",()=>{
   const progress=await screen.findByText(/1\.00 GiB \/ 2\.00 GiB/);
   if(showsSpeed)expect(progress.textContent).toContain("2,5 MiB/s");
   else expect(progress.textContent).not.toContain("MiB/s");
+ });
+ it("labels the checksum verification speed on the package progress bar", async () => {
+  const previous = backend.invoke.getMockImplementation()!;
+  backend.invoke.mockImplementation(async (name: string, args: Record<string,string>) => {
+   if (name === "package_status") return [{
+    id:"package-1", repo:"a/b", modelRoot:"C:/test-models", modelFile:"model.gguf",
+    currentFile:"model.gguf", status:"verifying", completed:0, total:1, message:"",
+    verificationRead:1024**3, verificationTotal:2*1024**3, verificationBytesPerSecond:64*1024**2,
+   }];
+   return previous(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Downloads"}));
+  expect(await screen.findByText(/1\.00 GiB \/ 2\.00 GiB · Prüftempo 64 MiB\/s/)).toBeTruthy();
+  expect(screen.getByRole("progressbar",{name:"Prüft SHA-256"})).toHaveProperty("value",1024**3);
  });
  it("shows both package transfers and pauses only the selected package",async()=>{
   const previous=backend.invoke.getMockImplementation()!;
@@ -969,9 +985,9 @@ describe("Modellkatalog",()=>{
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_download",expect.objectContaining({repo:"a/b",file:"model.gguf"})));
   fireEvent.click(screen.getByRole("button",{name:"Teildatei verwerfen"}));await answerConfirmation("Bestätigen");await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("discard_download",{id:"r/f"}));
  });
- it("marks an EAGLE3 auxiliary file and prevents creating a chat profile",async()=>{
+ it("omits an EAGLE3 auxiliary file from local model candidates",async()=>{
   const previous=backend.invoke.getMockImplementation()!;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{if(name==="scan_model_files")return [{path:"D:\\AI\\Models\\eagle3-gpt-oss-20b-BF16.gguf",size:100}];return previous(name,args)});
-  render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Meine Modelle"}));expect(await screen.findByText(/Vermutlich EAGLE-\/Draft-Zusatzmodell/)).toBeTruthy();expect(screen.getByRole("button",{name:/zum Server hinzufügen/i})).toHaveProperty("disabled",true);
+  render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Meine Modelle"}));expect(await screen.findByText("Keine weiteren GGUF-Dateien gefunden.")).toBeTruthy();expect(screen.queryByRole("button",{name:/eagle3.*zum Server hinzufügen/i})).toBeNull();
  });
  it("adds a local profile while the server is stopped",async()=>{
   backend.data={...initial(),routerAvailable:false,apiAvailable:false,profiles:[]};

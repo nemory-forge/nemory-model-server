@@ -1,11 +1,11 @@
 use crate::{hub, profiles};
 use serde::Serialize;
 use serde_json::Value;
-use std::{path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::Duration};
+use std::{path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
-struct PackageJob {id:String,model_root:String,transfer_id:Option<String>,repo:String,revision:String,model_file:String,projector_file:Option<String>,external_weights:Vec<String>,status:String,current_file:Option<String>,completed:usize,total:usize,message:String}
+struct PackageJob {id:String,model_root:String,transfer_id:Option<String>,repo:String,revision:String,model_file:String,projector_file:Option<String>,external_weights:Vec<String>,status:String,current_file:Option<String>,completed:usize,total:usize,message:String,verification_read:u64,verification_total:u64,verification_bytes_per_second:Option<u64>}
 struct Active {job:PackageJob,canonical_root:String,stop:Arc<AtomicBool>,cancel:Arc<AtomicBool>}
 static PACKAGES:Mutex<Vec<Active>>=Mutex::new(Vec::new());
 fn change(id: &str, f: impl FnOnce(&mut PackageJob)) {
@@ -51,23 +51,24 @@ fn auxiliary(path:&str)->bool {let n=path.rsplit('/').next().unwrap_or(path).to_
 fn projector(path:&str)->bool {path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase().contains("mmproj")}
 fn get_entry<'a>(entries:&'a [Value],path:&str)->Result<&'a Value,String>{entries.iter().find(|e|e["type"]=="file"&&e["path"].as_str()==Some(path)).ok_or_else(||format!("Datei in der gewählten Revision nicht gefunden: {path}"))}
 fn verified_entry<'a>(entries:&'a [Value],path:&str)->Result<&'a Value,String>{let e=get_entry(entries,path)?;let sha=e.pointer("/lfs/oid").and_then(Value::as_str).ok_or_else(||format!("Keine SHA-256-Prüfsumme für {path}."))?;if sha.len()!=64||!sha.chars().all(|c|c.is_ascii_hexdigit())||!e["size"].as_u64().is_some_and(|n|n>0){return Err(format!("Ungültige Dateiinformationen für {path}."))}Ok(e)}
-fn package_files(entries:&[Value],model:&str,extra:Option<&str>,vision:bool,weights:&[String])->Result<Vec<String>,String>{
+fn package_files(entries:&[Value],model:&str,extra:Option<&str>,weights:&[String])->Result<Vec<String>,String>{
  hub::safe_path(model)?;if !model.to_ascii_lowercase().ends_with(".gguf")||auxiliary(model){return Err("Bitte ein eigenständiges Hauptmodell auswählen; diese Datei ist eine Zusatzdatei oder ihr Zweck ist unklar.".into())}
  let first=profiles::auto_candidate(model)?.ok_or("Die gewählte Datei ist kein eigenständiges Modell.")?;if first.replace('\\',"/")!=model{return Err("Bitte den ersten Teil der Modellvariante auswählen.".into())}
  let mut files=Vec::new();let name=model.rsplit('/').next().unwrap_or(model);
  if let Some((left,right))=name.rsplit_once("-of-") {let count_str=right.strip_suffix(".gguf").or_else(||right.strip_suffix(".GGUF")).ok_or("Ungültiger Dateiteil.")?;let (prefix,index)=left.rsplit_once('-').ok_or("Ungültiger Dateiteil.")?;let count:u32=count_str.parse().map_err(|_|"Ungültige Teilanzahl.")?;if index!="00001"||count_str.len()!=5||!(2..=256).contains(&count){return Err("Ungültiger erster Modellteil.".into())}let dir=model.strip_suffix(name).unwrap_or("");let ext=if right.ends_with(".GGUF"){".GGUF"}else{".gguf"};for n in 1..=count{files.push(format!("{dir}{prefix}-{n:05}-of-{count:05}{ext}"));}}else{files.push(model.to_owned())}
  for f in &files {verified_entry(entries,f)?;}
  let model_dir=model.rsplit_once('/').map(|x|x.0).unwrap_or("");let same_dir=|p:&str|p.rsplit_once('/').map(|x|x.0).unwrap_or("")==model_dir;
- let projectors:Vec<_>=entries.iter().filter_map(|e|e["path"].as_str()).filter(|p|p.to_ascii_lowercase().ends_with(".gguf")&&projector(p)&&same_dir(p)).collect();
- if let Some(p)=extra {hub::safe_path(p)?;if !projector(p)||!same_dir(p){return Err("Bitte eine erkennbare mmproj-Datei aus demselben Modellordner auswählen.".into())}verified_entry(entries,p)?;files.push(p.to_owned());}
- else if !projectors.is_empty(){return Err("Bitte eine passende Vision-Zusatzdatei auswählen, damit sie zum Modellpaket gehört.".into())}
- else if vision{return Err("Im Repository wurde keine mmproj-Datei erkannt. Bitte die Modellkarte auf benötigte Zusatzdateien prüfen; ein vollständiges Vision-Paket kann nicht automatisch zusammengestellt werden.".into())}
+ if let Some(p)=extra {hub::safe_path(p)?;if !projector(p)||!p.to_ascii_lowercase().ends_with(".gguf")||(!same_dir(p)&&p.contains('/')){return Err("Bitte eine erkennbare mmproj-Datei aus dem Varianten- oder Repository-Ordner auswählen.".into())}verified_entry(entries,p)?;files.push(p.to_owned());}
  if weights.is_empty() && profiles::requires_external_weights(model) {
      return Err("Dieses Modell benötigt eine externe PLE-GGUF-Datei.".into());
  }
  for weight in weights {
      hub::safe_path(weight)?;
-     if !weight.to_ascii_lowercase().ends_with(".gguf") || !profiles::external_weight_file(weight)
+     if files.len()>1 && profiles::external_gguf_file(weight)
+        && !profiles::requires_external_weights(model) && name.contains("-of-") {
+         return Err("Diese Modellvariante enthält nummerierte GGUF-Teile. Eine alternative Engram-Datei gehört nicht zusätzlich in das Standardpaket.".into());
+     }
+     if !(weight.to_ascii_lowercase().ends_with(".gguf") || profiles::external_gguf_file(weight)) || !profiles::external_weight_file(weight)
         || weight.contains(',') || files.contains(weight) {
          return Err("Ungültige externe GGUF-Gewichte für dieses Modellpaket.".into());
      }
@@ -99,7 +100,7 @@ pub async fn start_package_download(repo:String,revision:String,model_file:Strin
      }
      packages.retain(|item|!same_target(item));
      packages.push(Active{
-         job:PackageJob{id:id.clone(),repo:repo.clone(),revision:revision.clone(),model_file:model_file.clone(),projector_file:projector_file.clone(),external_weights:weights.clone(),model_root:model_root.clone(),status:"preparing".into(),current_file:None,transfer_id:None,completed:0,total:0,message:"Dateien und Prüfsummen werden geprüft …".into()},
+         job:PackageJob{id:id.clone(),repo:repo.clone(),revision:revision.clone(),model_file:model_file.clone(),projector_file:projector_file.clone(),external_weights:weights.clone(),model_root:model_root.clone(),status:"preparing".into(),current_file:None,transfer_id:None,completed:0,total:0,message:"Dateien und Prüfsummen werden geprüft …".into(),verification_read:0,verification_total:0,verification_bytes_per_second:None},
          canonical_root:canonical_root.clone(),stop:stop.clone(),cancel:cancel.clone(),
      });
  }
@@ -117,20 +118,44 @@ async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<Strin
  let c=hub::client(token.as_deref())?;let meta=hub::response_json(&c,hub::url(&repo,"metadata",Some(revision.as_str()),None)?).await?;if meta["sha"].as_str()!=Some(revision.as_str()){return Err("Metadaten gehören nicht zur gewählten Revision.".into())}
  let pipeline=hub::model_pipeline(&meta);
  let tags=hub::model_tags(&meta);
- let vision=matches!(pipeline,Some("image-text-to-text"|"image-to-text"|"visual-question-answering"))
-     ||tags.iter().any(|tag|matches!(tag.as_str(),"image-text-to-text"|"image-to-text"|"visual-question-answering"));
  let (entries,truncated)=hub::tree_files(&c,&repo,&revision).await?;if truncated{return Err("Die Dateiliste ist unvollständig; das Paket kann nicht sicher zusammengestellt werden.".into())}
- let files=package_files(&entries,&model,extra.as_deref(),vision,&weights)?;let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;change(id,|j|{j.status="downloading".into();j.total=files.len();j.message="Modellpaket wird geladen und jede Datei geprüft.".into()});
- for (index,file) in files.iter().enumerate(){if stop.load(Ordering::Acquire){stopped(id,&cancel);return Ok(())}change(id,|j|{j.current_file=Some(file.clone());j.completed=index;j.status="downloading".into()});let entry=verified_entry(&entries,file)?;let destination=target(&root,&repo,file)?;
+ let files=package_files(&entries,&model,extra.as_deref(),&weights)?;let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;change(id,|j|{j.status="downloading".into();j.total=files.len();j.message="Modellpaket wird geladen und jede Datei geprüft.".into()});
+ for (index,file) in files.iter().enumerate(){if stop.load(Ordering::Acquire){stopped(id,&cancel);return Ok(())}change(id,|j|{j.current_file=Some(file.clone());j.completed=index;j.status="downloading".into();j.verification_read=0;j.verification_total=0;});let entry=verified_entry(&entries,file)?;let destination=target(&root,&repo,file)?;
   loop {
    if stop.load(Ordering::Acquire){stopped(id,&cancel);return Ok(())}
    if destination.exists(){
     let actual=dunce::canonicalize(&destination).map_err(|_|"Vorhandene Datei nicht lesbar.")?;
     if !actual.starts_with(&root)||!actual.is_file(){return Err("Vorhandene Datei liegt außerhalb des Modellordners.".into())}
-    if std::fs::metadata(&actual).map_err(|_|"Vorhandene Datei nicht lesbar.")?.len()!=entry["size"].as_u64().unwrap(){return Err(format!("Vorhandene Datei hat eine andere Größe und bleibt erhalten: {file}"))}
+    let total = entry["size"].as_u64().unwrap();
+    if std::fs::metadata(&actual).map_err(|_|"Vorhandene Datei nicht lesbar.")?.len()!=total{return Err(format!("Vorhandene Datei hat eine andere Größe und bleibt erhalten: {file}"))}
     let digest=entry.pointer("/lfs/oid").and_then(Value::as_str).unwrap().to_owned();
-    change(id,|job|{job.status="verifying".into();job.message="Vorhandene Datei wird anhand der SHA-256 geprüft.".into()});
-    tauri::async_runtime::spawn_blocking(move||hub::verify_checksum(&actual,&digest)).await.map_err(|_|"Dateiprüfung fehlgeschlagen.")?
+    change(id,|job|{
+        if stop.load(Ordering::Acquire) { return; }
+        job.status="verifying".into();
+        job.message="Vorhandene Datei wird anhand der SHA-256 geprüft.".into();
+        job.verification_read=0;
+        job.verification_total=total;
+        job.verification_bytes_per_second=None;
+    });
+    let job_id = id.to_owned();
+    let check_stop = stop.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut last_update = Instant::now();
+        let mut rate = hub::TransferRate::new(last_update, 0);
+        hub::verify_checksum_with_progress(&actual, &digest, |bytes| {
+            if check_stop.load(Ordering::Acquire) { return Err("Dateiprüfung unterbrochen.".into()); }
+            let now = Instant::now();
+            if bytes >= total || now.duration_since(last_update) >= Duration::from_millis(200) {
+                last_update = now;
+                rate.record(now, bytes);
+                change(&job_id, |job| {
+                    job.verification_read = bytes.min(total);
+                    job.verification_bytes_per_second = rate.speed(now);
+                });
+            }
+            Ok(())
+        })
+    }).await.map_err(|_|"Dateiprüfung fehlgeschlagen.")?
         .map_err(|_|format!("SHA-256 der vorhandenen Datei stimmt nicht; sie bleibt unverändert: {file}"))?;
     break;
    }
@@ -179,18 +204,19 @@ async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<Strin
 #[cfg(test)] mod tests {use super::*;use serde_json::json;
  #[test]
  fn packs_no_ple_backbone_and_selected_weights_from_same_revision() {
-     let files=vec![file("model-no-ple-Q4_K_M.gguf"),file("weights-ple-Q8_0.gguf"),file("another-model.gguf")];
+     let files=vec![file("model-no-ple-Q4_K_M.gguf"),file("engram/weights-ple-Q8_0.gguf_file"),file("another-model.gguf")];
      let main="model-no-ple-Q4_K_M.gguf";
-     let ple="weights-ple-Q8_0.gguf".to_owned();
-     assert!(package_files(&files,main,None,false,&[]).is_err());
-     assert!(package_files(&files,main,None,false,&["another-model.gguf".to_owned()]).is_err());
-     assert!(package_files(&files,main,None,false,&[ple.clone(),ple.clone()]).is_err());
-     assert_eq!(package_files(&files,main,None,false,&[ple.clone()]).unwrap(),vec![main.to_owned(),ple]);
+     let ple="engram/weights-ple-Q8_0.gguf_file".to_owned();
+     assert!(profiles::auto_candidate(&ple).unwrap().is_none());
+     assert!(package_files(&files,main,None,&[]).is_err());
+     assert!(package_files(&files,main,None,&["another-model.gguf".to_owned()]).is_err());
+     assert!(package_files(&files,main,None,&[ple.clone(),ple.clone()]).is_err());
+     assert_eq!(package_files(&files,main,None,&[ple.clone()]).unwrap(),vec![main.to_owned(),ple]);
  }
  fn file(name:&str)->Value{json!({"type":"file","path":name,"size":100,"lfs":{"oid":"a".repeat(64)}})}
- #[test]fn resolves_all_shards_and_selected_projector(){let files=vec![file("x/model-Q4-00001-of-00002.gguf"),file("x/model-Q4-00002-of-00002.gguf"),file("x/mmproj-F16.gguf"),file("x/mmproj-Q8.gguf")];let r=package_files(&files,"x/model-Q4-00001-of-00002.gguf",Some("x/mmproj-F16.gguf"),true,&[]).unwrap();assert_eq!(r,vec!["x/model-Q4-00001-of-00002.gguf","x/model-Q4-00002-of-00002.gguf","x/mmproj-F16.gguf"]);assert!(package_files(&files,"x/model-Q4-00001-of-00002.gguf",None,true,&[]).is_err());assert!(package_files(&files,"x/model-Q4-00002-of-00002.gguf",Some("x/mmproj-F16.gguf"),true,&[]).is_err());assert!(package_files(&files[..2],"x/model-Q4-00001-of-00002.gguf",None,true,&[]).is_err());assert!(package_files(&files[..1],"x/model-Q4-00001-of-00002.gguf",None,false,&[]).is_err());}
- #[test]fn rejects_auxiliary_as_main_and_unsafe_paths(){let f=vec![file("mmproj-F16.gguf"),file("model-Q4.gguf")];assert!(package_files(&f,"mmproj-F16.gguf",None,false,&[]).is_err());assert!(package_files(&f,"../model-Q4.gguf",None,false,&[]).is_err());assert!(package_files(&f,"model-Q4.gguf",Some("model-Q4.gguf"),false,&[]).is_err());}
- #[test]fn does_not_attach_a_projector_from_another_model_directory(){let f=vec![file("text/model-Q4.gguf"),file("different/mmproj-F16.gguf")];assert_eq!(package_files(&f,"text/model-Q4.gguf",None,false,&[]).unwrap(),vec!["text/model-Q4.gguf"]);assert!(package_files(&f,"text/model-Q4.gguf",Some("different/mmproj-F16.gguf"),false,&[]).is_err());}
+ #[test]fn resolves_all_shards_and_selected_projector(){let files=vec![file("x/model-Q4-00001-of-00002.gguf"),file("x/model-Q4-00002-of-00002.gguf"),file("x/mmproj-F16.gguf"),file("x/mmproj-Q8.gguf")];let r=package_files(&files,"x/model-Q4-00001-of-00002.gguf",Some("x/mmproj-F16.gguf"),&[]).unwrap();assert_eq!(r,vec!["x/model-Q4-00001-of-00002.gguf","x/model-Q4-00002-of-00002.gguf","x/mmproj-F16.gguf"]);assert!(package_files(&files,"x/model-Q4-00001-of-00002.gguf",None,&[]).is_ok());assert!(package_files(&files,"x/model-Q4-00002-of-00002.gguf",Some("x/mmproj-F16.gguf"),&[]).is_err());assert!(package_files(&files[..2],"x/model-Q4-00001-of-00002.gguf",None,&[]).is_ok());assert!(package_files(&files[..1],"x/model-Q4-00001-of-00002.gguf",None,&[]).is_err());}
+ #[test]fn rejects_auxiliary_as_main_and_unsafe_paths(){let f=vec![file("mmproj-F16.gguf"),file("model-Q4.gguf")];assert!(package_files(&f,"mmproj-F16.gguf",None,&[]).is_err());assert!(package_files(&f,"../model-Q4.gguf",None,&[]).is_err());assert!(package_files(&f,"model-Q4.gguf",Some("model-Q4.gguf"),&[]).is_err());}
+ #[test]fn does_not_attach_a_projector_from_another_model_directory(){let f=vec![file("text/model-Q4.gguf"),file("different/mmproj-F16.gguf")];assert_eq!(package_files(&f,"text/model-Q4.gguf",None,&[]).unwrap(),vec!["text/model-Q4.gguf"]);assert!(package_files(&f,"text/model-Q4.gguf",Some("different/mmproj-F16.gguf"),&[]).is_err());}
  #[test] #[ignore="downloads a small split fixture from Hugging Face into an isolated temporary directory"]
  fn live_split_package_pause_resume_and_verify_existing(){
   let base=Path::new(env!("CARGO_MANIFEST_DIR")).join("target");let dir=base.join(format!("package-fixture-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));std::fs::create_dir_all(&dir).unwrap();assert_eq!(dir.parent().unwrap(),base);
@@ -205,18 +231,31 @@ async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<Strin
  }
  #[test] #[ignore="downloads a vision model and projector and registers them on an isolated test server"]
  fn live_vision_package_registers_projector_on_isolated_server(){
-  let port=12773;let probe=std::net::TcpListener::bind(("127.0.0.1",port)).expect("isolated test port in use");drop(probe);let base=Path::new(env!("CARGO_MANIFEST_DIR")).join("target");let dir=base.join(format!("package-vision-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let server=dir.join("server");let models=dir.join("models");std::fs::create_dir_all(server.join("config")).unwrap();std::fs::create_dir_all(&models).unwrap();assert_eq!(dir.parent().unwrap(),base);
+  let runtime=std::env::var("NMS_VISION_TEST_LLAMA_SERVER").expect("Set NMS_VISION_TEST_LLAMA_SERVER to a test llama-server.exe");
+  assert!(Path::new(&runtime).is_absolute() && Path::new(&runtime).is_file());
+  let probe=std::net::TcpListener::bind(("127.0.0.1",0)).expect("reserve isolated port");let port=probe.local_addr().unwrap().port();drop(probe);let base=Path::new(env!("CARGO_MANIFEST_DIR")).join("target");let dir=base.join(format!("package-vision-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let server=dir.join("server");let models=dir.join("models");std::fs::create_dir_all(server.join("config")).unwrap();std::fs::create_dir_all(&models).unwrap();assert_eq!(dir.parent().unwrap(),base);
   struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let root=self.0.join("server").to_string_lossy().into_owned();let _=crate::launcher(&root,"stop");let base=Path::new(env!("CARGO_MANIFEST_DIR")).join("target");if let (Ok(base),Ok(dir))=(dunce::canonicalize(base),dunce::canonicalize(&self.0)){if dir.parent()==Some(base.as_path())&&dir.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("package-vision-")){let _=std::fs::remove_dir_all(dir);}}}}let _cleanup=Cleanup(dir.clone());
-  std::fs::write(server.join("config/api-network.json"),json!({"localEnabled":false,"lanEnabled":false,"lanAddress":"127.0.0.1","httpPort":12771,"httpsPort":12772,"internalPort":port}).to_string()).unwrap();std::fs::write(server.join("config/server-access.json"),r#"{"apiKeyEnabled":false}"#).unwrap();std::fs::write(server.join("config/models.ini"),"version = 1\n[isolated-base]\nmodel = D:/AI/Models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf\nctx-size = 1024\nn-gpu-layers = 0\nparallel = 1\nload-on-startup = false\n").unwrap();
+  let bin=server.join("bin");
+  std::fs::create_dir(&bin).unwrap();
+  let runtime=Path::new(&runtime);
+  for entry in std::fs::read_dir(runtime.parent().unwrap()).unwrap().flatten() {
+   if entry.path()==runtime || entry.path().extension().is_some_and(|ext|ext.eq_ignore_ascii_case("dll")) {
+    let source=entry.path();
+    let destination=bin.join(entry.file_name());
+    if std::fs::hard_link(&source,&destination).is_err(){std::fs::copy(source,destination).unwrap();}
+   }
+  }
+  std::fs::write(server.join("config/api-network.json"),json!({"localEnabled":false,"lanEnabled":false,"lanAddress":"127.0.0.1","httpPort":12771,"httpsPort":12772,"internalPort":port}).to_string()).unwrap();std::fs::write(server.join("config/server-access.json"),r#"{"apiKeyEnabled":false}"#).unwrap();std::fs::write(server.join("config/models.ini"),"version = 1\n[isolated-base]\nmodel = fixture.gguf\nctx-size = 1024\nn-gpu-layers = 0\nparallel = 1\nload-on-startup = false\n").unwrap();
   let script=r#"param([string]$Action)
 $ErrorActionPreference='Stop'
 $pidFile=Join-Path $PSScriptRoot 'config\router.pid'
 if($Action -eq 'stop') { if(Test-Path -LiteralPath $pidFile) { $testPid=[int](Get-Content -LiteralPath $pidFile -Raw); $p=Get-CimInstance Win32_Process -Filter "ProcessId=$testPid"; if($p -and $p.CommandLine.Contains($PSScriptRoot) -and $p.Name -eq 'llama-server.exe') {Stop-Process -Id $testPid -Force; Wait-Process -Id $testPid -ErrorAction SilentlyContinue -Timeout 10}; Remove-Item -LiteralPath $pidFile -Force }; exit 0 }
 $env:CUDA_VISIBLE_DEVICES='-1';$ini=Join-Path $PSScriptRoot 'config\models.ini'
-$args=@('--host','127.0.0.1','--port','12773','--models-preset',('"'+$ini+'"'),'--models-max','1','--no-webui')
-$p=Start-Process -FilePath 'D:\AI\Server\bin\llama-server.exe' -ArgumentList $args -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $PSScriptRoot 'router-out.log') -RedirectStandardError (Join-Path $PSScriptRoot 'router-error.log')
+$nmsPort=(Get-Content (Join-Path $PSScriptRoot 'config/api-network.json') -Raw | ConvertFrom-Json).internalPort
+$args=@('--host','127.0.0.1','--port',"$nmsPort",'--models-preset',('"'+$ini+'"'),'--models-max','1','--no-webui')
+$p=Start-Process -FilePath (Join-Path $PSScriptRoot 'bin\llama-server.exe') -ArgumentList $args -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $PSScriptRoot 'router-out.log') -RedirectStandardError (Join-Path $PSScriptRoot 'router-error.log')
 Set-Content -LiteralPath $pidFile -Value $p.Id
-for($i=0;$i -lt 120;$i++){try {$r=Invoke-WebRequest -Uri 'http://127.0.0.1:12773/health' -TimeoutSec 1 -UseBasicParsing;if($r.StatusCode -eq 200){exit 0}}catch{}; Start-Sleep -Milliseconds 250};exit 1
+for($i=0;$i -lt 120;$i++){try {$r=Invoke-WebRequest -Uri "http://127.0.0.1:${nmsPort}/health" -TimeoutSec 1 -UseBasicParsing;if($r.StatusCode -eq 200){exit 0}}catch{}; Start-Sleep -Milliseconds 250};exit 1
 "#;std::fs::write(server.join("launcher.ps1"),script).unwrap();let root=server.to_string_lossy().into_owned();let model_root=models.to_string_lossy().into_owned();crate::launcher(&root,"start").unwrap();
   tauri::async_runtime::block_on(async{
    let repo="ggml-org/SmolVLM2-256M-Video-Instruct-GGUF";let model="SmolVLM2-256M-Video-Instruct-Q4_K_M.gguf";let extra="mmproj-SmolVLM2-256M-Video-Instruct-Q8_0.gguf";let d=hub::hub_details(repo.into(),None).await.unwrap();let rev=d["revision"].as_str().unwrap().to_owned();
