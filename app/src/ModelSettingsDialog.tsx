@@ -160,7 +160,7 @@ export function ModelSettingsDialog({serverRoot,offline,id,original,draft,busy,e
       </div>
     </>}
    </div>
-   {contextMismatch&&<div className="modal-warning">{t("Die API-ID enthält")}{" "}{labeledContext?.[1]}{t("K, der gewählte Kontext ist")}{" "}{draft.context===0?t("der Modell-/Serverstandard"):`${formatTokens(draft.context)} Token`}{t(". Die ID bleibt unverändert.")}</div>}
+   {contextMismatch&&<div className="modal-warning">{t("Die API-ID enthält")}{" "}{labeledContext?.[1]}{t("K, der gewählte Kontext ist")}{" "}{draft.context===0?t("der Modell-/Serverstandard"):t("{0} Token", [formatTokens(draft.context)])}{t(". Die ID bleibt unverändert.")}</div>}
    {draft.context===0&&<p className="hint">{t("Der Modellstandard kann groß sein und mehr Speicher benötigen, als verfügbar ist.")}</p>}
    {(showVision||draft.projector)&&<label className="field">{t("Vision-Zusatzdatei")}<select aria-label={t("Vision-Zusatzdatei")} value={draft.projector??""} disabled={busy} onChange={e=>set({projector:e.target.value||null})}><option value="">{t("Kein eigener Profileintrag")}</option>{projectorOptions.map(path=><option key={path} value={path}>{path}</option>)}</select><small>{t("Nur eine zum Modell passende mmproj-Datei auswählen. Die Kompatibilität wird nicht automatisch bestätigt.")}</small></label>}
    <h3>{t("Antwortverhalten")}</h3><p>{t("Diese Werte gelten als Vorgaben. Nemory kann unterstützte Werte pro Anfrage überschreiben und steuert Reasoning selbst.")}</p>

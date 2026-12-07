@@ -169,7 +169,7 @@ function GpuModelSlot({ gpu, profiles, activity, busy, onAction, status, sharedC
     </p>
     {!sharedCount&&<GpuMetrics activity={activity} />}
     <p>{active ? <>{profileDisplayLabel(active)} · {status(active.state)}{active.loadedContext != null &&
-      <> · {count.format(active.loadedContext)} {t("Token")}</>}</> : t("Kein Modell geladen")}</p>
+      <> · {t("{0} Token", [count.format(active.loadedContext)])}</>}</> : t("Kein Modell geladen")}</p>
     <label className="field">{sharedCount?t("Gemeinsames Modell"):t("Modell für GPU {0}",[gpu.slot])}
       <select value={selected?.id ?? ""} disabled={!profiles.length} onChange={event=>setSelection(event.target.value)}>
         {!profiles.length && <option value="">{t("Keine Profile zugeordnet")}</option>}
@@ -248,7 +248,7 @@ export function GpuLiveOverview({ gpus, profiles, adapters, events }: {
       return <div className="access-card gpu-live-card" key={gpu.slot + ":" + gpu.device}>
         <b>{t("GPU {0}", [gpu.slot])} · {activity?.name ?? gpu.name ?? gpuLabel(gpu.backend)}</b>
         <p>{model ? <><strong>{profileDisplayLabel(model)}</strong> · {modelStatus}</> : t("Kein Modell geladen")}</p>
-        {model?.loadedContext != null && <p>{t("Aktiver Kontext:")} {count.format(model.loadedContext)} {t("Token")}</p>}
+        {model?.loadedContext != null && <p>{t("Aktiver Kontext:")} {t("{0} Token", [count.format(model.loadedContext)])}</p>}
         <p>{activity?.percent == null ? t("Auslastung: Nicht verfügbar") : t("Auslastung: {0} %", [count.format(activity.percent)])}</p>
         {activity && dedicated != null && <p>{activity.dedicatedTotalBytes > 0
           ? t("Dedizierter Grafikspeicher: {0} / {1} GiB", [formatMemory(dedicated), formatMemory(activity.dedicatedTotalBytes)])

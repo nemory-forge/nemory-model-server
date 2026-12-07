@@ -411,7 +411,7 @@ input[type="number"] { color-scheme: dark; }
   .runtime-update-download small { display: none; }
 }
 
-.update-toast-action { margin-top: 7px; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; text-decoration: underline; }
+.update-toast-action { display: block; margin-top: 7px; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; text-decoration: underline; }
 
 
 .side-bottom .side-state { display: flex; align-items: center; gap: 7px; margin-top: 5px; }
