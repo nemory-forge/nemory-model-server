@@ -1,0 +1,60 @@
+name: Windows build
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_candidate:
+        description: Embed the official update verification key
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-build.yml
+      - app/installer/build_windows.ps1
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.22.3'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Set up Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup override set 1.100.0
+      - name: Test and build the installer
+        id: build
+        shell: pwsh
+        env:
+          NMS_UPDATE_PUBLIC_KEY: ${{ inputs.release_candidate && vars.NMS_UPDATE_PUBLIC_KEY || '' }}
+          NMS_RELEASE_CANDIDATE: ${{ inputs.release_candidate || false }}
+        run: |
+          $release = $env:NMS_RELEASE_CANDIDATE -eq 'true'
+          $version = (Get-Content app/package.json -Raw | ConvertFrom-Json).version
+          ./app/installer/build_windows.ps1 -ReleaseCandidate:$release
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nms-windows-x64-${{ steps.build.outputs.version }}-${{ inputs.release_candidate && 'candidate' || 'preview' }}
+          path: build/hosted/artifact/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
