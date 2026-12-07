@@ -136,7 +136,7 @@ async fn get_json(c: &reqwest::Client, url: &str, token: &Option<String>) -> Res
     response.json().await.map_err(|e| e.to_string())
 }
 #[tauri::command]
-async fn local_model_activity(server_root: String) -> Option<bool> {
+async fn local_model_activity(server_root: String, include_token_rate: Option<bool>) -> Option<Value> {
     static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
     let network = network_control::read(&server_root).ok()??;
     let client = CLIENT.get_or_init(|| reqwest::Client::builder()
@@ -145,7 +145,28 @@ async fn local_model_activity(server_root: String) -> Option<bool> {
         .timeout(Duration::from_millis(700))
         .build().ok()).as_ref()?;
     let endpoint = format!("http://127.0.0.1:{}/nms/model-activity", network.internal_port);
-    get_json(client, &endpoint, &None).await.ok()?.get("working")?.as_bool()
+    let mut request = client.get(endpoint);
+    if include_token_rate == Some(true) { request = request.header("X-NMS-Activity-Rates", "1"); }
+    let activity: Value = request.send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
+    let working = activity.get("working")?.as_bool()?;
+    let rates: Vec<_> = activity["rates"].as_array().into_iter().flatten().take(5).filter_map(|entry| {
+        let slot = entry["gpuSlot"].as_u64().filter(|slot| *slot > 0 && *slot <= u32::MAX.into())?;
+        let rate = entry["tokensPerSecond"].as_f64().filter(|rate| rate.is_finite() && *rate > 0.0);
+        let usage = entry["inputTokens"].as_u64().zip(entry["outputTokens"].as_u64());
+        if rate.is_none() && usage.is_none() { return None; }
+        let mut sample = json!({"gpuSlot":slot});
+        if let Some(rate) = rate { sample["tokensPerSecond"] = json!(rate); }
+        if let Some((input,output)) = usage {
+            sample["inputTokens"] = json!(input);
+            sample["outputTokens"] = json!(output);
+        }
+        Some(sample)
+    }).collect();
+    let mut result = json!({"working":working,"rates":rates});
+    if let Some(phase @ ("loading"|"unloading")) = activity["phase"].as_str() {
+        result["phase"] = json!(phase);
+    }
+    Some(result)
 }
 
 fn reported_capabilities(props: &Value) -> Value {
@@ -292,6 +313,12 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
                 fs::symlink_metadata(path).is_err_and(|error| error.kind()==std::io::ErrorKind::NotFound));
             let id = m.get("id").and_then(Value::as_str).unwrap_or("");
             let state = m.pointer("/status/value").and_then(Value::as_str).unwrap_or("unknown");
+            let mut loaded_memory = if state=="loaded" { m.get("nmsLoadedMemory").cloned().filter(Value::is_object) } else { None };
+            if let Some(memory) = loaded_memory.as_mut()
+                && memory["mapped"] == true
+                && let Some(solid_state) = model_path.as_deref().and_then(|path| storage::is_solid_state(Path::new(path))) {
+                memory["solidState"] = json!(solid_state);
+            }
             let props = if matches!(state,"loaded"|"sleeping") {
                 let mut url = reqwest::Url::parse(&format!("{control}/props")).map_err(|e|e.to_string())?;
                 url.query_pairs_mut().append_pair("model", id).append_pair("autoload", "false");
@@ -328,7 +355,8 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
               },
                "loadedContext":context,"modelContext":m.get("context_length"),"meta":m.get("meta"),"reported":reported,
                "confirmedCapabilities":confirmed_profile_capabilities(m),"reasoningDefault":m.pointer("/generationDefaults/reasoning"),
-               "embeddedTemplate":embedded_template,"slotBusy":slot_busy}));
+               "embeddedTemplate":embedded_template,"slotBusy":slot_busy,"loadedMemory":loaded_memory,
+               "promptCacheOnDisk":m["nmsPromptCacheEnabled"].as_bool()}));
         }
     } else {
         profiles = local_profile_snapshot(root, "unknown").await?;
@@ -672,8 +700,14 @@ fn api_activity_entry(line: &str) -> Option<Value> {
             build.len() <= 26 && build.bytes().any(|ch| ch.is_ascii_digit())
                 && build.bytes().all(|ch| ch.is_ascii_hexdigit() || b"() ".contains(&ch))
         });
+        let route = value["route"].as_str().filter(|route| matches!(*route,
+            "/v1/server" | "/v1/cache" | "/v1/models/{id}" | "/v1/profiles/{id}" |
+            "/v1/profiles/{id}/context" | "/v1/profiles/{id}/duplicate" | "/v1/profiles/{id}/load" |
+            "/v1/profiles/{id}/unload" | "/v1/profiles/{id}/load-status" | "/v1/profiles/{id}/token-preflight" |
+            "/v1/profiles/{id}/load-preflight" | "/v1/profiles/{id}/cache"));
         Some(json!({
             "time":timestamp, "endpoint":endpoint, "state":state, "protocol":protocol,
+            "route":route,
             "method":value["method"].as_str().filter(|method|
                 matches!(*method, "GET" | "HEAD" | "POST" | "OPTIONS" | "PUT" | "PATCH" | "DELETE" | "OTHER")),
             "status":status, "durationMs":duration, "model":model,
@@ -767,7 +801,8 @@ fn read_api_activity(server_root: &Path, request_id: Option<&str>) -> std::io::R
     file.take(131072).read_to_end(&mut bytes)?;
     let mut result = String::from_utf8_lossy(&bytes).lines().filter_map(api_activity_entry)
         // Routine polling is available by request ID and stays out of the default list.
-        .filter(|entry| entry["method"].is_null() || entry["method"] == "POST"
+        .filter(|entry| matches!(entry["method"].as_str(), None | Some("POST" | "PUT" | "PATCH" | "DELETE"))
+            || diagnostic_status(&entry["status"]).is_some_and(|status| status >= 400)
             || entry["errorCode"].is_string() || entry["state"] == "aborted")
         .collect::<Vec<_>>();
     if result.len() > 50 { result.drain(..result.len()-50); }
@@ -811,6 +846,15 @@ async fn gpu_activity()->Result<Value,String>{
         fs::remove_file(root.join("logs/https-out.log")).unwrap();fs::remove_dir(root.join("logs")).unwrap();fs::remove_dir(root).unwrap();
     }
     #[test]
+    fn displays_only_allowlisted_route_templates() {
+        for (route, visible) in [("/v1/profiles/{id}/load", true), ("/v1/profiles/private-id/load?token=value", false)] {
+            let line = serde_json::json!({"time":"2026-12-07T04:30:00.000Z", "endpoint":"/models/load",
+                "route":route, "state":"finished", "protocol":"HTTPS", "status":200, "durationMs":24});
+            let event = super::api_activity_entry(&format!("NMS_API {line}")).unwrap();
+            assert_eq!(event["route"].as_str(), visible.then_some(route));
+        }
+    }
+    #[test]
     fn finds_current_and_archived_requests_by_id_with_their_own_stream_outcomes() {
         use std::{fs, path::Path};
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target")
@@ -833,11 +877,16 @@ async fn gpu_activity()->Result<Value,String>{
             "time":"2026-12-01T10:57:24.393Z", "endpoint":"/health", "method":"GET",
             "state":"finished", "protocol":"HTTPS", "status":200, "durationMs":5,
         }));
-        fs::write(&current, format!("{}{}{}{}", line(ok,200,None,Some("completed")), poll.repeat(1000),
-            line(related,200,None,Some("completed")), line(stream_failed,200,Some("upstream_response_parse_error"),Some("failed")))).unwrap();
+        let profile_edit = format!("NMS_API {}\n", serde_json::json!({
+            "time":"2026-12-01T10:57:25.010Z", "endpoint":"/nms/profiles/context", "method":"PATCH",
+            "route":"/v1/profiles/{id}/context", "state":"finished", "protocol":"HTTPS", "status":200, "durationMs":24,
+        }));
+        fs::write(&current, format!("{}{}{}{}{}", line(ok,200,None,Some("completed")), poll.repeat(1000),
+            line(related,200,None,Some("completed")), line(stream_failed,200,Some("upstream_response_parse_error"),Some("failed")), profile_edit)).unwrap();
         fs::write(archive.join("https-out.log"), line(http_500,500,Some("upstream_response_parse_error"),None)).unwrap();
         let latest = super::read_api_activity(&root,None).unwrap();
-        assert_eq!(latest.len(),2);
+        assert_eq!(latest.len(),3);
+        assert_eq!(latest[2]["route"],"/v1/profiles/{id}/context");
         for (id,status,outcome) in [(ok,200,Some("completed")), (related,200,Some("completed")),
                                    (stream_failed,200,Some("failed")), (http_500,500,None)] {
             let entries = super::read_api_activity(&root,Some(&id.to_uppercase())).unwrap();

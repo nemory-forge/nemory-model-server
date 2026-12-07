@@ -10,7 +10,7 @@ const { once } = require('node:events');
 const { StringDecoder } = require('node:string_decoder');
 const { X509Certificate, createHash, randomBytes, randomUUID, timingSafeEqual } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
-const {parseProfiles, readBudgets, readProfiles, checkBudget, estimateHost, MemoryAdmissionError} = require('./model-memory.cjs');
+const {parseProfiles, readBudgets, readProfiles, checkBudget, estimateHost, readLoadedMemory, MemoryAdmissionError} = require('./model-memory.cjs');
 const runtimeProfile = require('./runtime-profile.cjs');
 const { startTracker, makeRecorder } = require('./model-tracker.cjs');
 const { createProfileMetadata, modelDisplayFields, upgradeReasoningProofs } = require('./profile-metadata.cjs');
@@ -25,6 +25,7 @@ const tokenPreflightPath = '/nms/models/token-preflight';
 const tokenReadPaths = new Set(['/apply-template','/tokenize',chatCountPath,'/chat/completions/input_tokens',
   '/v1/responses/input_tokens','/responses/input_tokens','/v1/messages/count_tokens',tokenPreflightPath]);
 const inferenceEndpoints = new Set(['/v1/chat/completions', '/chat/completions', '/v1/completions', '/completions', '/completion', '/v1/embeddings', '/embeddings', '/v1/rerank', '/rerank', '/reranking', ...responsesEndpoints]);
+const generationEndpoints = new Set([...chatCompletionPaths, ...responsesEndpoints, '/v1/completions', '/completions', '/completion']);
 const activityPath = '/nms/model-activity';
 const localProfilePath = '/nms/local/profile-files';
 const gpuDrainPath = '/nms/local/gpu-drain';
@@ -52,13 +53,13 @@ function sendMissingRoute(req,res) {
 }
 
 function versionedRoute(pathname) {
-  if (pathname==='/v1/server') return {path:'/server-info.json',allow:'GET'};
-  if (pathname==='/v1/cache') return {path:cachePath,allow:'GET'};
+  if (pathname==='/v1/server') return {path:'/server-info.json',allow:'GET',route:'/v1/server'};
+  if (pathname==='/v1/cache') return {path:cachePath,allow:'GET',route:'/v1/cache'};
   const model=/^\/v1\/models\/([^/]+)$/.exec(pathname);
-  if (model) return {path:'/v1/models',allow:'GET',id:model[1],detail:true};
+  if (model) return {path:'/v1/models',allow:'GET',id:model[1],detail:true,route:'/v1/models/{id}'};
   const profile=/^\/v1\/profiles\/([^/]+)(?:\/([a-z-]+))?$/.exec(pathname);
   const target=profile&&versionedProfileRoutes.get(profile[2]??'');
-  if (target) return {path:target[0],allow:target[1],id:profile[1]};
+  if (target) return {path:target[0],allow:target[1],id:profile[1],route:profile[2] ? `${profilePath}/${profile[2]}` : profilePath};
 }
 
 function modelPathIdentity(encoded) {
@@ -221,7 +222,8 @@ function beginTrace(req, res, emit = emitApi) {
   const existing = apiTrace.get(req);
   if (existing) return existing;
   const rawPath = (req.url || '').split('?', 1)[0];
-  const pathname = versionedRoute(rawPath)?.path ?? rawPath;
+  const versioned = versionedRoute(rawPath);
+  const pathname = versioned?.path ?? rawPath;
   const endpoint = knownEndpoints.has(pathname) ? pathname : '/other';
   const started = performance.now();
   const correlation = req.headers['x-correlation-id'];
@@ -230,6 +232,7 @@ function beginTrace(req, res, emit = emitApi) {
     ...(typeof correlation === 'string' && requestIdPattern.test(correlation) ? {correlationId:correlation} : {}),
     startedAt: new Date().toISOString(),
     endpoint,
+    ...(versioned ? {route:versioned.route} : {}),
     method: diagnosticMethods.has(req.method) ? req.method : 'OTHER',
     protocol: req.socket.encrypted ? 'HTTPS' : 'HTTP',
   };
@@ -884,6 +887,9 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
   const pending = new Map();
   const workerQueues = new Map();
   const activeRequests = new Map();
+  const activeGenerations = new Map();
+  const loadedMemory = new Map();
+  const unloadingWorkers = new Set();
   const workerSlots = workers.map(worker=>worker.slot);
   const workerForSlot = slot=>workers.find(worker=>worker.slot===slot);
   const indexOfWorker = worker=>workers.indexOf(worker);
@@ -1136,16 +1142,80 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     }
     if (req.method === 'POST' && inferenceEndpoints.has(pathname)) {
       inferenceRequests++;
+      let generation;
+      if (id && generationEndpoints.has(pathname)) {
+        generation = activeGenerations.get(worker);
+        if (generation?.id !== id) {
+          generation = {id, requests:0, requestAt:-Infinity, sampledAt:0, counts:new Map()};
+          activeGenerations.set(worker, generation);
+        }
+        generation.requests++;
+      }
       const finish = () => {
         res.off('finish', finish);
         res.off('close', finish);
         inferenceRequests--;
+        if (generation && --generation.requests === 0 && activeGenerations.get(worker) === generation) {
+          activeGenerations.delete(worker);
+        }
         lastInferenceEnd = performance.now();
       };
       res.once('finish', finish);
       res.once('close', finish);
     }
     handlers.get(worker.slot)(req,res,bytes);
+  }
+
+  function generationRates() {
+    const now = performance.now();
+    const rates = [];
+    for (const [worker, generation] of activeGenerations) {
+      if (!generation.sampling && now - generation.requestAt >= 1000) {
+        generation.sampling = true;
+        generation.requestAt = now;
+        const path = '/slots?' + new URLSearchParams({model:generation.id,autoload:'false'});
+        void fetchJson(worker.port, path, headers(), undefined, 900).then(slots => {
+          const counts = new Map();
+          let inputTokens = 0, outputTokens = 0, hasUsage = false, usageIncomplete = false;
+          for (const slot of Array.isArray(slots) ? slots : []) {
+            const next = Array.isArray(slot?.next_token) ? slot.next_token[0] : slot?.next_token;
+            if (slot?.is_processing === true && Number.isSafeInteger(slot.id) &&
+                Number.isSafeInteger(slot.id_task) && Number.isSafeInteger(next?.n_decoded) && next.n_decoded >= 0) {
+              counts.set(`${slot.id}:${slot.id_task}`, next.n_decoded);
+              // n_prompt_tokens is the growing sequence length in llama.cpp.
+              // Once generating, processed plus cached tokens describes the input.
+              if (next.n_decoded > 0) {
+                if (Number.isSafeInteger(slot.n_prompt_tokens_processed) && slot.n_prompt_tokens_processed >= 0 &&
+                    Number.isSafeInteger(slot.n_prompt_tokens_cache) && slot.n_prompt_tokens_cache >= 0) {
+                  inputTokens += slot.n_prompt_tokens_processed + slot.n_prompt_tokens_cache;
+                  outputTokens += next.n_decoded;
+                  hasUsage = true;
+                } else usageIncomplete = true;
+              }
+            }
+          }
+          const sampledAt = performance.now();
+          const interval = sampledAt - generation.sampledAt;
+          let tokens = 0;
+          for (const [task, count] of counts) {
+            const before = generation.counts.get(task);
+            if (before !== undefined && count > before) tokens += count - before;
+          }
+          generation.rate = tokens && interval > 0 && interval < 2600 ? tokens * 1000 / interval : undefined;
+          generation.usage = hasUsage && !usageIncomplete ? {inputTokens,outputTokens} : undefined;
+          generation.counts = counts;
+          generation.sampledAt = sampledAt;
+        }).catch(() => {
+          generation.rate = undefined;
+          generation.usage = undefined;
+          generation.counts.clear();
+        }).finally(() => { generation.sampling = false; });
+      }
+      if ((generation.rate || generation.usage) && now - generation.sampledAt < 2300) {
+        rates.push({gpuSlot:worker.slot, ...(generation.rate && {tokensPerSecond:generation.rate}), ...generation.usage});
+      }
+    }
+    return rates.sort((first, second) => first.gpuSlot - second.gpuSlot);
   }
 
   async function requireIdleModel(worker, model) {
@@ -1175,20 +1245,26 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     }
     if (canceled()) return false;
     cacheOwners.delete(worker.slot);
+    unloadingWorkers.add(worker);
     try {
-      await fetchJson(worker.port, '/models/unload', headers(), {model:model.id});
-    } catch (_) {
-      throw new MemoryAdmissionError('model_switch_unload_failed', 'Das aktuelle Modell konnte nicht entladen werden.');
-    }
-    // The router acknowledges /models/unload before the model subprocess exits.
-    const deadline = Date.now() + 15000;
-    while (state((await list(worker)).data, model.id) !== 'unloaded') {
-      if (Date.now() >= deadline) {
-        throw new MemoryAdmissionError('model_switch_unload_timeout', 'Das aktuelle Modell wurde nicht rechtzeitig entladen.');
+      try {
+        await fetchJson(worker.port, '/models/unload', headers(), {model:model.id});
+      } catch (_) {
+        throw new MemoryAdmissionError('model_switch_unload_failed', 'Das aktuelle Modell konnte nicht entladen werden.');
       }
-      await delay(100);
+      // The router acknowledges /models/unload before the model subprocess exits.
+      const deadline = Date.now() + 15000;
+      while (state((await list(worker)).data, model.id) !== 'unloaded') {
+        if (Date.now() >= deadline) {
+          throw new MemoryAdmissionError('model_switch_unload_timeout', 'Das aktuelle Modell wurde nicht rechtzeitig entladen.');
+        }
+        await delay(100);
+      }
+      loadedMemory.delete(worker);
+      return true;
+    } finally {
+      unloadingWorkers.delete(worker);
     }
-    return true;
   }
 
   function loadShared(worker, id, canceled = () => false, progress = () => {}) {
@@ -1740,6 +1816,27 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     }
 
   async function catalogue(results, local) {
+    const placement = local ? await Promise.all(results.map(({data}, index) => {
+        const worker=workers[index];
+        const model=data.find(item=>item.status?.value==='loaded');
+        const args=model?.status?.args;
+        const portIndex=Array.isArray(args) ? args.indexOf('--port') : -1;
+        const port=portIndex < 0 ? 0 : Number(args[portIndex+1]);
+        if (!localProfileRoot || !worker.devices?.length || !Number.isInteger(port) || port < 1 || port > 65535) {
+          loadedMemory.delete(worker);
+          return null;
+        }
+        const cached=loadedMemory.get(worker);
+        if (cached?.port===port && cached.id===model.id && Date.now() < cached.retryAfter) return cached.memory;
+        const pending = {port,id:model.id,retryAfter:Infinity,memory:null};
+        loadedMemory.set(worker,pending);
+        pending.memory=readLoadedMemory(path.join(localProfileRoot,'logs',`router-gpu-${worker.slot}-out.log`),port,worker.devices)
+          .catch(()=>null).then(report=>{
+            if (!report) pending.retryAfter=Date.now()+2000;
+            return report && {id:model.id,report};
+          });
+        return pending.memory;
+      })) : [];
     const groups = new Map();
     const savedConfig = profileManagement?.read();
     const rows = results.flatMap((result,i)=>{
@@ -1776,10 +1873,10 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           if (!groups.has(modelKey)) groups.set(modelKey,[]);
           groups.get(modelKey).push({id:model.id,contextTokens:metadata.contextOptions.configuredTokens});
         }
-        return {model,worker,enabled,metadata,modelKey,temporary,advanced};
+        return {model,worker,enabled,metadata,modelKey,temporary,advanced,memory:placement[i]};
       });
     });
-    const data = await Promise.all(rows.map(async ({model,worker,enabled,metadata,modelKey,temporary,advanced})=>{
+    const data = await Promise.all(rows.map(async ({model,worker,enabled,metadata,modelKey,temporary,advanced,memory})=>{
       if (metadata.contextOptions) {
         const profiles = (groups.get(modelKey) ?? []).filter(other=>other.id!==model.id);
         if (profiles.length) metadata.contextProfiles = profiles;
@@ -1794,6 +1891,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
         }
       }
       metadata.nmsGpuSlot=worker.slot;
+      if (memory?.id===model.id) metadata.nmsLoadedMemory=memory.report;
       if (enabled) metadata.nmsPromptCacheEnabled=enabled.has(model.id.toLowerCase());
       return local ? {...model,...metadata} : networkModel(model,metadata);
     }));
@@ -2137,7 +2235,13 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     beginTrace(req,res,emit);
     res.setHeader('Cache-Control','no-store');
     // Keep short requests visible until the desktop can sample the indicator.
-    sendJson(res,200,{working:inferenceRequests > 0 || performance.now() - lastInferenceEnd < 900});
+    const phases = [...loadProgress.values()];
+    sendJson(res,200,{working:inferenceRequests > 0 || performance.now() - lastInferenceEnd < 900,
+      ...(req.headers['x-nms-activity-rates'] === '1' && {
+        rates:generationRates(),
+        ...(unloadingWorkers.size || phases.includes('unloading') ? {phase:'unloading'} :
+          phases.some(phase=>['queued','checking','loading'].includes(phase)) ? {phase:'loading'} : {}),
+      })});
   };
   routeRequest.promptCacheAdmin = (req,res) => {
     beginTrace(req,res,emit);

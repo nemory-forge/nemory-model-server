@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Cpu, HardDrive, MemoryStick } from "lucide-react";
 import { getAppLanguage, t } from "./language";
+import { profileDisplayLabel } from "./catalog";
 
 type Capacity = { available: number; total: number };
 type SystemActivity = {
@@ -22,6 +23,93 @@ export function appendSample(history: MetricHistory, value: number | null, at = 
 export function formatGiB(bytes: number) {
   return new Intl.NumberFormat(getAppLanguage(), { minimumFractionDigits: 1, maximumFractionDigits: 1 })
     .format(bytes / gibibyte);
+}
+
+type Allocation = { weightsMiB: number; contextMiB: number; computeMiB: number };
+export type LoadedMemory = {
+  gpus: (Allocation & { gpuSlot: number })[];
+  host: Allocation;
+  mapped: boolean;
+  partial: boolean;
+  mappedMiB?: number;
+  lazyFileMiB?: number;
+  solidState?: boolean;
+  promptCacheLimitMiB?: number;
+};
+type MemoryProfile = {
+  id: string;
+  displayName?: string | null;
+  quantization?: string | null;
+  loadedMemory?: LoadedMemory | null;
+  promptCacheOnDisk?: boolean | null;
+};
+const allocated = (part: Allocation) => part.weightsMiB + part.contextMiB + part.computeMiB;
+function formatMemoryMib(mib: number) {
+  if (mib > 0 && mib < 102.4) {
+    return t("{0} MiB", [mib.toLocaleString(getAppLanguage(), { maximumFractionDigits: 2 })]);
+  }
+  return t("{0} GiB", [formatGiB(mib * 1024 ** 2)]);
+}
+
+export function ModelMemoryOverview({profiles, gpuSlots, diskCache, onInspect}: {
+  profiles: MemoryProfile[];
+  gpuSlots: number[];
+  diskCache: {id: string; bytes: number}[] | null;
+  onInspect: () => void;
+}) {
+  return <section className="overview-memory" aria-labelledby="model-memory-title">
+    <h2 id="model-memory-title">{t("Modellspeicher")}</h2>
+    {!profiles.length ? <p>{t("Kein Modell geladen")}</p> : <div className="access-card overview-memory-card">
+      {profiles.map(profile => {
+        const memory = profile.loadedMemory;
+        const allocations = memory ? [...memory.gpus, memory.host] : [];
+        const total = allocations.reduce((sum, part) => sum + allocated(part), 0);
+        const source = t(memory?.solidState === true ? "SSD" : "Laufwerk");
+        const lazy = memory?.lazyFileMiB ?? 0;
+        const segments = [
+          ...(memory?.gpus ?? []).map((gpu, index) => {
+            const slotIndex = gpuSlots.indexOf(gpu.gpuSlot);
+            return {label:t("GPU {0}", [gpu.gpuSlot]), mib:allocated(gpu), color:`gpu-${slotIndex < 0 ? index : slotIndex}`};
+          }),
+          {label:t("PC-RAM"), mib:memory ? allocated(memory.host) : 0, color:"ram"},
+          {label:source, mib:lazy, color:"disk"},
+        ].filter(segment => segment.mib > 0);
+        const diskBytes = diskCache?.find(cache => cache.id === profile.id.toLowerCase())?.bytes ?? 0;
+        return <article className="overview-memory-model" key={profile.id}>
+          <div className="overview-memory-heading">
+            <b>{profileDisplayLabel(profile)}</b>
+            <span>{total > 0 && t(memory?.partial ? "{0} erfasst" : "{0} zugewiesen", [formatMemoryMib(total)])}</span>
+          </div>
+          {segments.length > 0 && <>
+            <div className="overview-memory-bar" aria-hidden="true">{segments.map(({color,mib}) =>
+              <span key={color} data-memory={color} style={{flexGrow:mib}}/>)}</div>
+            <ul className="overview-memory-legend">{segments.map(({label,mib,color}) =>
+              <li key={color}><i data-memory={color} aria-hidden="true"/>
+                {color === "disk" ? t("{0} · {1} bei Bedarf", [label,formatMemoryMib(mib)]) : `${label} · ${formatMemoryMib(mib)}`}
+              </li>)}</ul>
+          </>}
+          {!memory && <p>{t("Speicherverteilung nicht verfügbar")}</p>}
+          {memory?.mapped && <p>{t(memory.solidState === true ? "SSD-Datei eingebunden (mmap)" : "Modelldatei eingebunden (mmap)")}</p>}
+          <details onToggle={event=>{if(event.currentTarget.open)onInspect()}}>
+            <summary>{t("Speicherdetails")}</summary>
+            <dl>
+              {memory && <>
+                <dt>{t("Modellgewichte im zugewiesenen Speicher")}</dt><dd>{formatMemoryMib(allocations.reduce((sum, part)=>sum+part.weightsMiB, 0))}</dd>
+                <dt>{t("Kontextpuffer (einschließlich KV-Cache)")}</dt><dd>{formatMemoryMib(allocations.reduce((sum, part)=>sum+part.contextMiB, 0))}</dd>
+                <dt>{t("Rechen- und Ausgabepuffer")}</dt><dd>{formatMemoryMib(allocations.reduce((sum, part)=>sum+part.computeMiB, 0))}</dd>
+                {!!memory.mappedMiB && <><dt>{t("Dateigebundene Bereiche (mmap)")}</dt><dd>{formatMemoryMib(memory.mappedMiB)}</dd></>}
+              </>}
+              <dt>{t("Prompt-Cache · RAM-Limit")}</dt><dd>{memory?.promptCacheLimitMiB === 0 ? t("Aus") :
+                memory?.promptCacheLimitMiB != null ? formatMemoryMib(memory.promptCacheLimitMiB) : t("Nicht verfügbar")}</dd>
+              <dt>{t("Prompt-Cache · auf Laufwerk gespeichert")}</dt><dd>{diskBytes > 0 ? formatMemoryMib(diskBytes / 1024 ** 2) :
+                profile.promptCacheOnDisk === false ? t("Aus") : diskCache ? formatMemoryMib(0) : t("Nicht verfügbar")}</dd>
+            </dl>
+            {memory?.mapped && <p>{t("Dateizuordnungen und der Prompt-Cache werden separat angezeigt. Der physisch belegte RAM-Anteil der Dateizuordnung ist nicht verfügbar.")}</p>}
+          </details>
+        </article>;
+      })}
+    </div>}
+  </section>;
 }
 
 export function Sparkline({ history, max }: { history: MetricHistory; max?: number }) {

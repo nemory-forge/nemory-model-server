@@ -6,12 +6,44 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const {profilesWithBudgets, parseHostEstimate, parseVulkanSharedEstimate, checkBudget, MemoryAdmissionError} = require('./model-memory.cjs');
+const {profilesWithBudgets, parseHostEstimate, parseVulkanSharedEstimate, parseLoadedMemory, checkBudget, MemoryAdmissionError} = require('./model-memory.cjs');
 const {withMemoryAdmission, multiGpuHandler} = require('./gateway.cjs');
 const {applyStartup} = require('./model-startup.cjs');
 const preset = '[*]\nparallel=1\nctx-size=8192\n[Limited]\n# nms-ram-budget-mib = 500\nn-gpu-layers=0\n[free]\nctx-size=4096\n';
 const report = size => ' |   - Host      |    ' + size + ' = 100 + 50 + 12 |\n';
 const success = 'common_fit_params: successfully fit params to free device memory';
+
+test('reports model allocations by GPU and host and keeps lazy file data separate', () => {
+  const devices=[{device:'Vulkan0',slot:1},{device:'Vulkan1',slot:4}];
+  const lines=[
+    "[50111] I srv    load_model: loading model 'test.gguf'",
+    '[50111] I load_tensors: loading model tensors (load_mode = mmap)',
+    '[50111] I load_tensors: Vulkan0 model buffer size = 8000.00 MiB',
+    "[50112] I srv    load_model: loading model 'test.gguf'",
+    '[50112] I common_memory_breakdown_print: Host 10000 = 5000 + 3000 + 2000',
+    '[50112] I add: tensor per_layer_token_embd.weight (size = 1024 MiB) lazy read enabled',
+    '[50112] I load_tensors: loading model tensors (load_mode = mmap)',
+    '[50112] I load_tensors: Vulkan0 model buffer size = 800.00 MiB',
+    '[50112] I load_tensors: Vulkan1 model buffer size = 400.00 MiB',
+    '[50112] I load_tensors: CPU_Mapped model buffer size = 1100.00 MiB',
+    '[50112] I load_tensors: CPU_REPACK model buffer size = 2.50 MiB',
+    '[50112] I llama_context: constructing llama_context',
+    '[50112] I llama_kv_cache: Vulkan1 KV buffer size = 100.00 MiB',
+    '[50112] I llama_memory_recurrent: CPU RS buffer size = 10.00 MiB',
+    '[50112] I llama_context: CPU output buffer size = 2.00 MiB',
+    '[50112] I sched_reserve: Vulkan_Host compute buffer size = 10.00 MiB',
+    '[50112] I sched_reserve: Vulkan_Host compute buffer size = 20.00 MiB',
+    '[50112] I srv    load_model: prompt cache is enabled, size limit: 8192 MiB',
+  ];
+  assert.deepEqual(parseLoadedMemory(lines.join('\n'),50112,devices),{
+    gpus:[{gpuSlot:1,weightsMiB:800,contextMiB:0,computeMiB:0},
+          {gpuSlot:4,weightsMiB:400,contextMiB:100,computeMiB:0}],
+    host:{weightsMiB:2.5,contextMiB:10,computeMiB:22},mapped:true,partial:false,
+    lazyFileMiB:1024,mappedMiB:1100,promptCacheLimitMiB:8192,
+  });
+  assert.equal(parseLoadedMemory(lines.join('\n'),50113,devices),null);
+  assert.equal(parseLoadedMemory(lines.join('\n'),50112,devices.slice(0,1)).partial,true);
+});
 
 test('recognizes profile limits and the last host estimate from the fitter', async () => {
   const rules = profilesWithBudgets(preset);

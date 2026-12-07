@@ -330,6 +330,16 @@ test('forwards streaming unchanged and logs only safe request metadata',async()=
     assert.equal(events.at(-1).endpoint,'/health');
     assert.equal(events.at(-1).requestId,health.headers.get('x-request-id'));
     assert.doesNotMatch(JSON.stringify(events),/private-health-query/);
+    const profile = await fetch('http://127.0.0.1:'+gatewayPort+'/v1/models/example-private-id?private-detail-query');
+    await profile.text();
+    assert.equal(events.at(-1).endpoint,'/v1/models');
+    assert.equal(events.at(-1).route,'/v1/models/{id}');
+    assert.doesNotMatch(JSON.stringify(events),/private-detail-query|example-private-id/);
+    const unknown = await fetch('http://127.0.0.1:'+gatewayPort+'/some-private-route?private-value');
+    await unknown.text();
+    assert.equal(events.at(-1).endpoint,'/other');
+    assert.equal(events.at(-1).route,undefined);
+    assert.doesNotMatch(JSON.stringify(events),/some-private-route|private-value/);
   }finally{await close(gateway);await close(backend)}
 });
 
@@ -497,6 +507,62 @@ test('gateway records a loaded model while no application UI is running',{skip:!
   for(const file of [recorded,config,access])if(fs.existsSync(file))fs.unlinkSync(file);
   fs.rmdirSync(root);
  }
+});
+
+test('samples decoded tokens only for an active generation on the loopback activity endpoint',async()=>{
+  const {multiGpuHandler}=require('./gateway.cjs');
+  const id='fixture-model';
+  let samples=0, finish;
+  const backend=http.createServer((req,res)=>{
+    const url=new URL(req.url,'http://127.0.0.1');
+    if(url.pathname==='/v1/models') return res.end(JSON.stringify({data:[{id,status:{value:'loaded'}}]}));
+    if(url.pathname==='/slots'){
+      assert.equal(url.searchParams.get('model'),id);
+      assert.equal(url.searchParams.get('autoload'),'false');
+      return res.end(JSON.stringify([{id:0,id_task:2,is_processing:true,n_prompt_tokens_processed:11,n_prompt_tokens_cache:5,
+        next_token:[{n_decoded:24*++samples}]}]));
+    }
+    req.resume();
+    req.on('end',()=>{
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      res.write('data: {"model":"fixture-model"}\n\n');
+      finish=()=>res.end('data: [DONE]\n\n');
+    });
+  });
+  const worker={port:await listen(backend),slot:2,device:'Vulkan1'};
+  const route=await multiGpuHandler([worker],{keys:()=>[],headers:()=>({}),info:{},emit:()=>{},
+    fetchJson:require('./gpu-runtime.cjs').jsonRequest});
+  const gateway=http.createServer(route);
+  const privateControl=http.createServer(route.modelActivity);
+  const base='http://127.0.0.1:'+await listen(gateway);
+  const control='http://127.0.0.1:'+await listen(privateControl)+'/nms/model-activity';
+  const headers={'x-nms-activity-rates':'1'};
+  const activity=async useRates=>(await fetch(control,{headers:useRates ? headers : {}})).json();
+  try{
+    assert.deepEqual(await activity(true),{working:false,rates:[]});
+    assert.equal((await fetch(base+'/nms/model-activity',{headers})).status,404);
+    const stream=await fetch(base+'/v1/chat/completions',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({model:id,stream:true})});
+    assert.deepEqual(await activity(false),{working:true});
+    assert.equal(samples,0);
+    assert.deepEqual(await activity(true),{working:true,rates:[]});
+    let active;
+    for(let i=0;i<35;i++){
+      active=await activity(true);
+      if(active.rates[0]?.tokensPerSecond)break;
+      await delay(50);
+    }
+    assert.equal(active.working,true);
+    assert.equal(active.rates[0]?.gpuSlot,2);
+    assert.ok(active.rates[0].tokensPerSecond>0);
+    assert.equal(active.rates[0].inputTokens,16);
+    assert.equal(active.rates[0].outputTokens,48);
+    assert.equal(samples,2);
+    finish();
+    assert.match(await stream.text(),/\[DONE\]/);
+    assert.deepEqual(await activity(true),{working:true,rates:[]});
+    assert.equal(samples,2);
+  }finally{finish?.();await close(privateControl);await close(gateway);await close(backend);}
 });
 
 test('routes two GPUs behind one protected API and preserves each model ID and stream',async()=>{

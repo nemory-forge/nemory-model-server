@@ -1,0 +1,5 @@
+- Overview shows the memory assigned to each model on each GPU and in system RAM. Details include context and compute buffers and prompt-cache information.
+- GPU mode is now below the server controls. During generation, Model activity alternates between token rate and token counts.
+- Overview expands to fit the window. Its scrollbar stays close to the right edge.
+- Request IDs are easier to find under Activity. Request details show more processing information and stream outcomes.
+- The English and German manuals have been updated.

@@ -1,0 +1,5 @@
+- Die Übersicht zeigt zugewiesenen Modellspeicher je GPU und im PC-RAM. Die Details enthalten Kontextpuffer, Rechenpuffer und Angaben zum Prompt-Cache.
+- Der GPU-Betrieb steht direkt unter den Serverbuttons. Unter Modellaktivität wechseln während der Ausgabe Tokenrate und Tokenzahlen.
+- Die Übersicht nutzt die verfügbare Fensterbreite. Ihre Scrollleiste bleibt mit kleinem Abstand am rechten Rand.
+- Unter Aktivität ist die Anfrage-ID leichter zu finden. Die Anfragedetails zeigen mehr Angaben zur Verarbeitung und zum Stream-Ausgang.
+- Das Handbuch wurde auf Deutsch und Englisch aktualisiert.

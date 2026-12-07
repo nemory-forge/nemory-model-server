@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Play, Square } from "lucide-react";
 import { getAppLanguage, t } from "./language";
 import { profileDisplayLabel } from "./catalog";
 import { appendSample, formatGiB, Sparkline, UsageBar, type MetricHistory } from "./OverviewStatus";
+import { ToggleSwitch } from "./ToggleSwitch";
 
 export type GpuMode = "single" | "separate" | "shared";
 export type GpuWorker = { backend: "cuda" | "vulkan"; device: string; slot?: number };
@@ -31,16 +32,25 @@ export const gpuSlot = (worker:GpuWorker,index:number) => worker.slot??index+1;
 export function GpuModePicker({configuration,active,busy,onMode}: {
   configuration:GpuConfiguration;active:GpuMode;busy:boolean;onMode:(mode:GpuMode)=>void;
 }) {
-  const enough=configuration.settings.workers.length>=2;
+  const group = useId();
+  const enough = configuration.settings.workers.length >= 2;
+  const hint = !enough
+    ? t("Für die anderen Modi mindestens zwei GPUs einrichten.")
+    : !configuration.sharedAvailable
+      ? t("Für den gemeinsamen Betrieb müssen alle Karten von derselben Laufzeit erkannt werden.")
+      : undefined;
   return <section className="overview-gpu-mode" aria-labelledby="gpu-operation-title">
     <h2 id="gpu-operation-title">{t("GPU-Betrieb")}</h2>
-    <div className="buttons" role="group" aria-labelledby="gpu-operation-title">
-      {(["single","separate","shared"] as const).map(mode=><button type="button" className="button" key={mode}
-        aria-pressed={mode===active} disabled={busy || (mode!=="single" && !enough) || (mode==="shared" && !configuration.sharedAvailable)}
-        onClick={()=>{if(mode!==active)onMode(mode);}}>{t(gpuModeNames[mode])}</button>)}
+    <div className="overview-gpu-options" role="radiogroup" aria-labelledby="gpu-operation-title"
+      aria-describedby={hint ? `${group}-hint` : undefined}>
+      {(["single", "separate", "shared"] as const).map(mode => <ToggleSwitch key={mode}
+        label={t(gpuModeNames[mode])} checked={mode === active} radioGroup={group}
+        disabled={busy || (mode !== "single" && !enough) || (mode === "shared" && !configuration.sharedAvailable)}
+        onChange={checked => { if (checked && mode !== active) onMode(mode); }} />)}
     </div>
-    {busy && <p className="hint" role="status">{t("GPU-Betriebsmodus wird übernommen …")}</p>}
-    {!busy && enough && !configuration.sharedAvailable && <p className="hint">{t("Für den gemeinsamen Betrieb müssen alle Karten von derselben Laufzeit erkannt werden.")}</p>}
+    {(busy || hint) && <p className="hint" id={`${group}-hint`} role={busy ? "status" : undefined}>
+      {busy ? t("GPU-Betriebsmodus wird übernommen …") : hint}
+    </p>}
   </section>;
 }
 
@@ -133,11 +143,10 @@ export function GpuMetrics({ activity }: { activity?: Omit<GpuAdapterActivity, "
   </div>;
 }
 
-function GpuModelSlot({ gpu, profiles, activity, usage, busy, onAction, status, sharedCount }: {
+function GpuModelSlot({ gpu, profiles, activity, busy, onAction, status, sharedCount }: {
   gpu: ActiveGpu;
   profiles: GpuProfile[];
   activity?: GpuAdapterActivity;
-  usage?: GpuApiEvent;
   busy: boolean;
   onAction: (id: string, action: "load" | "unload") => void;
   status: (state: string) => string;
@@ -152,9 +161,6 @@ function GpuModelSlot({ gpu, profiles, activity, usage, busy, onAction, status, 
     ? working ? t("Aktiv") : active.slotBusy === false ? t("Bereit") : t("Belegung unbekannt")
     : active ? status(active.state) : t("Bereit");
   const count = new Intl.NumberFormat(getAppLanguage());
-  const tokenUsage = usage?.inputTokens != null && usage.outputTokens != null
-    ? `${t("Letzte Tokenwerte · {0}", [usage.model ?? ""])}: ${t("{0} Eingabe · {1} Ausgabe", [count.format(usage.inputTokens), count.format(usage.outputTokens)])}`
-    : undefined;
   return <article className="access-card gpu-model-slot" aria-labelledby={"overview-gpu-" + gpu.slot}>
     <h3 id={"overview-gpu-" + gpu.slot}>{sharedCount?t("Ein Modell auf {0} GPUs",[sharedCount]):<>{t("GPU {0}",[gpu.slot])} · {activity?.name ?? gpu.name ?? gpuLabel(gpu.backend)}</>}</h3>
     <p className="overview-gpu-status">
@@ -177,25 +183,21 @@ function GpuModelSlot({ gpu, profiles, activity, usage, busy, onAction, status, 
       <button className="button" aria-label={sharedCount?t("Gemeinsames Modell entladen"):t("Von GPU {0} entladen",[gpu.slot])} disabled={busy || !canUnload}
         onClick={()=>selected && onAction(selected.id,"unload")}><Square size={15}/>{t("Entladen")}</button>
     </div>
-    <small className="overview-gpu-tokens" title={tokenUsage}>{tokenUsage}</small>
   </article>;
 }
 
-export function GpuOverview({ gpus, profiles, adapters, events, busy, onAction, status, shared }: {
+export function GpuOverview({ gpus, profiles, adapters, busy, onAction, status, shared }: {
   gpus: ActiveGpu[];
   profiles: GpuProfile[];
   adapters: GpuAdapterActivity[];
-  events: GpuApiEvent[];
   busy: boolean;
   onAction: (id: string, action: "load" | "unload") => void;
   status: (state: string) => string;
   shared?: boolean;
 }) {
-  const recentFirst = [...events].reverse();
   const eligible=profiles.filter(profile=>!profile.gpuAssignmentMissing);
   if (shared && gpus.length>1) return <>
-    <GpuModelSlot gpu={gpus[0]} profiles={eligible} busy={busy} onAction={onAction} status={status}
-      usage={latestGpuUsage(gpus[0],recentFirst)} sharedCount={gpus.length}/>
+    <GpuModelSlot gpu={gpus[0]} profiles={eligible} busy={busy} onAction={onAction} status={status} sharedCount={gpus.length}/>
     <div className="gpu-overview-grid">{gpus.map(gpu=><article className="access-card gpu-model-slot" key={gpu.slot}>
       <h3>{t("GPU {0}",[gpu.slot])} · {gpu.name??gpu.device}</h3>
       <GpuMetrics activity={matchAdapter(gpu,adapters)}/>
@@ -203,7 +205,7 @@ export function GpuOverview({ gpus, profiles, adapters, events, busy, onAction, 
   </>;
   return <div className="gpu-overview-grid">{gpus.map(gpu=>
     <GpuModelSlot key={gpu.slot+":"+gpu.device} gpu={gpu} busy={busy}
-      activity={matchAdapter(gpu, adapters)} usage={latestGpuUsage(gpu, recentFirst)}
+      activity={matchAdapter(gpu, adapters)}
       profiles={eligible.filter(model=>model.gpuSlot===gpu.slot)} onAction={onAction} status={status}/>)}</div>;
 }
 

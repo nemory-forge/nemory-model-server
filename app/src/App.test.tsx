@@ -39,7 +39,8 @@ beforeEach(() => {
     if(name==="set_model_lifecycle") return args.settings;
     if(name==="server_activity") return [];
     if(name==="api_activity") return [];
-    if(name==="local_model_activity") return backend.data.liveModelActivity ?? null;
+    if(name==="local_model_activity") return typeof backend.data.liveModelActivity === "boolean"
+      ? {working:backend.data.liveModelActivity,rates:backend.data.liveTokenRates ?? [],phase:backend.data.liveModelPhase} : null;
     if(name==="gpu_activity") return {gpuPercent:12,vramUsedMiB:8192,vramTotalMiB:16384};
     if(name==="get_launch_context") return {serverRoot:"D:\\AI\\Server",autostart:false};
     if(name==="record_install_locations"||name==="set_tray_root"||name==="save_hf_token"||name==="remove_hf_token"||name==="open_readme") return null;
@@ -205,12 +206,14 @@ describe("Aktivität",()=>{
   const requestId="36cb15f4-4612-44e4-b1ed-0c1eaa9b814f";
   backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>name==="api_activity"?[{
     time:"2026-11-30T20:42:06.580Z",startedAt:"2026-11-30T20:42:06.012Z",endpoint:"/v1/chat/completions",
-    state:"finished",protocol:"HTTPS",status:500,upstreamStatus:500,durationMs:568,requestId,
+    state:"finished",method:"POST",protocol:"HTTPS",status:500,upstreamStatus:500,durationMs:568,requestId,
     errorOrigin:"upstream",errorCode:"upstream_response_parse_error",roles:["assistant","tool"],toolResults:1,
   }]:existing(name,args));
   render(<App/>);
   fireEvent.click(await screen.findByRole("button",{name:"Aktivität"}));
   expect(await screen.findByText(/Backend konnte die Modellausgabe nicht parsen/)).toBeTruthy();
+  const request = screen.getByText("POST /v1/chat/completions");
+  expect(within(request.parentElement!).getByText("568 ms")).toBeTruthy();
   fireEvent.click(screen.getByText("Anfragedetails"));
   expect(screen.getByText(requestId)).toBeTruthy();
   expect(screen.getByText("HTTP-Status des Backends")).toBeTruthy();
@@ -243,7 +246,7 @@ describe("Aktivität",()=>{
     await screen.findByText(entry.requestId);
     expect(screen.getAllByText("Anfragedetails")).toHaveLength(1);
     expect(screen.getByText(correlationId)).toBeTruthy();
-    expect(screen.getByText("349 ms")).toBeTruthy();
+    expect(within(screen.getByRole("heading", {name:"Verarbeitung"}).parentElement!).getByText("349 ms")).toBeTruthy();
     expect(screen.getByText(String(entry.status),{exact:true})).toBeTruthy();
     if(entry.streamOutcome==="failed") {
       expect(screen.getByText("Stream-Ausgang")).toBeTruthy();
@@ -254,6 +257,9 @@ describe("Aktivität",()=>{
   }
   expect(backend.invoke).toHaveBeenCalledWith("api_activity",expect.objectContaining({requestId:fixtures[0].requestId}));
   expect(backend.invoke).toHaveBeenCalledWith("api_activity",expect.objectContaining({requestId:fixtures[3].requestId}));
+  fireEvent.click(screen.getByRole("button", {name:"Suche leeren"}));
+  expect(search).toHaveProperty("value", "");
+  expect(document.activeElement).toBe(search);
  });
 });
 describe("Allgemeine Einstellungen",()=>{
@@ -1594,5 +1600,53 @@ describe("language and sidebar status", () => {
     fireEvent.click(within(sidebar).getByRole("button",{name:"Übersicht"}));
     expect(screen.getByText("Bereit",{selector:".activity-indicator small"})).toBeTruthy();
     expect(container.querySelector(".activity-orb.active")).toBeNull();
+  });
+
+  it("alternates the rate and request usage in the same subtitle and keeps completed requests in the log", async () => {
+    const snapshot = initial();
+    backend.data = {...snapshot, info:{gpuMode:"separate",capabilities:{schemaVersion:1}}, liveModelActivity:true,
+      liveTokenRates:[{gpuSlot:2,tokensPerSecond:24.5,inputTokens:121,outputTokens:24}]};
+    const fallback = backend.invoke.getMockImplementation()!;
+    backend.invoke.mockImplementation(async (name:string, args:Record<string,string>) => name === "api_activity" ? [{
+      state:"finished",endpoint:"/v1/chat/completions",time:"2026-12-07T04:30:00.000Z",durationMs:500,
+      status:200,protocol:"HTTPS",gpuSlot:2,inputTokens:121,outputTokens:57,
+    }] : fallback(name,args));
+    const {container} = render(<App/>);
+    const status = await screen.findByText("24,5 Tok/s",{selector:".activity-status-line"});
+    expect(container.querySelector(".overview-actions")?.textContent).not.toContain("Letzte Anfrage");
+    expect(container.querySelector(".gpu-dashboard-stack .quick")).toBeNull();
+    expect(await screen.findByText("Eingabe 121 · Ausgabe 24",{selector:".activity-status-line"},{timeout:3200})).toBe(status);
+    backend.data.liveModelPhase = "unloading";
+    expect(await screen.findByText("Modell wird entladen",{selector:".activity-status-line"})).toBe(status);
+    backend.data.liveModelPhase = "loading";
+    expect(await screen.findByText("Modell wird geladen",{selector:".activity-status-line"})).toBe(status);
+    backend.data.liveModelPhase = undefined;
+    backend.data.liveModelActivity = false;
+    await waitFor(() => expect(status.textContent).toBe("Status unbekannt"));
+    fireEvent.click(screen.getByRole("button", {name: "Aktivität"}));
+    expect(await screen.findByText(/121 Eingabe-Token · 57 Ausgabe-Token/)).toBeTruthy();
+  });
+
+  it("shows shared allocations once and separates the SSD and prompt cache from RAM", async () => {
+    const snapshot=initial();
+    const group=(weightsMiB:number,contextMiB=0)=>({weightsMiB,contextMiB,computeMiB:0});
+    backend.data={...snapshot,profiles:[{...snapshot.profiles[0],promptCacheOnDisk:true,loadedMemory:{
+      gpus:[{gpuSlot:1,...group(8192)},{gpuSlot:2,...group(4096,1024)}],host:group(3072),
+      mapped:true,solidState:true,lazyFileMiB:1024,mappedMiB:2048,promptCacheLimitMiB:8192,
+    }},snapshot.profiles[1]]};
+    const fallback=backend.invoke.getMockImplementation()!;
+    backend.invoke.mockImplementation(async (name:string, args:Record<string,string>) =>
+      name==="prompt_cache_action" ? {limitMiB:5120,profiles:[{id:snapshot.profiles[0].id,bytes:1024**3}]} : fallback(name,args));
+    const {container}=render(<App/>);
+    const memory=await screen.findByRole("region",{name:"Modellspeicher"});
+    expect(await within(memory).findByText("16,0 GiB zugewiesen")).toBeTruthy();
+    expect(within(memory).getByText("GPU 1 · 8,0 GiB")).toBeTruthy();
+    expect(within(memory).getByText("GPU 2 · 5,0 GiB")).toBeTruthy();
+    expect(within(memory).getByText("PC-RAM · 3,0 GiB")).toBeTruthy();
+    expect(within(memory).getByText("SSD · 1,0 GiB bei Bedarf")).toBeTruthy();
+    const details=container.querySelector(".overview-memory details") as HTMLDetailsElement;
+    details.open=true;
+    fireEvent(details,new Event("toggle"));
+    await waitFor(()=>expect(within(memory).getAllByText("1,0 GiB")).toHaveLength(2));
   });
 });

@@ -1,11 +1,42 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import { GpuLiveOverview, GpuModeSettings, GpuOverview, type ActiveGpu } from "./GpuSettings";
+import { GpuLiveOverview, GpuModePicker, GpuModeSettings, GpuOverview, type ActiveGpu, type GpuMode } from "./GpuSettings";
 
 const nvidia = { backend:"cuda", id:"CUDA0", name:"GeForce" } as const;
 const radeon = { backend:"vulkan", id:"Vulkan1", name:"Radeon" } as const;
 
 afterEach(cleanup);
+
+test("switches between available GPU modes with exactly one mode selected", () => {
+  localStorage.clear();
+  const onMode = vi.fn();
+  const worker = { backend: "cuda", device: "CUDA0" } as const;
+  const secondWorker = { backend: "vulkan", device: "Vulkan1" } as const;
+  const picker = (active: GpuMode, multiple: boolean, sharedAvailable: boolean, busy = false) =>
+    <GpuModePicker configuration={{ settings: { workers: multiple ? [worker, secondWorker] : [worker] },
+      devices: [nvidia, radeon], errors: [], sharedAvailable }} active={active} busy={busy} onMode={onMode} />;
+  const view = render(picker("single", false, false));
+  const single = screen.getByRole("radio", { name: "Eine GPU" });
+  const separate = screen.getByRole("radio", { name: "Je GPU ein Modell" });
+  const shared = screen.getByRole("radio", { name: "Ein Modell auf mehreren GPUs" });
+  expect(single).toHaveProperty("checked", true);
+  expect(separate).toHaveProperty("disabled", true);
+  expect(shared).toHaveProperty("disabled", true);
+  fireEvent.click(single);
+  expect(onMode).not.toHaveBeenCalled();
+  view.rerender(picker("single", true, false));
+  expect(separate).toHaveProperty("disabled", false);
+  expect(shared).toHaveProperty("disabled", true);
+  fireEvent.click(separate);
+  expect(onMode).toHaveBeenLastCalledWith("separate");
+  view.rerender(picker("single", true, true, true));
+  expect(single).toHaveProperty("checked", true);
+  expect(separate).toHaveProperty("disabled", true);
+  view.rerender(picker("separate", true, true));
+  expect(single).toHaveProperty("checked", false);
+  expect(separate).toHaveProperty("checked", true);
+  expect(shared).toHaveProperty("disabled", false);
+});
 
 test("saves the Radeon and NVIDIA as separate GPU choices",()=>{
   localStorage.clear();
@@ -47,7 +78,7 @@ test("shows two simultaneously loaded profiles and unloads the selected GPU only
   ]} adapters={[
     {name:"GeForce",vendor:0x10de,percent:65,dedicatedTotalBytes:16*1024**3,dedicatedUsedBytes:10*1024**3,sharedUsedBytes:0},
     {name:"Radeon",vendor:0x1002,percent:20,dedicatedTotalBytes:0,dedicatedUsedBytes:null,sharedUsedBytes:1024**3},
-  ]} events={[]} busy={false} onAction={action} status={state=>state}/>);
+  ]} busy={false} onAction={action} status={state=>state}/>);
   const first = within(screen.getByRole("article",{name:"GPU 1 · GeForce"}));
   const second = within(screen.getByRole("article",{name:"GPU 2 · Radeon"}));
   expect(within(first.getByLabelText("Modell für GPU 1")).getByRole("option").textContent).toBe("nvidia-chat");
@@ -72,13 +103,10 @@ test("keeps telemetry and model selection together with a single GPU",()=>{
       {id:"second",state:"unloaded",gpuSlot:1,loadedContext:null},
     ]} adapters={[
       {name:"GeForce",vendor:0x10de,percent:0,dedicatedTotalBytes:16*1024**3,dedicatedUsedBytes:8*1024**3,sharedUsedBytes:0},
-    ]} events={[
-      {state:"finished",model:"first",gpuSlot:1,gpuDevice:"CUDA0",inputTokens:11,outputTokens:4},
     ]} busy={false} onAction={action} status={state=>state}/>);
   expect(screen.getAllByRole("article")).toHaveLength(1);
   const card = within(screen.getByRole("article",{name:"GPU 1 · GeForce"}));
   expect(card.getByText("0 %")).toBeTruthy();
-  expect(card.getByText(/11 Eingabe · 4 Ausgabe/)).toBeTruthy();
   fireEvent.change(card.getByLabelText("Modell für GPU 1"),{target:{value:"second"}});
   fireEvent.click(card.getByRole("button",{name:"Auf GPU 1 laden"}));
   expect(action).toHaveBeenCalledExactlyOnceWith("second","load");

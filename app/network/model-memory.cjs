@@ -270,6 +270,84 @@ async function checkBudget(root, profile, estimate = estimateHost, free = () => 
   return shared ? required : host;
 }
 
+function parseLoadedMemory(log, port, devices) {
+  const gpuSlots = new Map(devices.map(({device, slot}) => [device, slot]));
+  const prefix = '[' + port + '] ';
+  const lines = log.split('\n').filter(line => line.startsWith(prefix));
+  // The router prefixes its child output with the actual listener port from the
+  // live catalogue. Ignore fit estimates and old loads or wake-ups of that process.
+  const start = lines.findLastIndex(line => /\bsrv\s+load_model: loading model /.test(line));
+  if (start < 0 || !lines.slice(start).some(line => /\bload_tensors: loading model tensors\b/.test(line))) return null;
+  const allocation = () => ({weightsMiB:0, contextMiB:0, computeMiB:0});
+  const host = allocation();
+  const gpus = new Map();
+  let mapped = false;
+  let mappedMiB = 0;
+  let promptCacheLimitMiB;
+  let hasWeights = false;
+  let partial = false;
+  const workBuffers = new Map();
+  const lazyTensors = new Map();
+  let context = 0;
+  for (const line of lines.slice(start)) {
+    if (/\bload_tensors: loading model tensors.*\bload_mode = mmap(?:\+mlock)?\)/.test(line)) mapped = true;
+    if (/\bllama_context: constructing llama_context\b/.test(line)) context++;
+    const lazy = /\badd: tensor (\S+) \(size = (\d+) MiB\) lazy read enabled\s*$/.exec(line);
+    if (lazy) lazyTensors.set(lazy[1], Number(lazy[2]));
+    const cacheLimit = /\bsrv\s+load_model: prompt cache is enabled, size limit: (\d+) MiB\s*$/.exec(line);
+    if (cacheLimit) promptCacheLimitMiB = Number(cacheLimit[1]);
+    else if (/\bsrv\s+load_model: prompt cache is disabled\b/.test(line)) promptCacheLimitMiB = 0;
+    const match = /\b(load_tensors|llama_kv_cache|llama_memory_recurrent|llama_context|sched_reserve):\s+(\S+)\s+(model|KV|RS|output|compute) buffer size =\s*(\d+(?:\.\d+)?) MiB\s*$/.exec(line);
+    if (!match) continue;
+    const [, source, device, buffer, raw] = match;
+    const size = Number(raw);
+    if (!Number.isFinite(size) || size <= 0) continue;
+    if (buffer === 'model' && source === 'load_tensors') hasWeights = true;
+    if (buffer === 'model' && /_Mapped$/i.test(device)) {
+      mapped = true;
+      mappedMiB += size;
+      continue; // File mappings do not report the physical working set.
+    }
+    const slot = gpuSlots.get(device);
+    let group;
+    if (slot != null) {
+      if (!gpus.has(slot)) gpus.set(slot, allocation());
+      group = gpus.get(slot);
+    } else if (/^CPU(?:_|$)|_Host$/i.test(device)) {
+      group = host;
+    } else {
+      partial = true;
+      continue;
+    }
+    if (buffer === 'compute') workBuffers.set(`${context}:${device}`, {group, size});
+    else if (buffer === 'model') group.weightsMiB += size;
+    else if (buffer === 'KV' || buffer === 'RS') group.contextMiB += size;
+    else group.computeMiB += size;
+  }
+  for (const {group, size} of workBuffers.values()) group.computeMiB += size;
+  if (!hasWeights) return null;
+  const lazyFileMiB = [...lazyTensors.values()].reduce((total, size) => total + size, 0);
+  return {
+    gpus: [...gpus].sort(([first],[second]) => first - second).map(([gpuSlot, group]) => ({gpuSlot,...group})),
+    host, mapped: mapped || lazyTensors.size > 0, partial,
+    ...(mappedMiB > 0 && {mappedMiB}),
+    ...(promptCacheLimitMiB !== undefined && {promptCacheLimitMiB}),
+    ...(lazyFileMiB > 0 && lazyFileMiB <= mappedMiB && {lazyFileMiB}),
+  };
+}
+
+async function readLoadedMemory(filename, port, devices) {
+  const file = await fs.promises.open(filename, 'r');
+  try {
+    const {size} = await file.stat();
+    const buffer = Buffer.alloc(Math.min(size, 512 * 1024));
+    const {bytesRead} = await file.read(buffer, 0, buffer.length, size - buffer.length);
+    return parseLoadedMemory(buffer.toString('utf8', 0, bytesRead), port, devices);
+  } finally {
+    await file.close();
+  }
+}
+
 if (require.main === module) {
   const [preset, id] = process.argv.slice(2);
   Promise.resolve().then(() => checkBudget(path.dirname(path.dirname(preset)), readBudgets(preset).get(id.toLowerCase())))
@@ -277,4 +355,5 @@ if (require.main === module) {
 }
 
 module.exports = {parseProfiles, profilesWithBudgets, readProfiles, readBudgets, parseHostEstimate, parseVulkanSharedEstimate,
-  checkBudget, estimateHost, estimatePresetPlacement, readDeviceEstimates, MemoryAdmissionError, sharedRamFloorMiB, ramReserveMiB};
+  checkBudget, estimateHost, estimatePresetPlacement, readDeviceEstimates, MemoryAdmissionError, sharedRamFloorMiB, ramReserveMiB,
+  parseLoadedMemory, readLoadedMemory};

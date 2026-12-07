@@ -20,29 +20,21 @@ import { StatusToast } from "./StatusToast";
 import { UpdateNotices } from "./UpdateNotices";
 import { AppUpdateSettings, RuntimeUpdateSettings, localizedUpdateNotes, runtimeUpdateQueue, type AppUpdate, type AppUpdateProgress, type RuntimeComponent, type RuntimeProgress, type RuntimeUpdate, type VulkanUpdate } from "./UpdateSettings";
 import { gpuLabel, gpuMode, gpuModeNames, GpuLiveOverview, GpuMetrics, GpuModePicker, GpuModeSettings, GpuOverview, type GpuMode, type ActiveGpu, type GpuAdapterActivity, type GpuConfiguration, type GpuSettings } from "./GpuSettings";
-import { SystemStatus } from "./OverviewStatus";
+import { ModelMemoryOverview, SystemStatus, type LoadedMemory } from "./OverviewStatus";
 import { ModelPackagePicker } from "./ModelPackagePicker";
 import { PublisherFilter } from "./PublisherFilter";
 import { ToggleSwitch } from "./ToggleSwitch";
+import { ApiRequestLog, apiEventText, type ApiEvent } from "./ApiRequestLog";
 import { modelType, fileBadges, quantizationHint, catalogCapabilities, catalogCardEvidence, catalogModelType, modelDetailBadges, canAutoChat, canChat, isExternalWeightFile, isVisionProjector, modelVariants, projectorFiles, profileDisplayLabel, reasoningSummary, type ReasoningValue, type Badge, type CatalogCapability, type ConfirmedCapabilities, type HubCard, type ReportedCapabilities } from "./catalog";
 
 const guideEnglishHtml = guideHtml.slice(0, guideHtml.indexOf("</head>") + "</head>".length)
   .replace('lang="de"', 'lang="en"')
   .replace("Nemory Model Server – Handbuch", "Nemory Model Server – Manual") + guideEnglishBody + "</html>";
 type ApiKeyEntry = {id:string;name:string;profileManagement?:boolean;advancedProfileManagement?:boolean};
-type Profile = { embeddedTemplate?:boolean; gpuSlot?:number|null; gpuAssignmentMissing?:boolean; slotBusy?:boolean|null; id: string; displayName?: string | null; quantization?: string | null; state: string; path: string | null; size: number | null; fileMissing?: boolean; configuredContext: number | null; loadedContext: number | null; modelContext: number | null; meta: { n_params?: number; ftype?: string } | null; reported?: ReportedCapabilities | null; confirmedCapabilities?: ConfirmedCapabilities | null; reasoningDefault?: ReasoningValue | null; configuredProjector?: string | null };
-type ApiEvent = {
-  time:string; endpoint:string; state:"started"|"finished"|"aborted"; protocol:"HTTP"|"HTTPS"; status:number|null; durationMs:number;
-  model?:string|null; inputTokens?:number|null; outputTokens?:number|null; gpuSlot?:number|null; gpuDevice?:string|null;
-  requestId?:string|null; correlationId?:string|null; startedAt?:string|null; upstreamStatus?:number|null;
-  workerWaitMs?:number|null; modelLoadMs?:number|null; upstreamHeadersAtMs?:number|null; firstSseAtMs?:number|null;
-  errorOrigin?:"gateway"|"upstream"|null; errorCode?:string|null; backendBuild?:string|null;
-  requestedReasoning?:string|null; responseFormat?:string|null; streaming?:boolean|null; streamDone?:boolean|null;
-  streamOutcome?:"completed"|"incomplete"|"failed"|"aborted"|null; method?:string|null;
-  finishReason?:string|null; messageCount?:number|null; roles?:string[]; toolCalls?:number|null;
-  toolResults?:number|null; unmatchedToolResults?:number|null;
-};
+type Profile = { embeddedTemplate?:boolean; gpuSlot?:number|null; gpuAssignmentMissing?:boolean; slotBusy?:boolean|null; id: string; displayName?: string | null; quantization?: string | null; state: string; path: string | null; size: number | null; fileMissing?: boolean; configuredContext: number | null; loadedContext: number | null; modelContext: number | null; meta: { n_params?: number; ftype?: string } | null; reported?: ReportedCapabilities | null; confirmedCapabilities?: ConfirmedCapabilities | null; reasoningDefault?: ReasoningValue | null; configuredProjector?: string | null; loadedMemory?: LoadedMemory | null; promptCacheOnDisk?: boolean | null };
 type GpuActivity = {gpuPercent:number;vramUsedMiB:number;vramTotalMiB:number};
+type ModelPhase = "loading" | "unloading";
+type ModelActivity = {working:boolean; phase?:ModelPhase; rates:{gpuSlot:number; tokensPerSecond?:number; inputTokens?:number; outputTokens?:number}[]};
 type StartupSettings = {taskPresent?:boolean;configAvailable?:boolean;appStart:boolean;serverStart:boolean;taskRegistered:boolean};
 type NetworkSettings = { localEnabled: boolean; lanEnabled: boolean; lanAddress: string; httpPort: number; httpsPort: number; internalPort: number };
 type Snapshot = { http: boolean; https: boolean; routerAvailable: boolean; runtimeMissing?: boolean; apiKeyEnabled: boolean | null; apiAvailable: boolean; keyExists: boolean; info: { version?: string; build?: string; gpus?: ActiveGpu[]; gpuMode?: GpuMode; capabilities?: {schemaVersion?: number} } | null; profiles: Profile[]; portConflict?:string|null };
@@ -87,122 +79,6 @@ const downloadProgress = ({downloaded,total,status,bytesPerSecond}: DownloadJob)
   return `${size} · ${speed.toLocaleString(getAppLanguage(), {maximumFractionDigits:1})} ${useMiB ? "MiB/s" : "KiB/s"}`;
 };
 const number = (n: number | null | undefined) => n == null ? t("Unbekannt") : n.toLocaleString(getAppLanguage());
-const apiEventText = (e:ApiEvent) => {
-  const operation = {"/v1/chat/completions":"Chat", "/chat/completions":"Chat", "/v1/completions":t("Textgenerierung"),
-    "/completions":t("Textgenerierung"), "/completion":t("Textgenerierung"), "/v1/embeddings":"Embeddings",
-    "/v1/responses":"Responses", "/responses":"Responses", "/nms/models/token-preflight":t("Tokenprüfung"),
-    "/models/load":t("Modell laden"), "/models/unload":t("Modell entladen")}[e.endpoint] ?? e.endpoint;
-  const outcome = e.state==="started" ? t("gestartet")
-    : e.status!=null && e.status>=400 ? t("Fehler HTTP {0}",[e.status])
-    : e.streamOutcome==="aborted" ? t("Stream abgebrochen (HTTP {0})",[e.status ?? t("Unbekannt")])
-    : e.streamOutcome==="incomplete" ? t("Modellantwort unvollständig (HTTP {0})",[e.status])
-    : e.streamOutcome==="failed" || (e.errorCode && e.streamDone===false) ? t("Stream fehlgeschlagen (HTTP {0})",[e.status])
-    : e.state==="aborted" ? t("abgebrochen")
-    : e.errorCode ? t("Fehler bei der Übertragung (HTTP {0})",[e.status]) : t("Übertragung beendet (HTTP {0})",[e.status]);
-  const usage = e.endpoint==="/nms/models/token-preflight" && e.inputTokens!=null
-    ? t(" · {0} Eingabe-Token",[number(e.inputTokens)])
-    : e.inputTokens!=null && e.outputTokens!=null
-    ? t(" · {0} Eingabe / {1} Ausgabe-Token", [number(e.inputTokens),number(e.outputTokens)])
-    : e.errorCode ? "" : t(" · Token nicht verfügbar");
-  return [
-    new Date(e.time).toLocaleTimeString(getAppLanguage()), operation, e.protocol,
-    e.gpuSlot ? t("GPU {0}", [e.gpuSlot]) + (e.gpuDevice ? " ("+e.gpuDevice+")" : "") : "",
-    e.model, outcome,
-  ].filter(Boolean).join(" · ") + (e.state==="started" ? "" : " · "+(e.durationMs/1000).toFixed(1)+" s"+usage);
-};
-
-function ApiLogEntry({event:e,open}:{event:ApiEvent;open:boolean}) {
-  const [copy,setCopy] = useState<"idle"|"copied"|"failed">("idle");
-  const errorLabel = {
-    upstream_response_parse_error: t("Backend konnte die Modellausgabe nicht parsen"),
-    upstream_chat_template_error: t("Backend konnte das Chat-Template nicht rendern"),
-    upstream_transport_error: t("Verbindung zum Modellbackend abgebrochen"),
-    context_length_exceeded: t("Anfrage überschreitet das aktive Kontextfenster"),
-  }[e.errorCode ?? ""];
-  const rows = [
-    [t("Korrelations-ID"), e.correlationId],
-    [t("Modell"), e.model],
-    [t("Dauer"), e.state === "started" ? null : t("{0} ms",[number(e.durationMs)])],
-    [t("Start (UTC)"), e.startedAt],
-    [t(e.state === "started" ? "Zeit (UTC)" : "Ende (UTC)"), e.time],
-    [t("HTTP-Status"), e.status],
-    [t("HTTP-Status des Backends"), e.upstreamStatus],
-    [t("Wartezeit auf GPU-Platz"), e.workerWaitMs==null ? null : t("{0} ms",[number(e.workerWaitMs)])],
-    [t("Modellladezeit"), e.modelLoadMs==null ? null : t("{0} ms",[number(e.modelLoadMs)])],
-    [t("Zeit bis Backend-Header"), e.upstreamHeadersAtMs==null ? null : t("{0} ms",[number(e.upstreamHeadersAtMs)])],
-    [t("Zeit bis erstes SSE-Ereignis"), e.firstSseAtMs==null ? null : t("{0} ms",[number(e.firstSseAtMs)])],
-    [t("Fehlerquelle"), e.errorOrigin === "upstream" ? t("Modellbackend") : e.errorOrigin === "gateway" ? "NMS Gateway" : null],
-    [t("Fehlercode"), e.errorCode],
-    [t("llama.cpp-Build"), e.backendBuild],
-    [t("Angefordertes Reasoning"), e.requestedReasoning],
-    [t("Antwortformat"), e.responseFormat],
-    [t("Abschlussgrund"), e.finishReason],
-    [t("Stream-Ausgang"), e.streamOutcome ? {
-      completed:t("Erfolgreich beendet"), incomplete:t("Modellantwort unvollständig"), failed:t("Fehlgeschlagen"), aborted:t("Abgebrochen")
-    }[e.streamOutcome] : e.streamDone==null ? null : e.streamDone ? t("Erfolgreich beendet")
-      : e.errorCode || e.state==="aborted" ? t("Fehlgeschlagen") : t("Fehlt")],
-    [t("Nachrichtenanzahl"), e.messageCount],
-    [t("Nachrichtenrollen"), e.roles?.join(" → ")],
-    [t("Tool-Aufrufe"), e.toolCalls],
-    [t("Tool-Ergebnisse"), e.toolResults],
-    [t("Tool-Ergebnisse ohne Zuordnung"), e.unmatchedToolResults],
-  ];
-  return <div className="api-log-entry">
-    <div>{apiEventText(e)}{errorLabel && " · "+errorLabel}</div>
-    {e.requestId && (e.state !== "started" || open) && <details open={open || undefined}>
-      <summary>{t("Anfragedetails")}</summary>
-      <dl>
-        <dt>{t("Request-ID")}</dt>
-        <dd className="activity-request-id">
-          <span>{e.requestId}</span>
-          <button type="button" className="text-button" onClick={()=>void invoke("copy_request_id",{requestId:e.requestId}).then(
-            ()=>setCopy("copied"),()=>setCopy("failed"),
-          )}>{t("Anfrage-ID kopieren")}</button>
-          {copy!=="idle" && <span role="status">{t(copy==="copied"?"Kopiert":"Kopieren fehlgeschlagen.")}</span>}
-        </dd>
-        {rows.filter(([,value])=>value!=null && value!=="").map(([label,value])=>
-        <Fragment key={label}><dt>{label}</dt><dd>{value}</dd></Fragment>
-      )}</dl>
-    </details>}
-  </div>;
-}
-
-const fullRequestId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-
-function ApiRequestLog({events,serverRoot}:{events:ApiEvent[];serverRoot:string}) {
-  const [query,setQuery] = useState("");
-  const requestId = query.trim().toLowerCase();
-  const exact = fullRequestId.test(requestId);
-  const recent = requestId ? events.filter(e=>e.requestId?.toLowerCase().includes(requestId)) : events;
-  const finished = exact ? recent.find(e=>e.state!=="started") : undefined;
-  const searchArchive = exact && !finished && !!serverRoot;
-  const [lookup,setLookup] = useState<{id:string;root:string;entries:ApiEvent[];error?:boolean}>();
-  useEffect(()=>{
-    if (!searchArchive) return;
-    let active = true;
-    void invoke<ApiEvent[]>("api_activity",{serverRoot,requestId}).then(
-      entries=>{if(active)setLookup({id:requestId,root:serverRoot,entries});},
-      ()=>{if(active)setLookup({id:requestId,root:serverRoot,entries:[],error:true});},
-    );
-    return ()=>{active=false;};
-  },[requestId,searchArchive,serverRoot]);
-  const result = searchArchive && lookup?.id === requestId && lookup.root === serverRoot ? lookup : undefined;
-  const rows = finished ? [finished] : result?.entries.length ? result.entries : recent;
-  const empty = requestId ? result?.error ? t("Anfragesuche fehlgeschlagen.")
-    : searchArchive && !result ? t("Anfrage wird gesucht …") : t("Keine Anfrage mit dieser ID gefunden.")
-    : t("Keine API-Anfragen aufgezeichnet.");
-  return <>
-    <h2>{t("API-Anfragen")}</h2>
-    <label className="activity-filter activity-request-search">
-      {t("Anfrage-ID suchen")}
-      <input type="search" value={query} onChange={event=>setQuery(event.target.value)} maxLength={36} spellCheck={false}/>
-    </label>
-    <div className="log">{rows.length ? rows.map((event,index)=>
-      <ApiLogEntry key={event.requestId ? event.requestId+"-"+event.state : index} event={event} open={exact}/>
-    ) : <div role={result?.error ? "alert" : "status"}>{empty}</div>}</div>
-  </>;
-}
-
 function CatalogBadge({badge}:{badge:Badge}) { return <span className={`catalog-badge badge-${badge.tone}`} title={badge.detail} aria-label={`${badge.label}. ${badge.detail}`}>{badge.label}</span> }
 function BadgeProgress({label}:{label:string}) {
   return <span className="catalog-badge badge-progress" role="status"><LoaderCircle size={13} aria-hidden="true"/>{label}</span>;
@@ -833,10 +709,12 @@ function App() {
   const profiles = data?.profiles ?? [];
   const loaded=profiles.find(p=>p.state==="loaded"||p.state==="sleeping");
   const activeGpus = data?.info?.gpus ?? [];
-  const modelChanging = profiles.some(p => p.state === "loading" || p.state === "unloading");
   const modelWorking = profiles.some(p => p.slotBusy === true);
   const canPollModelActivity = !!data?.routerAvailable && data.info?.capabilities?.schemaVersion === 1;
-  const [liveModelActivity, setLiveModelActivity] = useState<boolean | null>(null);
+  const [liveModelActivity, setLiveModelActivity] = useState<ModelActivity | null>(null);
+  const [modelOperation,setModelOperation]=useState<ModelPhase|null>(null);
+  const [showTokenCounts,setShowTokenCounts]=useState(false);
+  const includeTokenRate = tab === "Übersicht";
   useEffect(() => {
     setLiveModelActivity(null);
     if (!canPollModelActivity) return;
@@ -846,8 +724,8 @@ function App() {
       if (pending) return;
       pending = true;
       try {
-        const working = await invoke<boolean | null>("local_model_activity", {serverRoot:root});
-        if (active) setLiveModelActivity(working);
+        const activity = await invoke<ModelActivity | null>("local_model_activity", {serverRoot:root,includeTokenRate});
+        if (active) setLiveModelActivity(activity);
       } catch {
         if (active) setLiveModelActivity(null);
       } finally {
@@ -857,7 +735,28 @@ function App() {
     void poll();
     const timer = setInterval(poll, 300);
     return () => {active = false; clearInterval(timer)};
-  }, [canPollModelActivity, root]);
+  }, [canPollModelActivity, includeTokenRate, root]);
+  const liveModelPhase = liveModelActivity?.phase;
+  const lastModelPhase = useRef<ModelPhase | undefined>(undefined);
+  useEffect(() => {
+    if (lastModelPhase.current && !liveModelPhase && canPollModelActivity && includeTokenRate) void refresh();
+    lastModelPhase.current = liveModelPhase;
+  }, [liveModelPhase, canPollModelActivity, includeTokenRate, refresh]);
+  const modelPhase = liveModelPhase ??
+    (profiles.some(profile=>profile.state==="unloading") ? "unloading" :
+      profiles.some(profile=>profile.state==="loading") ? "loading" : modelOperation);
+  const sidebarTone = serverOperation || data?.portConflict ? "warning" : data?.routerAvailable ? "online" : "offline";
+  const modelActive = sidebarTone === "online" && ((canPollModelActivity ? liveModelActivity?.working : null) ?? modelWorking);
+  const samples = modelActive ? liveModelActivity?.rates ?? [] : [];
+  const rate = samples.reduce((sum,sample)=>sum+(sample.tokensPerSecond??0),0);
+  const tokenSamples = samples.filter(sample=>sample.inputTokens!=null && sample.outputTokens!=null);
+  const alternateActivity = includeTokenRate && !modelPhase && rate > 0 && tokenSamples.length > 0;
+  useEffect(()=>{
+    setShowTokenCounts(false);
+    if (!alternateActivity) return;
+    const timer=setInterval(()=>setShowTokenCounts(show=>!show),2200);
+    return ()=>clearInterval(timer);
+  },[alternateActivity]);
   const modelReady = profiles.some(p => p.state === "loaded" && p.slotBusy === false);
   const legacyGpu = useMemo(() => gpu ? {
     percent: gpu.gpuPercent, dedicatedTotalBytes: gpu.vramTotalMiB * 1024 ** 2,
@@ -960,9 +859,12 @@ function App() {
     if (action === "stop" && !await confirmAction(t("Laufende Anfragen werden beendet."),t("Server wirklich stoppen?"),t("Server stoppen"))) return;
     if (action === "restart" && !await confirmAction(t("Laufende Anfragen werden beendet."),t("Server wirklich neu starten?"),t("Neustart"))) return;
     if (command === "model_action" && (!profile || !await confirmAction(t("{0}: {1}. Diese Aktion kann laufende Anfragen beeinflussen. Fortfahren?", [label(profile.state), profile.id])))) return;
-    setBusy(true); if(command==="server_action")setServerOperation(action==="restart"?"restart":action==="start"?"start":"stop"); setError(""); setNotice("");
+    setBusy(true);
+    if(command==="server_action")setServerOperation(action==="restart"?"restart":action==="start"?"start":"stop");
+    else setModelOperation(action==="unload"?"unloading":"loading");
+    setError(""); setNotice("");
     try { const message=await invoke<string>(command,{ serverRoot:root, action, ...(profile ? {model:profile.id}: {}) }); setNotice(t(message)); logAction(message); await refresh(); }
-    catch(e){setError(String(e));logAction(String(e));} finally {setBusy(false);if(command==="server_action")setServerOperation(null);}
+    catch(e){setError(String(e));logAction(String(e));} finally {setBusy(false);if(command==="server_action")setServerOperation(null);else setModelOperation(null);}
   };
   const runRef=useRef(run);runRef.current=run;
   useEffect(()=>{let active=true;let pending=false;const poll=()=>{if(pending)return;pending=true;void invoke<boolean>("take_tray_stop").then(requested=>{if(active&&requested)void runRef.current("server_action","stop")}).catch(()=>{}).finally(()=>{pending=false})};poll();const timer=setInterval(poll,1000);return()=>{active=false;clearInterval(timer)}},[]);
@@ -1017,8 +919,17 @@ function App() {
     : serverOperation === "stop" ? t("Stoppt …")
     : serverOperation === "restart" ? t("Startet neu …")
     : data?.routerAvailable ? t("Läuft") : data ? t("Gestoppt") : t("Status unbekannt");
-  const sidebarTone = serverOperation || data?.portConflict ? "warning" : data?.routerAvailable ? "online" : "offline";
-  const modelActive = sidebarTone === "online" && ((canPollModelActivity ? liveModelActivity : null) ?? modelWorking);
+  const throughput = rate > 0 ? t("{0} Tok/s", [rate.toLocaleString(getAppLanguage(), {maximumFractionDigits:1})]) : "";
+  const usage = tokenSamples.length ? t("Eingabe {0} · Ausgabe {1}", [
+    number(tokenSamples.reduce((sum,sample)=>sum+sample.inputTokens!,0)),
+    number(tokenSamples.reduce((sum,sample)=>sum+sample.outputTokens!,0)),
+  ]) : "";
+  const activityStatus = runtimeMissing ? t("Laufzeit fehlt") : serverOperation ? sidebarStatus :
+    !data?.routerAvailable ? t("Server aus") : modelPhase === "loading" ? t("Modell wird geladen") :
+    modelPhase === "unloading" ? t("Modell wird entladen") :
+    modelActive ? (showTokenCounts && usage ? usage : throughput || usage || t("Aktiv")) :
+    modelReady ? t("Bereit") : loaded?.state === "sleeping" ? t("Ruhezustand") :
+    loaded ? t("Status unbekannt") : t("Kein Modell geladen");
   const sidebarLampLabel = t(modelActive ? "Modell arbeitet" : "Keine Modellaktivität");
   return <main className="shell"><aside className="sidebar"><div className="brand"><svg className="brand-logo" viewBox="0 0 512 512" aria-hidden="true" onContextMenu={e=>e.preventDefault()} onDragStart={e=>e.preventDefault()}><rect x="16" y="16" width="480" height="480" rx="112" fill="#1b1b1b"/><path d="M94 134h64l112 151V134h59v244h-60L153 222v156H94z" fill="#f68a17"/><rect x="347" y="157" width="84" height="78" rx="15" fill="#f68a17"/><rect x="347" y="248" width="84" height="78" rx="15" fill="#f68a17"/><circle cx="370" cy="196" r="7" fill="#1b1b1b"/><circle cx="370" cy="287" r="7" fill="#1b1b1b"/><path d="M388 196h23M388 287h23" stroke="#1b1b1b" strokeWidth="9" strokeLinecap="round"/></svg><div><b>Nemory</b><small>Model Server</small></div></div><div className="nav-label">Dashboard</div><nav>{tabs.map(({name,icon:Icon})=><button key={name} className={tab===name?"nav active":"nav"} onClick={()=>{setGuideSection(null);setTab(name)}}><Icon size={18}/>{t(name)}</button>)}</nav><div className="side-bottom"><div><b>{t("Lokaler Server")}</b><small className={"side-state "+sidebarTone} role="status"><i className="side-dot" aria-hidden="true"/><i className={modelActive ? "side-lamp working" : "side-lamp"} role="img" aria-label={sidebarLampLabel} title={sidebarLampLabel}/>{sidebarStatus}</small></div></div></aside>
     <section className={`content ${tab==="Modellkatalog"||tab==="Meine Modelle"?"model-workspace":""}`}>{confirmation&&<ConfirmDialog {...confirmation} onAnswer={answerConfirmation}/>}
@@ -1026,7 +937,7 @@ function App() {
       name={editedApiKey.name} profileManagement={editedApiKey.profileManagement??false}
       advancedProfileManagement={editedApiKey.advancedProfileManagement??false}
       onClose={()=>setEditedApiKey(null)} onSave={(allowed,advanced)=>saveKeyPermissions(editedApiKey,allowed,advanced)}/>}
-    <button className="icon-button global-refresh" title={t("Aktualisieren")} aria-label={t("Aktualisieren")} onClick={()=>void refresh()}><RefreshCw size={16}/></button><div className={`page ${tab==="Modellkatalog"?"catalog-page":tab==="Meine Modelle"?"models-page":""}`}>
+    <button className="icon-button global-refresh" title={t("Aktualisieren")} aria-label={t("Aktualisieren")} onClick={()=>void refresh()}><RefreshCw size={16}/></button><div className={`page ${tab==="Modellkatalog"?"catalog-page":tab==="Meine Modelle"?"models-page":tab==="Übersicht"?"overview-page":""}`}>
     <div className="status-overlays" aria-label={t("Meldungen")}>
       {error && <StatusToast key={"error:" + error} tone="error" message={t("Verbindung oder Aktion fehlgeschlagen: ") + errorText(error,language)} onDismiss={() => setError("")} />}
       {notice && <StatusToast key={"notice:" + notice} tone="success" message={notice} hold={busy || settingsBusy || downloadStarting || certExportBusy} onDismiss={() => setNotice("")} />}
@@ -1066,16 +977,25 @@ function App() {
             </span>
           </button>
         </div>}
-        <div className="activity-indicator"><span className={`activity-orb ${!data?.routerAvailable?"offline":modelActive?"working active":modelChanging?"working":"idle"}`} aria-hidden="true"><i/></span><span><b>{t("Modellaktivität")}</b><small>{runtimeMissing?t("Laufzeit fehlt"):!data?.routerAvailable?t("Server aus"):modelActive?t("Aktiv"):modelChanging?t("Modellwechsel"):modelReady?t("Bereit"):loaded?.state==="sleeping"?t("Ruhezustand"):loaded?t("Status unbekannt"):t("Kein Modell geladen")}</small></span></div>
+        <div className="activity-indicator">
+          <span className={`activity-orb ${!data?.routerAvailable?"offline":modelActive?"working active":modelPhase?"working":"idle"}`} aria-hidden="true"><i/></span>
+          <div className="activity-indicator-copy">
+            <b>{t("Modellaktivität")}</b>
+            <small className="activity-status-line" title={activityStatus}>{activityStatus}</small>
+          </div>
+        </div>
       </div>
-      <div className="divider"/>
-      <SystemStatus key={modelRoot} modelRoot={modelRoot}/>
       {gpuConfiguration && <GpuModePicker configuration={gpuConfiguration} active={activeGpuMode} busy={gpuSettingsBusy||busy||!!runtimeInstalling||nmsInstalling}
         onMode={mode=>void saveGpuConfiguration({...gpuConfiguration.settings,mode},true)}/>}
-      <div className="section-title overview-gpu-heading"><h2>{t(activeGpus.length ? "Grafikkarten" : "Aktuelles Modell")}</h2><button className="text-button" onClick={()=>setTab("Meine Modelle")}>{t("Alle Modelle")}{" "}<ChevronRight size={15}/></button></div>
+      <div className="divider overview-header-divider"/>
+      <SystemStatus key={modelRoot} modelRoot={modelRoot}/>
+      <ModelMemoryOverview key={root} profiles={profiles.filter(profile=>profile.state==="loaded")}
+        gpuSlots={activeGpus.map(gpu=>gpu.slot)} diskCache={promptCache?.profiles ?? null}
+        onInspect={()=>void refreshPromptCache().catch(()=>{})}/>
+      <div className="section-title overview-gpu-heading"><h2>{t("Aktuelles Modell")}</h2><button className="text-button" onClick={()=>setTab("Meine Modelle")}>{t("Alle Modelle")}{" "}<ChevronRight size={15}/></button></div>
       <div className="gpu-dashboard-stack">
         {activeGpus.length ? <>
-          <GpuOverview key={root+activeGpuMode} gpus={activeGpus} profiles={profiles} adapters={gpuAdapters} events={apiEvents} busy={busy||gpuSettingsBusy} status={label} shared={activeGpuMode==="shared"}
+          <GpuOverview key={root+activeGpuMode} gpus={activeGpus} profiles={profiles} adapters={gpuAdapters} busy={busy||gpuSettingsBusy} status={label} shared={activeGpuMode==="shared"}
             onAction={(id,action)=>void run("model_action",action,profiles.find(profile=>profile.id===id))}/>
           <p className="gpu-live-scope">{t(activeGpus.length > 1 ? "Auslastung und Speicherbelegung gelten jeweils für die gesamte Karte." : "Auslastung und Speicherbelegung gelten für die gesamte GPU.")}</p>
         </> : <div className="access-card gpu-model-slot">
@@ -1084,12 +1004,8 @@ function App() {
             <> · {t("Aktiver Kontext:")} {number(loaded.loadedContext)} {t("Token")}</>}</p>}
           <div className="model-controls"><select value={current?.id ?? ""} onChange={e=>setSelected(e.target.value)} disabled={!data?.profiles.length}>{!data?.profiles.length && <option>{t("Keine Profile verfügbar")}</option>}{data?.profiles.map(p=><option key={p.id} value={p.id} title={p.id}>{profileDisplayLabel(p)}</option>)}</select><button className="button" disabled={busy||!current||current.state==="loaded"} onClick={()=>void run("model_action","load")}><Play size={15}/>{" "}{t("Laden")}</button><button className="button" disabled={busy||!current||!(["loaded","sleeping"].includes(current.state))} onClick={()=>void run("model_action","unload")}><Square size={15}/>{" "}{t("Entladen")}</button><span className="status"><i className={current?.state==="loaded"?"dot on":"dot"}/>{current?label(current.state):t("Unbekannt")}</span></div>
         </div>}
-        <div className="quick-grid"><button className="quick" onClick={()=>setTab("API & Zugang")}><Globe2 size={17}/><div><b>{t("API & Zugang")}</b><small>{t("HTTP, HTTPS und Schlüsselstatus")}</small></div><ChevronRight size={17}/></button></div>
-        {!activeGpus.length && (()=>{const e=[...apiEvents].reverse().find(x=>x.state==="finished"&&x.inputTokens!=null&&x.outputTokens!=null);
-          return e && <div className="access-card"><b>{t("Letzte verfügbare Tokenwerte")}</b><p>{t("{0} Eingabe · {1} Ausgabe", [number(e.inputTokens), number(e.outputTokens)])}</p></div>
-        })()}
       </div>
-      <div className="divider"/><div className="section-title"><div><h2>{t("Live-Protokoll")}</h2><p>{t("Gefilterte Serverereignisse · Aktualisierung alle fünf Sekunden")}</p></div><button className="text-button" onClick={()=>setTab("Aktivität")}>{t("Alle Ereignisse")}{" "}<ChevronRight size={15}/></button></div><div className="log">{apiEvents.length ? apiEvents.slice(-4).map((e,i)=><div key={`api-${i}`}>{apiEventText(e)}</div>) : (events.length || appEvents.length) ? [...events,...appEvents].slice(-4).map((e,i)=><div key={i}>{e}</div>) : <div>{t("Keine unterstützten Ereignisse verfügbar.")}</div>}</div><div className="divider"/><div className="section-title"><div><h2 id="server-status-heading">{t("Serverstatus")}</h2><p>{t("Zuletzt aktualisiert:")}{" "}{last?.toLocaleTimeString(getAppLanguage()) ?? t("noch nicht verfügbar")}</p></div></div><section className="info-card" aria-labelledby="server-status-heading">
+      <div className="section-title overview-log-heading"><div><h2>{t("Live-Protokoll")}</h2><p>{t("Gefilterte Serverereignisse · Aktualisierung alle fünf Sekunden")}</p></div><button className="text-button" onClick={()=>setTab("Aktivität")}>{t("Alle Ereignisse")}{" "}<ChevronRight size={15}/></button></div><div className="log">{apiEvents.length ? apiEvents.slice(-4).map((e,i)=><div key={`api-${i}`}>{apiEventText(e)}</div>) : (events.length || appEvents.length) ? [...events,...appEvents].slice(-4).map((e,i)=><div key={i}>{e}</div>) : <div>{t("Keine unterstützten Ereignisse verfügbar.")}</div>}</div><div className="divider"/><div className="section-title"><div><h2 id="server-status-heading">{t("Serverstatus")}</h2><p>{t("Zuletzt aktualisiert:")}{" "}{last?.toLocaleTimeString(getAppLanguage()) ?? t("noch nicht verfügbar")}</p></div></div><section className="info-card" aria-labelledby="server-status-heading">
         {activeGpus.length ? <>
           <span>{t("Serverbetrieb")}</span><b>{t(gpuModeNames[activeGpuMode])}</b>
           {activeGpus.map(gpu => <Fragment key={gpu.slot + ":" + gpu.device}>

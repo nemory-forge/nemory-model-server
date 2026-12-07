@@ -29,6 +29,45 @@ pub(crate) fn volume_path(path: &Path) -> Result<String,String> {
     Ok(String::from_utf16_lossy(&volume[..end]).to_lowercase())
 }
 
+pub(crate) fn is_solid_state(path: &Path) -> Option<bool> {
+    use std::{mem::size_of, ptr::{null, null_mut}};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetVolumeNameForVolumeMountPointW, OPEN_EXISTING},
+        System::{IO::DeviceIoControl, Ioctl::{DEVICE_SEEK_PENALTY_DESCRIPTOR,
+            IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+            StorageDeviceSeekPenaltyProperty}},
+    };
+    let path = dunce::canonicalize(path).ok()?;
+    let mount: Vec<u16> = volume_path(&path).ok()?.encode_utf16().chain(Some(0)).collect();
+    let mut volume = [0u16; 64];
+    if unsafe { GetVolumeNameForVolumeMountPointW(mount.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) } == 0 {
+        return None;
+    }
+    let end = volume.iter().position(|&character| character == 0)?;
+    if end == 0 || volume[end - 1] != b'\\' as u16 { return None; }
+    volume[end - 1] = 0;
+    let handle = unsafe { CreateFileW(volume.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        null(), OPEN_EXISTING, 0, null_mut()) };
+    if handle == INVALID_HANDLE_VALUE { return None; }
+    let query = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery, AdditionalParameters: [0] };
+    // Read the BOOLEAN as a byte to avoid assuming a driver writes a Rust bool.
+    let mut result = [0u8; size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()];
+    let mut received = 0;
+    let ok = unsafe {
+        let success = DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, (&query as *const STORAGE_PROPERTY_QUERY).cast(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32, result.as_mut_ptr().cast(), result.len() as u32,
+            &mut received, null_mut());
+        CloseHandle(handle);
+        success
+    };
+    let offset = std::mem::offset_of!(DEVICE_SEEK_PENALTY_DESCRIPTOR, IncursSeekPenalty);
+    if ok == 0 || received as usize <= offset { return None; }
+    match result[offset] { 0 => Some(true), 1 => Some(false), _ => None }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
