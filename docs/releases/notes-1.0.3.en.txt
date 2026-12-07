@@ -1,0 +1,4 @@
+1.0.3
+- Temporary context sizes work when llama.cpp rounds up the active window. Saved and active values remain separate.
+- The protected profile API supports editing, duplication, temporary load options, GPU assignment, memory preflight, and load phases.
+- Clients can inspect SSD cache usage and clear it for a profile or their own chat session. Advanced permissions are granted per API key.

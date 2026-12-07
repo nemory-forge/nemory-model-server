@@ -11,6 +11,7 @@ import os
 import shutil
 from pathlib import Path
 
+from dependency_notices import REPORTS
 from self_package import manifest
 
 
@@ -23,13 +24,20 @@ def regular_file(path: Path) -> Path:
 
 
 def prepare_stage(runtime: Path, app: Path, uninstaller: Path,
-                  webview: Path, webview_sha256: str, destination: Path, *, mdns: Path | None = None):
+                  webview: Path, webview_sha256: str, destination: Path, *,
+                  dependency_notices: Path, mdns: Path | None = None):
     runtime = runtime.resolve(strict=True)
     files = [entry for entry in manifest(runtime)
              if entry["path"].startswith(("runtime/", "licenses/"))]
     names = {entry["path"].casefold() for entry in files}
     if "runtime/node.exe" not in names:
         raise ValueError("Die mitgelieferte Gateway-Laufzeit ist unvollständig.")
+    node_notice = regular_file(runtime / "licenses" / "Node-LICENSE.txt")
+    if node_notice.stat().st_size == 0:
+        raise ValueError("Der Lizenztext der Node.js-Laufzeit fehlt.")
+    reports = [regular_file(dependency_notices / name) for name in REPORTS]
+    if any(report.stat().st_size == 0 for report in reports):
+        raise ValueError("Die Lizenzhinweise der App-Abhängigkeiten sind unvollständig.")
     license_file = regular_file(Path(__file__).resolve().parents[2] / "LICENSE")
     app, uninstaller, webview = map(regular_file, (app, uninstaller, webview))
     executables = (app, uninstaller, webview)
@@ -70,6 +78,8 @@ def prepare_stage(runtime: Path, app: Path, uninstaller: Path,
         # Detect any source change during the potentially long copy.
         if manifest(bundled) != files:
             raise ValueError("Gateway-Laufzeit hat sich beim Kopieren geändert.")
+        for report in reports:
+            shutil.copy2(report, bundled / "licenses" / report.name)
         if mdns is not None:
             shutil.copy2(mdns, bundled / "runtime" / "nms-mdns.exe")
         staged_webview = destination / "prerequisites" / "WebView2Setup.exe"

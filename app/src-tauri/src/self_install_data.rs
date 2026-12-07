@@ -2,6 +2,7 @@
 use serde::Serialize;
 use std::path::Path;
 use winreg::{enums::{HKEY_CURRENT_USER,KEY_READ},RegKey};
+use crate::self_install_progress::{SetupPhase, SetupProgress};
 #[derive(Debug,Serialize)]
 #[serde(rename_all="camelCase")]
 pub(crate) struct Review{pub server_roots:Vec<String>,pub model_roots:Vec<String>,pub profile_files:Vec<String>}
@@ -88,27 +89,42 @@ pub(crate) fn prepare(target:&Path,review:&Review)->Result<(CleanupPlan,CleanupS
 impl CleanupPlan {
  #[cfg(test)]
  fn remove_reviewed(&self) -> Result<(), String> {
-  self.remove_reviewed_files(true, true)
+  self.remove_reviewed_files_reporting(true, true, |_| {})
  }
 
- pub(crate) fn remove_selected(&self, remove_server: bool, remove_models: bool) -> Result<(), String> {
+ pub(crate) fn remove_selected(&self, remove_server: bool, remove_models: bool, mut report: impl FnMut(SetupProgress)) -> Result<(), String> {
+  report(SetupProgress::pending(SetupPhase::CheckingData));
   let roots: Vec<_> = self.servers.iter().map(|plan| plan.root.to_string_lossy().into_owned()).collect();
   ensure_servers_stopped(&roots)?;
-  self.remove_reviewed_files(remove_server, remove_models)
+  self.remove_reviewed_files_reporting(remove_server, remove_models, report)
  }
 
  // The caller checks server processes and collects the user's confirmation.
+ #[cfg(test)]
  fn remove_reviewed_files(&self, remove_server: bool, remove_models: bool) -> Result<(), String> {
+  self.remove_reviewed_files_reporting(remove_server, remove_models, |_| {})
+ }
+
+ fn remove_reviewed_files_reporting(&self, remove_server: bool, remove_models: bool, mut report: impl FnMut(SetupProgress)) -> Result<(), String> {
   // Verify all roots and individually referenced external models before deletion.
   for item in &self.external{let path=item.parent.join(&item.file.relative);if snapshot_external(&path,&[])?!=*item{return Err("Eine externe Modelldatei wurde geändert.".into())}}
   // Verify all roots before beginning; no deletion if the preview is stale.
   for plan in &self.models{if inventory(&plan.root,false)?!=*plan{return Err("Modelldateien haben sich seit der Vorschau geändert.".into())}}
   for plan in &self.servers{if inventory(&plan.root,true)?!=*plan{return Err("Serverdateien haben sich seit der Vorschau geändert.".into())}}
   if let Some(plan)=&self.app_data{if inventory(&plan.root,true)?!=*plan{return Err("App-Daten haben sich seit der Vorschau geändert.".into())}}
-  if remove_models{for item in &self.external{use crate::self_install_safe_fs::{Directory,file_identity,mark_delete};let directory=Directory::open_root(&item.parent)?;if directory.identity()?!=item.parent_id{return Err("Ein Modellordner wurde ausgetauscht.".into())}let name=item.file.relative.to_str().ok_or("Ungültige Modelldatei.")?;let file=directory.open_file(name)?;use std::os::windows::fs::MetadataExt;let meta=file.metadata().map_err(|_|"Modelldatei ist nicht lesbar.")?;if file_identity(&file)?!=item.file.identity||meta.file_size()!=item.file.length||meta.last_write_time()!=item.file.modified{return Err("Eine Modelldatei wurde ausgetauscht oder geändert.".into())}mark_delete(&file)?;}
-  for plan in &self.models{delete_inventory(&plan.root,plan,false)?}}
-  if remove_server{for plan in &self.servers{delete_inventory(&plan.root,plan,true)?}
-  if let Some(plan)=&self.app_data{delete_inventory(&plan.root,plan,true)?}}
+  let model_files = self.external.len() + self.models.iter().map(|plan| plan.files.len()).sum::<usize>();
+  let server_files = self.servers.iter().chain(self.app_data.iter()).map(|plan| plan.files.len()).sum::<usize>();
+  let total = (if remove_models { model_files } else { 0 } + if remove_server { server_files } else { 0 }) as u64;
+  report(SetupProgress::counted(SetupPhase::RemovingData, 0, total));
+  let mut done = 0;
+  let mut processed = || {
+    done += 1;
+    report(SetupProgress::counted(SetupPhase::RemovingData, done, total));
+  };
+  if remove_models{for item in &self.external{use crate::self_install_safe_fs::{Directory,file_identity,mark_delete};let directory=Directory::open_root(&item.parent)?;if directory.identity()?!=item.parent_id{return Err("Ein Modellordner wurde ausgetauscht.".into())}let name=item.file.relative.to_str().ok_or("Ungültige Modelldatei.")?;let file=directory.open_file(name)?;use std::os::windows::fs::MetadataExt;let meta=file.metadata().map_err(|_|"Modelldatei ist nicht lesbar.")?;if file_identity(&file)?!=item.file.identity||meta.file_size()!=item.file.length||meta.last_write_time()!=item.file.modified{return Err("Eine Modelldatei wurde ausgetauscht oder geändert.".into())}mark_delete(&file)?;processed();}
+  for plan in &self.models{delete_inventory_reporting(&plan.root,plan,false,&mut processed)?}}
+  if remove_server{for plan in &self.servers{delete_inventory_reporting(&plan.root,plan,true,&mut processed)?}
+  if let Some(plan)=&self.app_data{delete_inventory_reporting(&plan.root,plan,true,&mut processed)?}}
   Ok(())
  }
 }
@@ -170,7 +186,11 @@ fn inventory(root:&Path,server_data:bool)->Result<ModelPlan,String>{
 }
 #[cfg(test)]
 fn delete_models(root:&Path,expected:&ModelPlan)->Result<(),String>{ delete_inventory(root,expected,false) }
+#[cfg(test)]
 fn delete_inventory(root:&Path,expected:&ModelPlan,server_data:bool)->Result<(),String>{
+ delete_inventory_reporting(root, expected, server_data, || {})
+}
+fn delete_inventory_reporting(root:&Path,expected:&ModelPlan,server_data:bool,mut processed:impl FnMut())->Result<(),String>{
  use crate::self_install_safe_fs::{Directory,file_identity,mark_delete};
  let actual=inventory(root,server_data)?;if &actual!=expected{return Err("Die Modelldateien haben sich geändert. Bitte erneut prüfen.".into())}
  let canonical=dunce::canonicalize(root).map_err(|_|"Modellordner nicht erreichbar.")?;let base=Directory::open_root(&canonical)?;if canonical!=expected.root||base.identity()?!=expected.root_identity{return Err("Der Modellordner wurde ausgetauscht.".into())}
@@ -179,6 +199,7 @@ fn delete_inventory(root:&Path,expected:&ModelPlan,server_data:bool)->Result<(),
   let mut dirs=Vec::new();for component in item.relative.parent().ok_or("Ungültiger Modellpfad.")?.components(){let name=component.as_os_str().to_str().ok_or("Ungültiger Modellpfad.")?;dirs.push(dirs.last().unwrap_or(&base).open_directory(name)?)}
   let name=item.relative.file_name().and_then(|n|n.to_str()).ok_or("Ungültiger Modellpfad.")?;let file=dirs.last().unwrap_or(&base).open_file(name)?;
   let meta=file.metadata().map_err(|_|"Modelldatei ist nicht lesbar.")?;use std::os::windows::fs::MetadataExt;if file_identity(&file)?!=item.identity||meta.file_size()!=item.length||meta.last_write_time()!=item.modified{return Err("Eine Modelldatei wurde geändert; Löschung abgebrochen.".into())}mark_delete(&file)?;
+  processed();
  }
  if server_data{
   let mut paths:Vec<_>=expected.dirs.iter().collect();paths.sort_by_key(|item|std::cmp::Reverse(item.relative.components().count()));

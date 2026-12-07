@@ -1,0 +1,4 @@
+- Prompt-Cache im RAM pro Modellprofil einstellbar, mit festen Größen bis 8 GiB und benutzerdefinierten Werten.
+- Die optionale Cache-Sicherung beim Modellwechsel speichert den berechneten Kontext neben der GGUF-Datei. Die App begrenzt die Dateigröße pro Profil und insgesamt.
+- Unter „Meine Modelle“ lassen sich gespeicherte Caches für das ausgewählte Profil oder für alle Profile löschen.
+- Die Download-Geschwindigkeit steht bei Einzeldateien und Modellpaketen neben der übertragenen Größe.

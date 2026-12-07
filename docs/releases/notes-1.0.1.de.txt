@@ -1,0 +1,3 @@
+- Nemory kann die verfügbaren Kontextgrößen, verwandte Modellprofile und den aktiven Kontext abrufen.
+- Freigegebene API-Schlüssel können über HTTPS einen eigenen Kontext dauerhaft speichern oder für einen einzelnen Ladevorgang wählen.
+- Der Modellkatalog zeigt zusätzliche Profildaten und bestätigte Modellfähigkeiten. Konfigurierte und aktive Werte bleiben getrennt.

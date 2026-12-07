@@ -65,6 +65,15 @@ fn bootstrap(exe:&Path,args:&[OsString],key:&RegKey,target:&Path)->Result<(),Str
     let pid=argument(args,5)?.parse::<u32>().map_err(|_|"Ungültige Prozesskennung.")?;
     let id=argument(args,6)?;
     if id.len()!=32||!id.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Ungültige Updatekennung.".into())}
+    start_update(source,signature,version,pid,id,key,target,machine::stage_machine_uninstaller,|_| {})
+}
+
+pub(crate) fn start_update(
+    source:&Path, signature:&str, version:&str, pid:u32, id:&str, key:&RegKey, target:&Path,
+    stage_helper:impl FnOnce(&Path)->Result<crate::self_install_helper::StagedHelper,String>,
+    mut report:impl FnMut(crate::self_install_progress::SetupProgress),
+)->Result<(),String>{
+    use crate::self_install_progress::{SetupPhase,SetupProgress};
     let current:String=key.get_value("DisplayVersion").map_err(|_|"Installierte Version fehlt.")?;
     if !semver::Version::parse(version).map_err(|_|"Ungültige Updateversion.")?.cmp_precedence(&semver::Version::parse(&current).map_err(|_|"Installierte Version ist ungültig.")?).is_gt(){
         return Err("Die Updateversion ist nicht neuer als die installierte Version.".into());
@@ -72,21 +81,40 @@ fn bootstrap(exe:&Path,args:&[OsString],key:&RegKey,target:&Path)->Result<(),Str
     let public=app_updates::public_key().ok_or("Update-Prüfschlüssel fehlt.")?;
     let program_data=dunce::canonicalize(machine::program_data()?).map_err(|_|"Geschützter Windows-Datenordner fehlt.")?;
     let parent_dir=Directory::open_root(&program_data)?;
-    let staged=crate::self_install_update_stage::stage_signed(source,&parent_dir,&program_data,public,signature,version)?;
-    let worker=machine::stage_machine_uninstaller(target)?;
+    let staged=crate::self_install_update_stage::stage_signed_reporting(source,&parent_dir,&program_data,public,signature,version,&mut report)?;
+    let worker=stage_helper(target)?;
     // A Windows process holds its working directory open without delete sharing.
     // The worker must be able to open and later remove its own stage directory.
     let working_directory=crate::self_install_elevation::canonical_windows_system_dir()?;
     key.set_value(RESULT,&format!("{id}:pending")).map_err(|_|"Update-Status konnte nicht gesetzt werden.")?;
     let bootstrap_pid=std::process::id().to_string();
-    crate::background_command(&worker.path().to_string_lossy()).arg("--nms-update-apply")
+    let process=crate::background_command(&worker.path().to_string_lossy()).arg("--nms-update-apply")
         .arg(staged.path()).args([signature,version,&pid.to_string(),id,&bootstrap_pid])
         .current_dir(working_directory)
-        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()
-        .map_err(|_|"Der geschützte Updatehelfer konnte nicht gestartet werden.")?;
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    if process.is_err(){
+        let _=key.set_value(RESULT,&format!("{id}:failed"));
+        return Err("Der geschützte Updatehelfer konnte nicht gestartet werden.".into());
+    }
     staged.detach();
     worker.detach();
+    report(SetupProgress::pending(SetupPhase::ApplyingUpdate));
     Ok(())
+}
+
+pub(crate) fn wait_for_setup_result(key:&RegKey,id:&str)->Result<(),String>{
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(12*60);
+    loop {
+        let result=key.get_value::<String,_>(RESULT).map_err(|_|"Das Ergebnis der Installation konnte nicht bestätigt werden.")?;
+        match result.split_once(':'){
+            Some((request,"ok")) if request==id => return Ok(()),
+            Some((request,"failed")) if request==id => return Err("Das Update ist fehlgeschlagen.".into()),
+            Some((request,"recovery")) if request==id => return Err("Starte Windows neu, damit die App-Installation wiederhergestellt werden kann.".into()),
+            Some((request,"pending")) if request==id && std::time::Instant::now()<deadline => (),
+            _ => return Err("Das Ergebnis der Installation konnte nicht bestätigt werden.".into()),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 fn remove_work(active:&Directory,target:&Path,work:Directory)->Result<(),String>{

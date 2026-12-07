@@ -1,0 +1,5 @@
+1.0.4
+- Agents can check the token budget of a chat request, including its tools. The check uses an already loaded profile and preserves its session cache.
+- Profile metadata can describe fixed reasoning and the verified field used by the chat stream.
+- The gateway recognizes the normal end of Responses streams. The activity view distinguishes explicitly incomplete model responses from transport errors.
+- The app shows model names and quantization separately from context size. Capability badges identify model-card claims and verified profile results.

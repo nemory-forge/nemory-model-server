@@ -1,0 +1,3 @@
+Model pickers show the model name and quantization. Context limits remain available in profile details and the API.
+My Models shows verified reasoning levels and the default. An explicit API request takes priority over the saved default.
+Request details show worker wait, model loading, upstream headers and the first streaming event. Context overflow has its own API error code.

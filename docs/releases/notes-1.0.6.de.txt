@@ -1,0 +1,4 @@
+1.0.6
+- Ein orangefarbener Spinner zeigt laufende Suchen und Prüfungen im Modellkatalog und unter „Meine Modelle“ an.
+- Der Modellkatalog ergänzt Tool-Aufrufe und Reasoning bei Bedarf aus der Modellkarte des angegebenen Basismodells. JSON-Schema ist als „Laufzeitabhängig“ gekennzeichnet.
+- Die Liste „Noch nicht zum Server hinzugefügt“ blendet Vision-Zusatzdateien (`mmproj`) aus. Sie lassen sich manuell einem Hauptmodell zuordnen.

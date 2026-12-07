@@ -1,9 +1,15 @@
 import { getAppLanguage, t } from "./language";
+import contextSettings from "../network/context-settings.json";
 import { useEffect, useRef, useState } from "react";
 import { Settings, X } from "lucide-react";
-import { gpuLabel, type GpuWorker } from "./GpuSettings";
+import { gpuLabel, gpuSlot, type GpuWorker } from "./GpuSettings";
+import {CacheLimitSelect, profileCachePresets, ramCachePresets} from "./CacheLimitSelect";
+import {reasoningLabel, type ProfileReasoning, type ReasoningValue} from "./catalog";
+import { ProfilePresets } from "./ProfilePresets";
+import { RuntimeProfileSettings, useRuntimeOptions, type RuntimeTuning } from "./RuntimeProfileSettings";
 
 export type ProfileSettings = {gpuSlot?:number|null;context:number;gpuLayers:string;temperature:number|null;maxTokens:number|null;reasoning:string|null;flashAttention:string|null;projector:string|null;
+  reasoningDefault?: ReasoningValue | null;
   topP: number | null;
   topK: number | null;
   minP: number | null;
@@ -11,11 +17,21 @@ export type ProfileSettings = {gpuSlot?:number|null;context:number;gpuLayers:str
   seed: number | null;
   cacheTypeK: string | null;
   cacheTypeV: string | null;
+  promptCacheMib: number | null;
+  savePromptCache: boolean | null;
+  promptCacheDiskMib: number | null;
   fitTargetMib: number | null;
   ramBudgetMib: number | null;
   loadMode: string | null;
+  tuning?: RuntimeTuning;
+  gpuSplit?: Record<number,number> | null;
 };
-type Props = {gpuChoices?:GpuWorker[];id:string;original:ProfileSettings;draft:ProfileSettings;busy:boolean;error:string;projectors:string[];modelContext:number|null;loadedContext:number|null;visionLikely:boolean;onChange:(settings:ProfileSettings)=>void;onSave:()=>void;onClose:()=>void};
+type Props = {serverRoot:string;offline?:boolean;gpuChoices?:GpuWorker[];sharedGpuChoices?:GpuWorker[];id:string;original:ProfileSettings;draft:ProfileSettings;busy:boolean;error:string;projectors:string[];modelContext:number|null;loadedContext:number|null;visionLikely:boolean;moe?:boolean;reasoningCapability?:ProfileReasoning;cachePath?:string|null;onChange:(settings:ProfileSettings)=>void;onSave:()=>void;onClose:()=>void};
+
+const loadModeLabels: Record<string,string> = {
+  auto:"Automatisch", mmap:"Direkt aus Modelldatei (mmap)", none:"Datei vollständig laden",
+  mlock:"Im Arbeitsspeicher halten (mlock)", "mmap+mlock":"mmap und im Arbeitsspeicher halten", dio:"Direkt-I/O (wenn verfügbar)",
+};
 
 function SamplingNumber({label, hint, value, min, max, step, disabled, onChange}: {
   label: string; hint: string; value: number | null; min: number; max: number; step: number;
@@ -30,9 +46,16 @@ function SamplingNumber({label, hint, value, min, max, step, disabled, onChange}
   </label>;
 }
 
-export function ModelSettingsDialog({id,original,draft,busy,error,projectors,modelContext,loadedContext,visionLikely,gpuChoices,onChange,onSave,onClose}:Props){
+export function ModelSettingsDialog({serverRoot,offline,id,original,draft,busy,error,projectors,modelContext,loadedContext,visionLikely,moe,reasoningCapability,gpuChoices,sharedGpuChoices,cachePath,onChange,onSave,onClose}:Props){
  const ref=useRef<HTMLDialogElement>(null);const previousFocus=useRef<HTMLElement|null>(null);
  const [showVision,setShowVision]=useState(visionLikely||!!draft.projector);
+ const [cacheControls,setCacheControls]=useState(0);
+ const selectedSlot=draft.gpuSlot??gpuChoices?.[0]?.slot??1;
+ const runtime=useRuntimeOptions(serverRoot,selectedSlot);
+ const sharedSlots=sharedGpuChoices?.map(gpuSlot)??[];
+ const split=draft.gpuSplit && Object.keys(draft.gpuSplit).length===sharedSlots.length &&
+   sharedSlots.every(slot=>draft.gpuSplit?.[slot]!=null) ? draft.gpuSplit : null;
+ const loadModes=runtime?.loadModes?.filter(mode=>mode in loadModeLabels) ?? ["mmap"];
  useEffect(()=>{previousFocus.current=document.activeElement instanceof HTMLElement?document.activeElement:null;const d=ref.current;if(d){if(typeof d.showModal==="function")d.showModal();else d.setAttribute("open","")}return()=>{if(d?.open&&typeof d.close==="function")d.close();previousFocus.current?.focus()}},[]);
  const set=(change:Partial<ProfileSettings>)=>onChange({...draft,...change});
  const gpu=["auto","all","0"].includes(draft.gpuLayers)?draft.gpuLayers:"custom";
@@ -43,25 +66,31 @@ export function ModelSettingsDialog({id,original,draft,busy,error,projectors,mod
  const contextMismatch=namedSize!==null&&draft.context!==namedSize;
  const formatTokens = (tokens: number) => tokens.toLocaleString(getAppLanguage() === "en" ? "en-US" : "de-DE");
  const projectorOptions=[...new Set([...projectors,...(draft.projector?[draft.projector]:[])])];
+ const reasoningOptions = reasoningCapability && "parameter" in reasoningCapability ? reasoningCapability.options ?? [] : [];
+ const savedReasoning = draft.reasoningDefault;
  const cacheMode = draft.cacheTypeK === "q8_0" && draft.cacheTypeV === "q8_0" ? "q8"
    : draft.cacheTypeK || draft.cacheTypeV ? "custom" : "";
  const reset=()=>{
    setManualMemory(false);
-   set({context:0,gpuLayers:"auto",temperature:null,maxTokens:null,reasoning:null,flashAttention:null,
+   setCacheControls(previous=>previous+1);
+   set({context:0,gpuLayers:"auto",temperature:null,maxTokens:null,reasoning:null,reasoningDefault:null,flashAttention:null,
      topP:null,topK:null,minP:null,repeatPenalty:null,seed:null,cacheTypeK:null,cacheTypeV:null,
-     fitTargetMib:null,ramBudgetMib:null,loadMode:null});
+     fitTargetMib:null,ramBudgetMib:null,loadMode:null,promptCacheMib:null,savePromptCache:null,promptCacheDiskMib:null,
+     ...(draft.gpuSplit && {gpuSplit:null}),
+     ...(draft.tuning && {tuning:draft.tuning.extraShard ? {extraShard:draft.tuning.extraShard} : {}})});
  };
  return <dialog ref={ref} className="model-modal" aria-labelledby="settings-title" aria-describedby="settings-description" onCancel={e=>{e.preventDefault();if(!busy)onClose()}}>
   <div className="modal-head"><div className="modal-title-icon"><Settings size={19}/></div><div><div className="eyebrow">{t("MODELLPROFIL")}</div><h2 id="settings-title">{t("Modelleinstellungen")}</h2><div className="modal-model">{id}</div></div><button type="button" className="icon-button modal-close" aria-label={t("Modelleinstellungen schließen")} disabled={busy} onClick={onClose}><X size={19}/></button></div>
   <div className="modal-scroll"><p id="settings-description">{t("Die Werte gelten für diese API-Modell-ID. Andere Profile derselben Datei bleiben unverändert.")}</p>
    {error&&<div className="alert" role="alert">{error}</div>}
+   <ProfilePresets serverRoot={serverRoot} id={id} draft={draft} busy={busy} defaultGpuSlot={selectedSlot} onApply={set}/>
    <h3>{t("Modell laden")}</h3><div className="settings-grid">
     <div className="field">
       <label htmlFor="profile-context">{t("Kontextgröße in Token")}</label>
-      <input id="profile-context" type="number" min={0} max={1048576} step={512} value={draft.context}
+      <input id="profile-context" type="number" min={0} max={contextSettings.maximum} step={512} value={draft.context}
         disabled={busy} onChange={e=>set({context:Number(e.target.value)})}/>
       <div className="buttons context-presets" role="group" aria-label={t("Kontext-Schnellauswahl")}>
-        {[0, 4096, 8192, 16384].map(size => <button type="button" className="button" key={size}
+        {contextSettings.presets.map(size => <button type="button" className="button" key={size}
           aria-pressed={draft.context === size} disabled={busy} onClick={() => set({context: size})}>
           {size ? (size / 1024) + "K" : t("Standard")}
         </button>)}
@@ -70,9 +99,11 @@ export function ModelSettingsDialog({id,original,draft,busy,error,projectors,mod
       {modelContext != null && <small>{t("Modellangabe: {0} Token.", [formatTokens(modelContext)])}</small>}
       {loadedContext != null && <small>{t("Aktuell geladen: {0} Token.", [formatTokens(loadedContext)])}</small>}
     </div>
-    {gpuChoices?.length===2 && <label className="field">{t("Grafikkarte für dieses Profil")}
-      <select value={draft.gpuSlot??1} disabled={busy} onChange={event=>set({gpuSlot:Number(event.target.value)})}>
-        {gpuChoices.map(({backend,device},index)=><option key={device} value={index+1}>{t("GPU {0}",[index+1])} · {gpuLabel(backend)} · {device}</option>)}
+    {!!gpuChoices?.length && <label className="field">{t("Grafikkarte für dieses Profil")}
+      <select value={selectedSlot} disabled={busy} onChange={event=>set({gpuSlot:Number(event.target.value)})}>
+        {!gpuChoices.some((worker,index)=>gpuSlot(worker,index)===selectedSlot) &&
+          <option value={selectedSlot} disabled>{t("GPU {0}",[selectedSlot])} · {t("Nicht verfügbar")}</option>}
+        {gpuChoices.map((worker,index)=><option key={worker.device} value={gpuSlot(worker,index)}>{t("GPU {0}",[gpuSlot(worker,index)])} · {gpuLabel(worker.backend)} · {worker.device}</option>)}
       </select>
       <small>{t("Dieses Profil läuft auf der gewählten GPU. Die API-Modell-ID bleibt gleich.")}</small>
     </label>}
@@ -91,24 +122,43 @@ export function ModelSettingsDialog({id,original,draft,busy,error,projectors,mod
       </select>
       <small>{t("llama.cpp verteilt die Rechenblöcke beim Laden. Die GPU übernimmt so viel wie möglich, den übrigen Teil berechnet die CPU mit normalem RAM.")}</small>
     </label>
-    {manualMemory && <SamplingNumber label="VRAM freihalten (GiB)"
-      hint="Reserve pro Grafikkarte, etwa für Windows und andere Anwendungen. Gilt bei automatischer GPU-Aufteilung."
-      value={toGib(draft.fitTargetMib)} min={0} max={1024} step={0.125} disabled={busy||gpu!=="auto"}
-      onChange={value=>set({fitTargetMib:toMib(value)})}/>}
-    {manualMemory && <SamplingNumber label="RAM-Budget (GiB)"
-      hint="Ladegrenze für den geschätzten Arbeitsspeicherbedarf. Leer übernimmt den Standard."
-      value={toGib(draft.ramBudgetMib)} min={0.125} max={1024} step={0.125} disabled={busy}
-      onChange={value=>set({ramBudgetMib:toMib(value)})}/>}
     <label className="field">{t("Dateizugriff")}
       <select aria-label={t("Dateizugriff")} value={draft.loadMode ?? ""} disabled={busy}
         onChange={event=>set({loadMode:event.target.value || null})}>
-        <option value="">{t("Automatisch")}</option>
-        <option value="mmap">{t("Direkt aus Modelldatei (mmap)")}</option>
-        {draft.loadMode && draft.loadMode!=="mmap" &&
+        <option value="">{t("Modell-/Serverstandard")}</option>
+        {loadModes.map(mode=><option key={mode} value={mode}>{t(loadModeLabels[mode])}</option>)}
+        {draft.loadMode && !loadModes.includes(draft.loadMode) &&
           <option value={draft.loadMode} disabled>{t("Vorhandene benutzerdefinierte Einstellung")}</option>}
       </select>
       <small>{t("Die vorhandene GGUF-Datei bleibt die Quelle. Kontext und Rechenpuffer belegen weiterhin RAM oder VRAM.")}</small>
     </label>
+    {manualMemory && <>
+      <SamplingNumber label="VRAM freihalten (GiB)"
+        hint="Reserve pro Grafikkarte, etwa für Windows und andere Anwendungen. Gilt bei automatischer GPU-Aufteilung."
+        value={toGib(draft.fitTargetMib)} min={0} max={1024} step={0.125} disabled={busy||gpu!=="auto"}
+        onChange={value=>set({fitTargetMib:toMib(value)})}/>
+      <SamplingNumber label="RAM-Budget (GiB)"
+        hint="Ladegrenze für den geschätzten Arbeitsspeicherbedarf. Leer übernimmt den Standard."
+        value={toGib(draft.ramBudgetMib)} min={0.125} max={1024} step={0.125} disabled={busy}
+        onChange={value=>set({ramBudgetMib:toMib(value)})}/>
+    </>}
+    <CacheLimitSelect key={"ram-"+cacheControls} label={t("Prompt-Cache im RAM")}
+      value={draft.promptCacheMib ?? null} presets={ramCachePresets} disabled={busy} standard
+      onChange={promptCacheMib=>set({promptCacheMib})}/>
+    <label className="toggle-row profile-cache-toggle">
+      <input type="checkbox" checked={!!draft.savePromptCache} disabled={busy}
+        onChange={event=>set({savePromptCache:event.currentTarget.checked || null})}/>
+      {t("Cache beim Modellwechsel sichern")}
+    </label>
+    {draft.savePromptCache && <>
+      <CacheLimitSelect key={"disk-"+cacheControls} label={t("Dateilimit für diesen Cache")}
+        value={draft.promptCacheDiskMib ?? 1024} presets={profileCachePresets} disabled={busy}
+        onChange={promptCacheDiskMib=>set({promptCacheDiskMib})}/>
+      <div className="settings-wide">
+        <p className="hint">{t("Speicherort des Caches")}: {cachePath ?? t("Neben der Modelldatei")}</p>
+        <p className="hint">{t("Die Cache-Datei enthält berechneten Chatkontext.")}</p>
+      </div>
+    </>}
    </div>
    {contextMismatch&&<div className="modal-warning">{t("Die API-ID enthält")}{" "}{labeledContext?.[1]}{t("K, der gewählte Kontext ist")}{" "}{draft.context===0?t("der Modell-/Serverstandard"):`${formatTokens(draft.context)} Token`}{t(". Die ID bleibt unverändert.")}</div>}
    {draft.context===0&&<p className="hint">{t("Der Modellstandard kann groß sein und mehr Speicher benötigen, als verfügbar ist.")}</p>}
@@ -116,13 +166,38 @@ export function ModelSettingsDialog({id,original,draft,busy,error,projectors,mod
    <h3>{t("Antwortverhalten")}</h3><p>{t("Diese Werte gelten als Vorgaben. Nemory kann unterstützte Werte pro Anfrage überschreiben und steuert Reasoning selbst.")}</p>
    <div className="settings-grid"><label className="field">{t("Temperatur")}<input aria-label={t("Temperatur")} type="number" min={0} max={5} step={0.1} placeholder={t("Modell-/Serverstandard")} value={draft.temperature??""} disabled={busy} onChange={e=>set({temperature:e.target.value===""?null:Number(e.target.value)})}/><small>{t("Leer = Modell-/Serverstandard. Niedrige Werte ergeben meist weniger zufällige Antworten.")}</small></label>
     <label className="field">{t("Maximale Antwortlänge")}<input aria-label={t("Maximale Antwortlänge")} type="number" min={-1} max={1048576} step={1} placeholder={t("Modell-/Serverstandard")} value={draft.maxTokens??""} disabled={busy} onChange={e=>set({maxTokens:e.target.value===""?null:Number(e.target.value)})}/><small>{t("Token; leer = Standard, -1 = kein festes Profil-Limit, 0 = keine Ausgabe.")}</small></label>
-    <label className="field">{t("Nachdenken (Reasoning)")}<select aria-label={t("Nachdenken (Reasoning)")} value={draft.reasoning??""} disabled={busy} onChange={e=>set({reasoning:e.target.value||null})}><option value="">{t("Modell-/Serverstandard")}</option><option value="auto">{t("Automatisch")}</option><option value="on" disabled>{t("An – derzeit nicht als Vorgabe verfügbar")}</option><option value="off" disabled>{t("Aus – derzeit nicht als Vorgabe verfügbar")}</option></select><small>{t("Feste An-/Aus-Vorgaben können Nemorys Steuerung blockieren. Automatisch lässt die Anfrage entscheiden, soweit das Modell es unterstützt.")}</small></label>
+    {reasoningCapability !== undefined && <label className="field">{t("Nachdenken (Reasoning)")}
+      <select aria-label={t("Nachdenken (Reasoning)")} value={savedReasoning == null ? "" : JSON.stringify(savedReasoning)} disabled={busy}
+        onChange={e=>set({reasoningDefault: reasoningOptions.find(option=>JSON.stringify(option)===e.target.value) ?? null})}>
+        <option value="">{t("Automatisch")}</option>
+        {savedReasoning != null && !reasoningOptions.includes(savedReasoning) && <option value={JSON.stringify(savedReasoning)} disabled>{reasoningLabel(savedReasoning)} · {t("Über NMS nicht auswählbar")}</option>}
+        {reasoningOptions.map(option=><option key={JSON.stringify(option)} value={JSON.stringify(option)}>{reasoningLabel(option)}</option>)}
+      </select>
+      <small>{reasoningOptions.length ? t("Die API-Anfrage hat Vorrang. Automatisch übernimmt den Modellstandard, wenn die Anfrage keine Stufe angibt.")
+        : t(reasoningCapability === false ? "Nicht unterstützt" : reasoningCapability ? ("mode" in reasoningCapability ? "Fest aktiv" : "Über NMS nicht auswählbar") : "Über NMS nicht auswählbar")}</small>
+    </label>}
     <SamplingNumber label="Top-P" hint="Kleinere Werte begrenzen die Auswahl auf wahrscheinlichere nächste Textbausteine."
       value={draft.topP} min={0} max={1} step={0.01} disabled={busy} onChange={topP=>set({topP})}/>
     <SamplingNumber label="Wiederholungsstrafe" hint="Bei 1 ist die Strafe aus. Höhere Werte dämpfen Wiederholungen."
       value={draft.repeatPenalty} min={0.01} max={5} step={0.01} disabled={busy} onChange={repeatPenalty=>set({repeatPenalty})}/>
    </div>
    <details className="settings-advanced"><summary>{t("Erweitert")}</summary>
+     {sharedSlots.length>1 && <>
+       <h3>{t("Modellaufteilung")}</h3>
+       <div className="settings-grid">
+         <label className="field">{t("Verteilung auf die Grafikkarten")}
+           <select value={split?"manual":"auto"} disabled={busy} onChange={event=>
+             set({gpuSplit:event.target.value==="manual"?Object.fromEntries(sharedSlots.map(slot=>[slot,100])):null})}>
+             <option value="auto">{t("Automatisch")}</option>
+             <option value="manual">{t("Manuelles Verhältnis")}</option>
+           </select>
+           <small>{t("Die Werte sind relative Anteile pro Karte.")}</small>
+         </label>
+         {split&&sharedSlots.map(slot=><SamplingNumber key={slot} label={t("Anteil für GPU {0}",[slot])}
+           hint="" min={1} max={1000} step={1} disabled={busy} value={split[slot]}
+           onChange={value=>set({gpuSplit:{...split,[slot]:value??0}})}/>)}
+       </div>
+     </>}
      <div className="settings-grid">
        {manualMemory && <label className="field">{t("GPU-Nutzung")}
          <select aria-label={t("GPU-Nutzung")} value={gpu} disabled={busy}
@@ -141,7 +216,7 @@ export function ModelSettingsDialog({id,original,draft,busy,error,projectors,mod
          hint="Jeder Block ist ein Abschnitt des Modells. Mehr Blöcke auf der GPU brauchen mehr Grafikspeicher und machen die Ausgabe meist schneller."
          value={draft.gpuLayers===""?null:Number(draft.gpuLayers)} min={1} max={999} step={1} disabled={busy}
          onChange={value=>set({gpuLayers:value==null?"":String(value)})}/>}
-       <label className="field">{t("Kontextspeicher (KV-Cache)")}
+       <label className="field settings-row-start">{t("Kontextspeicher (KV-Cache)")}
          <select aria-label={t("Kontextspeicher (KV-Cache)")} value={cacheMode} disabled={busy}
            onChange={e=>{const value=e.target.value==="q8"?"q8_0":null;set({cacheTypeK:value,cacheTypeV:value});}}>
            <option value="">{t("Modell-/Serverstandard")}</option>
@@ -150,6 +225,21 @@ export function ModelSettingsDialog({id,original,draft,busy,error,projectors,mod
          </select>
          <small>{t("Q8 spart Speicher für den Kontext. Dafür muss Flash Attention auf Standard, Automatisch oder An stehen.")}</small>
        </label><label className="field">Flash Attention<select aria-label="Flash Attention" value={draft.flashAttention??""} disabled={busy} onChange={e=>set({flashAttention:e.target.value||null})}><option value="">{t("Modell-/Serverstandard")}</option><option value="auto">{t("Automatisch")}</option><option value="on">{t("An")}</option><option value="off">{t("Aus")}</option></select><small>{t("Kann Speicherbedarf und Geschwindigkeit beeinflussen; Unterstützung hängt vom Modell ab.")}</small></label>
+       {(["cacheTypeK","cacheTypeV"] as const).map(field=>{
+         const types=runtime?.[field];
+         if (!types?.length) return null;
+         const label=t(field==="cacheTypeK"?"KV-Cache für Schlüssel (K)":"KV-Cache für Werte (V)");
+         const value=draft[field]??"";
+         return <label className={"field" + (field==="cacheTypeK" ? " settings-row-start" : "")} key={field}>{label}
+           <select aria-label={label} value={value} disabled={busy} onChange={event=>set({[field]:event.target.value || null})}>
+             <option value="">{t("Modell-/Serverstandard")}</option>
+             {value&&!types.includes(value)&&<option value={value} disabled>{value}</option>}
+             {types.map(kind=><option value={kind} key={kind}>{kind}</option>)}
+           </select>
+         </label>;
+       })}
+     </div>
+     <div className="settings-grid">
        <SamplingNumber label="Top-K" hint="Begrenzt die Anzahl wahrscheinlicher Fortsetzungen. 0 schaltet Top-K aus."
          value={draft.topK} min={-1} max={2147483647} step={1} disabled={busy} onChange={topK=>set({topK})}/>
        <SamplingNumber label="Min-P" hint="Verwirft sehr unwahrscheinliche Fortsetzungen. 0 schaltet Min-P aus."
@@ -157,8 +247,9 @@ export function ModelSettingsDialog({id,original,draft,busy,error,projectors,mod
        <SamplingNumber label="Zufallsstartwert (Seed)" hint="Für vergleichbare Durchläufe. Leer oder -1 verwendet einen zufälligen Startwert."
          value={draft.seed} min={-1} max={2147483647} step={1} disabled={busy} onChange={seed=>set({seed})}/>
      </div>
+     <RuntimeProfileSettings options={runtime} tuning={draft.tuning??{}} disabled={busy} moe={moe} onChange={tuning=>set({tuning})}/>
      {!showVision&&!draft.projector&&<button type="button" className="text-button" onClick={()=>setShowVision(true)}>{t("Vision-Zusatzdatei konfigurieren")}</button>}</details>
-   <p className="modal-note">{t("Beim Speichern startet der Server neu, sobald der Slot frei ist. Während des Neustarts ist die API kurz nicht erreichbar. Die Anwendung sichert die vorherige Profilkonfiguration.")}</p><p className="hint">{t("„Auf Modell-/Serverstandard setzen“ setzt Kontext und GPU-Nutzung auf Standard und entfernt eigene Vorgaben für Antworten, Kontextspeicher und Flash Attention. Die Vision-Datei bleibt zugeordnet. Mit „Speichern“ wird die Änderung übernommen.")}</p>
+   <p className="modal-note">{t(offline?"Die Einstellungen werden beim nächsten Serverstart übernommen.":"Beim Speichern wird nur dieses Profil aktualisiert. Ist es geladen, wird es entladen und verwendet beim nächsten Laden die neuen Einstellungen. Laufende Anfragen an dieses Profil müssen zuerst abgeschlossen sein.")}</p><p className="hint">{t("„Auf Modell-/Serverstandard setzen“ setzt Kontext und GPU-Nutzung auf Standard und entfernt eigene Vorgaben für Antworten, Kontextspeicher und Flash Attention. Die Vision-Datei bleibt zugeordnet. Mit „Speichern“ wird die Änderung übernommen.")}</p>
    {JSON.stringify(draft)!==JSON.stringify(original)&&<p className="hint">{t("Nicht gespeicherte Änderungen.")}</p>}
    {busy&&<p role="status">{t("Einstellungen werden übernommen …")}</p>}
   </div><div className="modal-actions"><button type="button" className="text-button reset-settings" disabled={busy} onClick={reset}>{t("Auf Modell-/Serverstandard setzen")}</button><span/><button type="button" className="button" disabled={busy} onClick={onClose}>{t("Abbrechen")}</button><button type="button" className="primary" disabled={busy} onClick={onSave}>{t("Speichern")}</button></div>

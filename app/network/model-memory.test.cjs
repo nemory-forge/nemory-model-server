@@ -91,6 +91,24 @@ test('charges unified Vulkan allocations to host RAM and keeps discrete VRAM sep
   assert.equal(await checkBudget('fixture',noBudget,staged,()=>5000,true),2818);
 });
 
+test('rejects a split that exceeds one GPU even if the group and host have space', async () => {
+  const profile = new Map([['model','fixture.gguf']]);
+  const devices = [
+    {device:'Vulkan0',used:3000,free:4000,reserve:1024,shared:false},
+    {device:'Vulkan1',used:2000,free:16000,reserve:1024,shared:false},
+    {device:'Vulkan2',used:1000,free:512,reserve:0,shared:true},
+  ];
+  const estimate = async () => ({host:1400,load:6400,devices});
+  await assert.rejects(checkBudget('fixture',profile,estimate,()=>16000,true),error=>{
+    assert.equal(error.code,'insufficient_device_vram');
+    assert.equal(error.details.device,'Vulkan0');
+    assert.equal(error.details.shortageMiB,24);
+    return true;
+  });
+  devices[0].free=5000;
+  assert.equal(await checkBudget('fixture',profile,estimate,()=>16000,true),6400);
+});
+
 for (const [devices, consumedRam, secondFits] of [
   [['CUDA0','Vulkan1'],3000,false],
   [['CUDA0','CUDA1'],900,true],
@@ -128,7 +146,7 @@ for (const [devices, consumedRam, secondFits] of [
       await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
       const send=(model,endpoint)=>fetch('http://127.0.0.1:'+server.address().port+endpoint,{
         method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model})});
-      const first=send('model-1','/models/load');
+      const first=send('model-1','/v1/profiles/model-1/load');
       await started;
       const second=send('model-2','/v1/chat/completions');
       await new Promise(resolve=>setTimeout(resolve,40));
@@ -158,6 +176,97 @@ for (const [devices, consumedRam, secondFits] of [
     }
   });
 }
+
+test('protects active chats and measures RAM after the same-worker model has unloaded', async () => {
+  const workers = [{slot:1,port:1,device:'CUDA0'}, {slot:2,port:2,device:'Vulkan1'}];
+  const states = {old:'loaded', target:'unloaded', large:'unloaded', other:'loaded'};
+  const estimates = {old:4000, target:10507, large:12620};
+  const transitions = [];
+  const profile = id => new Map([['model',id]]);
+  let free = 11413;
+  let backendBusy = false;
+  let finishChat;
+  const holdChat = new Promise(resolve => { finishChat = resolve; });
+  const mount = await multiGpuHandler(workers, {
+    keys:()=>[], headers:()=>({}), info:{}, log:()=>{},
+    sharedProfiles:()=>new Map(Object.keys(estimates).map(id=>[id,profile(id)])),
+    freeRam:()=>free,
+    estimate:async (_root, settings) => {
+      const id = settings.get('model');
+      transitions.push(['estimate',id,free]);
+      assert.ok(Object.entries(states).filter(([name])=>name!=='other').every(([,status])=>status==='unloaded'));
+      return {host:450,load:estimates[id]};
+    },
+    fetchJson:async (slot, endpoint, _headers, body) => {
+      if (endpoint === '/v1/models') return {data:Object.entries(states)
+        .filter(([id]) => slot === 2 ? id === 'other' : id !== 'other')
+        .map(([id,value]) => ({id,status:{value}}))};
+      assert.equal(slot,1);
+      if (endpoint.startsWith('/slots?')) return [{is_processing:backendBusy}];
+      if (endpoint === '/models/unload') {
+        transitions.push(['unload',body.model]);
+        states[body.model] = 'unloading';
+        setTimeout(() => { states[body.model]='unloaded'; free=12200; }, 20);
+        return {success:true};
+      }
+      assert.equal(endpoint,'/tokenize');
+      transitions.push(['load',body.model]);
+      states[body.model] = 'loaded';
+      free = 11413;
+      return {tokens:[]};
+    },
+    proxy:slot=>async (req,res,bytes)=>{
+      const {model} = JSON.parse(bytes);
+      assert.equal(states[model],'loaded');
+      assert.equal(new URL(req.url,'http://localhost').searchParams.get('autoload'),'false');
+      assert.equal(slot,model === 'other' ? 2 : 1);
+      res.write('data: '+JSON.stringify({model})+'\n\n');
+      if (model === 'old') await holdChat;
+      res.end('data: [DONE]\n\n');
+    },
+  });
+  const server = http.createServer(mount);
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  const base = 'http://127.0.0.1:'+server.address().port;
+  const send = (endpoint,model) => fetch(base+endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model})});
+  const chat = model => send('/v1/chat/completions',model);
+  const load = model => send(`/v1/profiles/${model}/load`,model);
+  const snapshot = async () => (await (await fetch(base+'/v1/models')).json()).data.map(v=>[v.id,v.nmsGpuSlot,v.status.value]);
+  try {
+    assert.deepEqual(await snapshot(),[['old',1,'loaded'],['target',1,'unloaded'],['large',1,'unloaded'],['other',2,'loaded']]);
+    const running = await chat('old');
+    assert.equal((await (await load('target')).json()).error.code,'model_switch_busy');
+    assert.equal((await (await chat('target')).json()).error.code,'model_switch_busy');
+    assert.match(await (await chat('other')).text(),/\[DONE\]/);
+    assert.deepEqual(transitions,[]);
+    finishChat();
+    assert.match(await running.text(),/\[DONE\]/);
+    backendBusy = true;
+    assert.equal((await (await load('target')).json()).error.code,'model_switch_busy');
+    assert.deepEqual(transitions,[]);
+    backendBusy = false;
+    assert.deepEqual(await (await load('target')).json(),{success:true});
+    assert.deepEqual(await snapshot(),[['old',1,'unloaded'],['target',1,'loaded'],['large',1,'unloaded'],['other',2,'loaded']]);
+    assert.deepEqual(await (await load('old')).json(),{success:true});
+    assert.match(await (await chat('target')).text(),/"model":"target"[\s\S]*\[DONE\]/);
+    assert.deepEqual(await snapshot(),[['old',1,'unloaded'],['target',1,'loaded'],['large',1,'unloaded'],['other',2,'loaded']]);
+    const rejected = await load('large');
+    assert.equal(rejected.status,503);
+    assert.deepEqual((await rejected.json()).error.details,
+      {requiredMiB:12620,freeMiB:12200,reserveMiB:1536,availableMiB:10664,shortageMiB:1956});
+    assert.deepEqual(transitions,[
+      ['unload','old'],['estimate','target',12200],['load','target'],
+      ['unload','target'],['estimate','old',12200],['load','old'],
+      ['unload','old'],['estimate','target',12200],['load','target'],
+      ['unload','target'],['estimate','large',12200],
+    ]);
+    assert.deepEqual(await snapshot(),[['old',1,'unloaded'],['target',1,'unloaded'],['large',1,'unloaded'],['other',2,'loaded']]);
+  } finally {
+    finishChat();
+    server.closeAllConnections();
+    await new Promise(resolve=>server.close(resolve));
+  }
+});
 
 test('keeps the configured startup profile for retry after a missing estimate', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(),'nms-memory-startup-'));

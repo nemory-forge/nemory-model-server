@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import App from "./App";
 import type { AppUpdateProgress, RuntimeProgress } from "./UpdateSettings";
 
-const backend = vi.hoisted(() => ({ invoke: vi.fn(), data: {} as Record<string, unknown>, updateListeners: new Set<() => void>() }));
+const backend = vi.hoisted(() => ({ invoke: vi.fn(), openUrl: vi.fn(), data: {} as Record<string, unknown>, updateListeners: new Set<() => void>() }));
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: backend.invoke,
   Channel: class {
@@ -11,6 +11,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   },
 }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.1.6" }));
+vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl:backend.openUrl }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (_event: string, callback: () => void) => {
     backend.updateListeners.add(callback);
@@ -21,6 +22,7 @@ const initial = () => ({http:true,https:true,routerAvailable:true,apiKeyEnabled:
 beforeEach(() => {
   localStorage.clear();
   backend.updateListeners.clear();
+  backend.openUrl.mockReset().mockResolvedValue(undefined);
   localStorage.setItem("serverRoot","D:\\AI\\Server");localStorage.setItem("modelRoot","D:\\AI\\Models");
   backend.data=initial(); backend.invoke.mockReset();
   backend.invoke.mockImplementation(async (name:string, args:Record<string,string>) => {
@@ -37,6 +39,7 @@ beforeEach(() => {
     if(name==="set_model_lifecycle") return args.settings;
     if(name==="server_activity") return [];
     if(name==="api_activity") return [];
+    if(name==="local_model_activity") return backend.data.liveModelActivity ?? null;
     if(name==="gpu_activity") return {gpuPercent:12,vramUsedMiB:8192,vramTotalMiB:16384};
     if(name==="get_launch_context") return {serverRoot:"D:\\AI\\Server",autostart:false};
     if(name==="record_install_locations"||name==="set_tray_root"||name==="save_hf_token"||name==="remove_hf_token"||name==="open_readme") return null;
@@ -46,8 +49,8 @@ beforeEach(() => {
     if(name==="model_storage") return {available:10737418240,total:107374182400};
     if(name==="prepare_model_removal") return {modelPath:"D:/model.gguf",profiles:["qwen3.8-27b-8k","qwen3.8-27b-16k"],files:["D:/model.gguf"]};
     if(name==="remove_model") return "Modell und zugehörige Profile entfernt.";
-    if(name==="download_status") return null;
-    if(name==="package_status") return null;
+    if(name==="download_status") return [];
+    if(name==="package_status") return [];
     if(name==="scan_model_files") return [{path:"D:\\AI\\Models\\new.gguf",size:400}];
     if(name==="preview_bulk_models") return {configSha256:"abc",plan:{add:[{path:"D:\\AI\\Models\\new.gguf",id:"new-8k",typeUnknown:true}],skipped:[{path:"D:\\AI\\Models\\other.gguf",reason:"Bereits als Profil vorhanden."}]}};
     if(name==="add_bulk_models") return "1 Modelle hinzugefügt";
@@ -62,7 +65,7 @@ beforeEach(() => {
     if(name==="ensure_firewall_rules") return "Firewallregeln für das private Netzwerk wurden eingerichtet.";
     if(name==="network_diagnostics") return {ips:["192.168.178.10"],rules:[{name:"test",enabled:true,direction:"Inbound",action:"Allow",profile:"Private",port:"11112",remote:["192.168.178.130"]}]};
     if(name==="access_action") {if(args.action==="enable") backend.data.apiKeyEnabled=true; if(args.action==="disable") backend.data.apiKeyEnabled=false; return "Aktion abgeschlossen";}
-    if(name==="server_action") {backend.data.http=args.action==="start";backend.data.https=args.action==="start";backend.data.routerAvailable=args.action==="start";return "Aktion abgeschlossen";}
+    if(name==="server_action") {backend.data.http=args.action!=="stop";backend.data.https=args.action!=="stop";backend.data.routerAvailable=args.action!=="stop";return "Aktion abgeschlossen";}
     if(name==="model_action") return "Aktion abgeschlossen";
     if(name==="get_profile_settings") return {context:8192,gpuLayers:"99",temperature:null,maxTokens:null,reasoning:null,flashAttention:null,projector:null};
     if(name==="set_profile_settings") return "Modelleinstellungen gespeichert";
@@ -73,6 +76,65 @@ afterEach(() => {cleanup();vi.restoreAllMocks();});
 const answerConfirmation=async(label:string)=>{await waitFor(()=>expect(document.querySelector(".confirm-modal[open]")).not.toBeNull());const dialog=document.querySelector(".confirm-modal[open]") as HTMLElement;fireEvent.click(within(dialog).getByRole("button",{name:label}));};
 
 describe("API & Zugang", () => {
+  it("edits profile management per key and saves only when confirmed",async()=>{
+    const fallback=backend.invoke.getMockImplementation()!;
+    let granted=false, advanced=false;
+    backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
+      if (name==="list_api_keys") return [
+        {id:"id1",name:"Nemory",profileManagement:granted,advancedProfileManagement:advanced},
+        {id:"id2",name:"Chat-Client",profileManagement:false},
+      ];
+      if (name==="change_api_key") {
+        if (args.action.includes("advanced")) {
+          advanced=args.action==="grant-advanced-profile-management";
+          return "Erweiterte Profilverwaltung für diesen Schlüssel erlaubt.";
+        }
+        granted=args.action==="grant-profile-management";
+        return granted?"Profilverwaltung für diesen Schlüssel erlaubt.":"Freigabe für Profilverwaltung entfernt.";
+      }
+      return fallback(name,args);
+    });
+    render(<App/>);
+    fireEvent.click(await screen.findByRole("button",{name:"API & Zugang"}));
+    const editKey=await screen.findByRole("button",{name:"Schlüssel Nemory bearbeiten"});
+    fireEvent.click(editKey);
+    let dialog=await screen.findByRole("dialog",{name:"Schlüssel bearbeiten"});
+    let toggle=within(dialog).getByRole("switch",{name:"Profilverwaltung erlauben"});
+    expect(toggle).toHaveProperty("checked",false);
+    expect(within(dialog).getByText("Erlaubt diesem Schlüssel, über HTTPS die Kontextgröße eines Modellprofils zu speichern oder beim Laden einmalig zu überschreiben.")).toBeTruthy();
+    fireEvent.click(toggle);
+    fireEvent.click(within(dialog).getByRole("button",{name:"Abbrechen"}));
+    expect(backend.invoke).not.toHaveBeenCalledWith("change_api_key",expect.anything());
+    fireEvent.click(editKey);
+    dialog=await screen.findByRole("dialog",{name:"Schlüssel bearbeiten"});
+    toggle=within(dialog).getByRole("switch",{name:"Profilverwaltung erlauben"});
+    expect(toggle).toHaveProperty("checked",false);
+    fireEvent.click(toggle);
+    fireEvent.click(within(dialog).getByRole("button",{name:"Speichern"}));
+    await waitFor(()=>expect(screen.queryByRole("dialog",{name:"Schlüssel bearbeiten"})).toBeNull());
+    expect(backend.invoke).toHaveBeenCalledWith("change_api_key",expect.objectContaining({action:"grant-profile-management",keyId:"id1"}));
+    fireEvent.click(editKey);
+    dialog=await screen.findByRole("dialog",{name:"Schlüssel bearbeiten"});
+    toggle=within(dialog).getByRole("switch",{name:"Profilverwaltung erlauben"});
+    expect(toggle).toHaveProperty("checked",true);
+    fireEvent.click(toggle);
+    fireEvent.click(within(dialog).getByRole("button",{name:"Speichern"}));
+    await waitFor(()=>expect(screen.queryByRole("dialog",{name:"Schlüssel bearbeiten"})).toBeNull());
+    expect(backend.invoke).toHaveBeenCalledWith("change_api_key",expect.objectContaining({action:"revoke-profile-management",keyId:"id1"}));
+    fireEvent.click(editKey);
+    dialog=await screen.findByRole("dialog",{name:"Schlüssel bearbeiten"});
+    const extended=within(dialog).getByRole("switch",{name:"Erweiterte Profilverwaltung erlauben"});
+    expect(extended).toHaveProperty("checked",false);
+    fireEvent.click(extended);
+    fireEvent.click(within(dialog).getByRole("button",{name:"Speichern"}));
+    await waitFor(()=>expect(screen.queryByRole("dialog",{name:"Schlüssel bearbeiten"})).toBeNull());
+    expect(backend.invoke).toHaveBeenCalledWith("change_api_key",expect.objectContaining({action:"grant-advanced-profile-management",keyId:"id1"}));
+    fireEvent.click(editKey);
+    dialog=await screen.findByRole("dialog",{name:"Schlüssel bearbeiten"});
+    expect(within(dialog).getByRole("switch",{name:"Erweiterte Profilverwaltung erlauben"})).toHaveProperty("checked",true);
+    expect(within(dialog).getByRole("switch",{name:"Profilverwaltung erlauben"})).toHaveProperty("checked",false);
+    expect(backend.invoke).not.toHaveBeenCalledWith("server_action",expect.anything());
+  });
   it("controls key mode and does not disclose the key", async () => {
     render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"API & Zugang"}));
     const enable=await screen.findByRole("button",{name:"Schlüssel aktivieren"});await waitFor(()=>expect(enable).not.toHaveProperty("disabled",true));
@@ -137,6 +199,62 @@ describe("Aktivität",()=>{
   expect(await screen.findByText(/12 % · VRAM 8.0 \/ 16.0 GiB/)).toBeTruthy();expect(await screen.findByText(/Übertragung beendet \(HTTP 200\)/)).toBeTruthy();expect(screen.getByText("Modellbearbeitung beendet")).toBeTruthy();
   fireEvent.change(screen.getByLabelText("Ereignisse filtern"),{target:{value:"api"}});expect(screen.queryByText("Modellbearbeitung beendet")).toBeNull();expect(screen.getByText(/Übertragung beendet \(HTTP 200\)/)).toBeTruthy();
  });
+
+ it("shows redacted HTTP and tool-call diagnostics in expandable request details",async()=>{
+  const existing=backend.invoke.getMockImplementation()!;
+  const requestId="36cb15f4-4612-44e4-b1ed-0c1eaa9b814f";
+  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>name==="api_activity"?[{
+    time:"2026-11-30T20:42:06.580Z",startedAt:"2026-11-30T20:42:06.012Z",endpoint:"/v1/chat/completions",
+    state:"finished",protocol:"HTTPS",status:500,upstreamStatus:500,durationMs:568,requestId,
+    errorOrigin:"upstream",errorCode:"upstream_response_parse_error",roles:["assistant","tool"],toolResults:1,
+  }]:existing(name,args));
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Aktivität"}));
+  expect(await screen.findByText(/Backend konnte die Modellausgabe nicht parsen/)).toBeTruthy();
+  fireEvent.click(screen.getByText("Anfragedetails"));
+  expect(screen.getByText(requestId)).toBeTruthy();
+  expect(screen.getByText("HTTP-Status des Backends")).toBeTruthy();
+  expect(screen.getByText("assistant → tool")).toBeTruthy();
+  expect(screen.getByText("2026-11-30T20:42:06.580Z")).toBeTruthy();
+ });
+ it("finds each request by API ID and copies it with independent HTTP and stream outcomes",async()=>{
+  const existing=backend.invoke.getMockImplementation()!;
+  const correlationId="86cdec91-7f6d-4c7a-b291-94ebbe2a7923";
+  const request = (requestId:string,status:number,streamOutcome?:string,errorCode?:string) => ({
+    time:"2026-12-01T10:56:24.393Z",endpoint:"/v1/chat/completions",state:"finished",
+    protocol:"HTTPS",status,durationMs:349,model:"fixture-model",requestId,correlationId,streamOutcome,errorCode,
+  });
+  const fixtures=[
+    request("34ed53bf-c0f3-4848-bdae-5258fafb5440",200,"completed"),
+    request("2e075590-758f-476a-bdd0-61a7ba6efc58",200,"completed"),
+    request("8d295b9b-0f65-4150-88ef-27b47e7fa247",200,"failed","upstream_response_parse_error"),
+    request("6a27beb1-57a6-48e4-b526-de63b4603d1a",500,undefined,"upstream_response_parse_error"),
+  ];
+  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
+    if(name==="api_activity")return args.requestId ? fixtures.filter(entry=>entry.requestId===args.requestId) : fixtures.slice(1,3);
+    if(name==="copy_request_id")return;
+    return existing(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Aktivität"}));
+  const search=await screen.findByRole("searchbox",{name:"Anfrage-ID suchen"});
+  for(const entry of fixtures) {
+    fireEvent.change(search,{target:{value:entry.requestId.toUpperCase()}});
+    await screen.findByText(entry.requestId);
+    expect(screen.getAllByText("Anfragedetails")).toHaveLength(1);
+    expect(screen.getByText(correlationId)).toBeTruthy();
+    expect(screen.getByText("349 ms")).toBeTruthy();
+    expect(screen.getByText(String(entry.status),{exact:true})).toBeTruthy();
+    if(entry.streamOutcome==="failed") {
+      expect(screen.getByText("Stream-Ausgang")).toBeTruthy();
+      expect(screen.getByText("Fehlgeschlagen",{exact:true})).toBeTruthy();
+    }
+    fireEvent.click(screen.getByRole("button",{name:"Anfrage-ID kopieren"}));
+    await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("copy_request_id",{requestId:entry.requestId}));
+  }
+  expect(backend.invoke).toHaveBeenCalledWith("api_activity",expect.objectContaining({requestId:fixtures[0].requestId}));
+  expect(backend.invoke).toHaveBeenCalledWith("api_activity",expect.objectContaining({requestId:fixtures[3].requestId}));
+ });
 });
 describe("Allgemeine Einstellungen",()=>{
  it("suppresses the webview context menu throughout the app without blocking keyboard shortcuts",async()=>{
@@ -188,7 +306,7 @@ describe("Allgemeine Einstellungen",()=>{
     expect(screen.getByLabelText("Modellordner (in Einstellungen ändern)")).toHaveProperty("value",root);
     expect(await screen.findByText(root+"\\"+file)).toBeTruthy();
     expect(screen.queryByText(oldFile)).toBeNull();
-    expect(screen.getByRole("button",{name:root+"\\"+file+" zum Server hinzufügen"})).toHaveProperty("disabled",true);
+    expect(screen.getByRole("button",{name:root+"\\"+file+" zum Server hinzufügen"})).toHaveProperty("disabled",false);
   }
   view.unmount();
   render(<App/>);
@@ -247,6 +365,25 @@ describe("Modellkatalog",()=>{
   await waitFor(()=>expect(screen.getByRole("button",{name:"Modell löschen"})).not.toHaveProperty("disabled",true));fireEvent.click(screen.getByRole("button",{name:"Modell löschen"}));await answerConfirmation("Modell löschen");
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("remove_model",expect.objectContaining({id:"qwen3.8-27b-8k",expected:expect.objectContaining({profiles:["qwen3.8-27b-8k","qwen3.8-27b-16k"]})})));
  });
+ it("offers to remove the profile when its model file has already been deleted",async()=>{
+  const old=backend.invoke.getMockImplementation()!;
+  const id="qwen3.8-27b-8k";
+  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
+   if(name==="server_snapshot"){
+    const snapshot=initial();
+    return {...snapshot,profiles:[{...snapshot.profiles[0],fileMissing:true,state:"unloaded"}]};
+   }
+   if(name==="prepare_model_removal")return {modelPath:"D:/model.gguf",profiles:[id],files:[]};
+   return old(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Meine Modelle"}));
+  fireEvent.click(await screen.findByRole("button",{name:"Profil entfernen"}));
+  const dialog=await screen.findByRole("dialog",{name:"Verwaistes Profil entfernen?"});
+  expect(dialog.textContent).toContain("Nur der Profileintrag");
+  fireEvent.click(within(dialog).getByRole("button",{name:"Profil entfernen"}));
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("remove_model",expect.objectContaining({id,expected:expect.objectContaining({files:[]})})));
+ });
  it("keeps the Hugging Face token in settings for this session and sends it for model details",async()=>{
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Modellkatalog"}));
   expect(screen.queryByLabelText(/Hugging-Face-Token/)).toBeNull();
@@ -270,12 +407,12 @@ describe("Modellkatalog",()=>{
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Modellkatalog"}));fireEvent.change(screen.getByPlaceholderText(/Modelle suchen/),{target:{value:"example"}});fireEvent.click(screen.getByRole("button",{name:"Suchen"}));fireEvent.click(await screen.findByRole("button",{name:/publisher\/example-GGUF/}));
   const button=await screen.findByRole("button",{name:"Modellpaket herunterladen"});const toggle=screen.getByRole("button",{name:/Dateien und Optionen anzeigen/});expect(toggle.getAttribute("aria-expanded")).toBe("false");expect(screen.getByText(/Vision-Zusatz: mmproj-F16/)).toBeTruthy();expect(screen.queryByRole("combobox",{name:"Vision-Zusatzdatei für Download"})).toBeNull();
   fireEvent.click(toggle);expect(screen.getByRole("button",{name:/Dateien und Optionen ausblenden/}).getAttribute("aria-expanded")).toBe("true");expect(screen.getByRole("combobox",{name:"Vision-Zusatzdatei für Download"})).toHaveProperty("value","mmproj-F16.gguf");fireEvent.change(screen.getByRole("combobox",{name:"Vision-Zusatzdatei für Download"}),{target:{value:"mmproj-Q8.gguf"}});fireEvent.click(screen.getByRole("button",{name:/Dateien und Optionen ausblenden/}));expect(screen.queryByRole("combobox",{name:"Vision-Zusatzdatei für Download"})).toBeNull();expect(screen.getByText(/Vision-Zusatz: mmproj-Q8/)).toBeTruthy();fireEvent.click(button);
-  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_package_download",expect.objectContaining({repo:"publisher/example-GGUF",modelFile:"model-Q4_K_M-00001-of-00002.gguf",projectorFile:"mmproj-Q8.gguf",hfToken:null})));expect(localStorage.getItem("nmsPackagePlan")).not.toContain("hfToken");
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_package_download",expect.objectContaining({repo:"publisher/example-GGUF",modelFile:"model-Q4_K_M-00001-of-00002.gguf",projectorFile:"mmproj-Q8.gguf",hfToken:null})));await waitFor(()=>{const persisted=localStorage.getItem("nmsPackagePlan");expect(persisted).toBeTruthy();expect(persisted).not.toContain("hfToken");});
  });
  it("offers the saved package after restarting the app without storing the HF token",async()=>{
   const plan={repo:"publisher/example-GGUF",revision:"a".repeat(40),modelFile:"model-Q4_K_M.gguf",projectorFile:null,modelRoot:"D:\\AI\\Models",serverRoot:"D:\\AI\\Server"};localStorage.setItem("nmsPackagePlan",JSON.stringify(plan));
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Downloads"}));fireEvent.click(await screen.findByRole("button",{name:"Paket fortsetzen"}));
-  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_package_download",expect.objectContaining({...plan,hfToken:null})));expect(localStorage.getItem("nmsPackagePlan")).not.toContain("hfToken");
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_package_download",expect.objectContaining({...plan,hfToken:null})));await waitFor(()=>{const persisted=localStorage.getItem("nmsPackagePlan");expect(persisted).toBeTruthy();expect(persisted).not.toContain("hfToken");});
  });
  it("explains quantization and does not call a regular GGUF a proven model",async()=>{
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Modellkatalog"}));fireEvent.change(screen.getByPlaceholderText(/Modelle suchen/),{target:{value:"example"}});fireEvent.click(screen.getByRole("button",{name:"Suchen"}));fireEvent.click(await screen.findByRole("button",{name:/publisher\/example-GGUF/}));
@@ -286,12 +423,92 @@ describe("Modellkatalog",()=>{
   expect(await screen.findByRole("dialog",{name:"Modelleinstellungen"})).toBeTruthy();
   const context=await screen.findByLabelText("Kontextgröße in Token");
   expect(screen.getByLabelText("Rechenblöcke auf der GPU (GPU layers)")).toHaveProperty("value","99");
-  expect(screen.getByLabelText("Nachdenken (Reasoning)")).toBeTruthy();
+  expect(screen.queryByLabelText("Nachdenken (Reasoning)")).toBeNull();
   fireEvent.change(context,{target:{value:"4096"}});fireEvent.change(screen.getByLabelText("GPU-Nutzung"),{target:{value:"auto"}});
   expect(screen.queryByLabelText("Rechenblöcke auf der GPU (GPU layers)")).toBeNull();
   expect(screen.getByText(/Die API-ID enthält 8K/)).toBeTruthy();fireEvent.change(screen.getByLabelText("Temperatur"),{target:{value:"0.4"}});fireEvent.change(screen.getByLabelText("Maximale Antwortlänge"),{target:{value:"100"}});
   fireEvent.click(screen.getByRole("button",{name:"Speichern"}));await answerConfirmation("Abbrechen");expect(backend.invoke).not.toHaveBeenCalledWith("set_profile_settings",expect.anything());
   fireEvent.click(screen.getByRole("button",{name:"Speichern"}));await answerConfirmation("Bestätigen");await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("set_profile_settings",expect.objectContaining({id:"qwen3.8-27b-8k",expected:expect.objectContaining({context:8192,gpuLayers:"99"}),settings:expect.objectContaining({context:4096,gpuLayers:"auto",temperature:0.4,maxTokens:100})})));
+ });
+ it("offers hardware recommendations only after opting in and applies one only to the draft", async () => {
+  const previous = backend.invoke.getMockImplementation()!;
+  backend.invoke.mockImplementation(async (name:string, args:Record<string,string>) => {
+    if (name === "get_profile_settings") return {...await previous(name,args), temperature:0.4, maxTokens:1024, ramBudgetMib:4096};
+    if (name === "get_gpu_configuration") return {settings:{workers:[
+      {backend:"cuda",device:"CUDA0"},{backend:"vulkan",device:"Vulkan1"},
+    ]},devices:[],errors:[]};
+    if (name === "suggest_profile_presets") return {state:"ready", presets:(args.draft as unknown as {gpuSlot:number}).gpuSlot === 2 ? [
+      {id:"balanced",context:16384,q8:false,placement:"shared",needsRecheck:false,ramMiB:2900,vramMiB:null},
+    ] : [
+      {id:"compact",context:8192,q8:false,placement:"gpu",needsRecheck:false,ramMiB:850,vramMiB:6200},
+      {id:"long",context:131072,q8:true,placement:"automatic",needsRecheck:true,ramMiB:2600,vramMiB:6500},
+    ]};
+    return previous(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button", {name:"Meine Modelle"}));
+  fireEvent.click(await screen.findByRole("button", {name:"Einstellungen für qwen3.8-27b-8k"}));
+  const form = within(await screen.findByRole("dialog", {name:"Modelleinstellungen"}));
+  const toggle = form.getByRole("switch", {name:"Hardware-Empfehlungen"});
+  expect(toggle).toHaveProperty("checked",false);
+  expect(backend.invoke).not.toHaveBeenCalledWith("suggest_profile_presets",expect.anything());
+  fireEvent.click(toggle);
+  await form.findByRole("button", {name:"Mehr Kontext übernehmen"});
+  expect(form.getByText(/131\.072 Token/)).toBeTruthy();
+  expect(form.getByLabelText("Kontextgröße in Token")).toHaveProperty("value","8192");
+  expect(backend.invoke).not.toHaveBeenCalledWith("set_profile_settings",expect.anything());
+  expect(form.getByRole("button", {name:"Kompakt übernehmen"})).toBeTruthy();
+  expect(form.getByText("Aktuell wenig freier Speicher. Beim Laden wird erneut geprüft.")).toBeTruthy();
+  expect(backend.invoke).toHaveBeenCalledWith("suggest_profile_presets",expect.objectContaining({
+    id:"qwen3.8-27b-8k", draft:expect.objectContaining({gpuSlot:1,gpuLayers:"99",ramBudgetMib:4096}),
+  }));
+  const gpu = form.getByLabelText(/Grafikkarte für dieses Profil/);
+  fireEvent.change(gpu, {target:{value:"2"}});
+  expect(form.queryByRole("button", {name:"Mehr Kontext übernehmen"})).toBeNull();
+  await form.findByRole("button", {name:"Ausgewogen übernehmen"});
+  expect(backend.invoke).toHaveBeenCalledWith("suggest_profile_presets",expect.objectContaining({
+    draft:expect.objectContaining({gpuSlot:2}),
+  }));
+  fireEvent.change(gpu, {target:{value:"1"}});
+  const apply = await form.findByRole("button", {name:"Mehr Kontext übernehmen"});
+  fireEvent.click(apply);
+  expect(form.getByLabelText("Kontextgröße in Token")).toHaveProperty("value","131072");
+  expect(form.getByLabelText("Temperatur")).toHaveProperty("value","0.4");
+  expect(form.getByLabelText("Rechenblöcke auf der GPU (GPU layers)")).toHaveProperty("value","99");
+  expect(backend.invoke).not.toHaveBeenCalledWith("set_profile_settings",expect.anything());
+  fireEvent.click(form.getByRole("button", {name:"Speichern"}));
+  await answerConfirmation("Bestätigen");
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("set_profile_settings",expect.objectContaining({
+    id:"qwen3.8-27b-8k",
+    settings:expect.objectContaining({context:131072,cacheTypeK:"q8_0",cacheTypeV:"q8_0",flashAttention:"on",
+      gpuLayers:"99",ramBudgetMib:4096,temperature:0.4,maxTokens:1024}),
+  })));
+ });
+ it("saves runtime-dependent MoE options and independent KV types for an unloaded profile",async()=>{
+  const fallback=backend.invoke.getMockImplementation()!;
+  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
+    if(name==="get_profile_runtime_options")return {available:true,fields:["cpuMoeLayers","batchSize","speculativeType"],
+      cacheTypeK:["f16","q8_0"],cacheTypeV:["f16"],speculativeTypes:["none","draft-mtp"]};
+    if(name==="model_metadata")return {gguf:{"general.architecture":"test","test.expert_count":32}};
+    return fallback(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Meine Modelle"}));
+  fireEvent.click(await screen.findByRole("button",{name:"Einstellungen für qwen3.8-27b-8k"}));
+  const dialog=within(await screen.findByRole("dialog",{name:"Modelleinstellungen"}));
+  fireEvent.click(dialog.getByText("Erweitert"));
+  fireEvent.change(await dialog.findByLabelText("MoE-Schichten mit Experten auf der CPU"),{target:{value:"3"}});
+  expect(dialog.queryByLabelText("Dichte FFN-Schichten auf der CPU")).toBeNull();
+  fireEvent.change(dialog.getByLabelText("KV-Cache für Schlüssel (K)"),{target:{value:"q8_0"}});
+  const valueCache=dialog.getByLabelText("KV-Cache für Werte (V)");
+  expect(within(valueCache).queryByRole("option",{name:"q8_0"})).toBeNull();
+  fireEvent.change(valueCache,{target:{value:"f16"}});
+  fireEvent.change(dialog.getByLabelText("Methode für spekulatives Decoding"),{target:{value:"draft-mtp"}});
+  fireEvent.click(dialog.getByRole("button",{name:"Speichern"}));
+  await answerConfirmation("Bestätigen");
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("set_profile_settings",expect.objectContaining({
+    settings:expect.objectContaining({cacheTypeK:"q8_0",cacheTypeV:"f16",tuning:{cpuMoeLayers:3,speculativeType:"draft-mtp"}}),
+  })));
  });
  it("applies the context preset and passes optional generation and KV cache overrides", async () => {
   render(<App/>);
@@ -307,6 +524,12 @@ describe("Modellkatalog",()=>{
   fireEvent.change(form.getByLabelText("VRAM freihalten (GiB)"), {target:{value:"1.5"}});
   fireEvent.change(form.getByLabelText("RAM-Budget (GiB)"), {target:{value:"6"}});
   fireEvent.change(form.getByLabelText("Dateizugriff"), {target:{value:"mmap"}});
+  const promptCache = form.getByLabelText("Prompt-Cache im RAM");
+  expect(within(promptCache).getByRole("option",{name:"8 GiB"})).toBeTruthy();
+  fireEvent.change(promptCache,{target:{value:"custom"}});
+  fireEvent.change(form.getByLabelText("Eigene Größe (MiB)"),{target:{value:"12288"}});
+  fireEvent.click(form.getByLabelText("Cache beim Modellwechsel sichern"));
+  fireEvent.change(form.getByLabelText("Dateilimit für diesen Cache"),{target:{value:"512"}});
   fireEvent.change(form.getByLabelText("Top-P"), {target:{value:"0.88"}});
   fireEvent.change(form.getByLabelText("Wiederholungsstrafe"), {target:{value:"1.12"}});
   fireEvent.click(form.getByText("Erweitert"));
@@ -327,8 +550,31 @@ describe("Modellkatalog",()=>{
       context:16384, topP:0.88, topK:20, minP:0.03, repeatPenalty:1.12, seed:42,
       cacheTypeK:"q8_0", cacheTypeV:"q8_0", flashAttention:"auto",
       fitTargetMib:1536, ramBudgetMib:6144, loadMode:"mmap", gpuLayers:"auto",
+      promptCacheMib:12288, savePromptCache:true, promptCacheDiskMib:512,
     }),
   })));
+ });
+
+ it("confirms profile and global cache removal separately",async()=>{
+  const previous=backend.invoke.getMockImplementation()!;
+  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
+   if(name==="prompt_cache_action")return {limitMiB:5120,totalBytes:1024**2,profileCount:1,
+      profiles:[{id:"qwen3.8-27b-8k",bytes:1024**2,path:"Z:/Models/.nms-prompt-cache/qwen3.8-27b-8k"}]};
+   return previous(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Meine Modelle"}));
+  const clearAll=await screen.findByRole("button",{name:"Alle Caches löschen"});
+  fireEvent.click(screen.getByRole("button",{name:"Cache löschen"}));
+  await answerConfirmation("Löschen");
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("prompt_cache_action",expect.objectContaining({action:"clear",id:"qwen3.8-27b-8k"})));
+  fireEvent.click(clearAll);
+  await answerConfirmation("Löschen");
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("prompt_cache_action",expect.objectContaining({action:"clear",id:null})));
+  fireEvent.click(screen.getByRole("button",{name:"Einstellungen"}));
+  fireEvent.change(await screen.findByLabelText("Gesamtlimit für Cache-Dateien"),{target:{value:"10240"}});
+  fireEvent.click(screen.getByRole("button",{name:"Cache-Gesamtlimit speichern"}));
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("prompt_cache_action",expect.objectContaining({action:"limit",limitMib:10240})));
  });
 
  it("resets only the draft, preserves a projector, and can cancel without saving",async()=>{
@@ -337,9 +583,32 @@ describe("Modellkatalog",()=>{
   fireEvent.click(screen.getByRole("button",{name:/Auf Modell-\/Serverstandard setzen/}));expect(screen.getByLabelText("Kontextgröße in Token")).toHaveProperty("value","0");expect(screen.getByLabelText("Temperatur")).toHaveProperty("value","");expect(screen.getByLabelText("Vision-Zusatzdatei")).toHaveProperty("value","D:/AI/Models/mmproj.gguf");
   fireEvent.click(screen.getByRole("button",{name:"Abbrechen"}));expect(screen.queryByRole("dialog",{name:"Modelleinstellungen"})).toBeNull();expect(backend.invoke).not.toHaveBeenCalledWith("set_profile_settings",expect.anything());
  });
- it("keeps forced reasoning modes unavailable and closes the modal with Escape",async()=>{
+ it("hides unconfirmed Reasoning and closes the modal with Escape",async()=>{
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Meine Modelle"}));fireEvent.click(await screen.findByRole("button",{name:"Einstellungen für qwen3.8-27b-8k"}));const dialog=await screen.findByRole("dialog",{name:"Modelleinstellungen"});
-  expect(screen.getByRole("option",{name:/Aus – derzeit nicht als Vorgabe verfügbar/})).toHaveProperty("disabled",true);fireEvent(dialog,new Event("cancel",{cancelable:true}));expect(screen.queryByRole("dialog",{name:"Modelleinstellungen"})).toBeNull();expect(backend.invoke).not.toHaveBeenCalledWith("set_profile_settings",expect.anything());
+  expect(screen.queryByLabelText("Nachdenken (Reasoning)",{selector:"select"})).toBeNull();
+  fireEvent(dialog,new Event("cancel",{cancelable:true}));expect(screen.queryByRole("dialog",{name:"Modelleinstellungen"})).toBeNull();expect(backend.invoke).not.toHaveBeenCalledWith("set_profile_settings",expect.anything());
+ });
+ it("displays and saves only the current profile's confirmed Reasoning levels",async()=>{
+  const previous=backend.invoke.getMockImplementation()!;
+  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
+   if(name==="server_snapshot"){
+    const snapshot=initial();
+    return {...snapshot,profiles:snapshot.profiles.map((profile,index)=>index?profile:{...profile,confirmedCapabilities:{
+      reasoning:{parameter:"reasoning_effort",options:["none","low","medium","xhigh"],default:"xhigh"},
+    }})};
+   }
+   return previous(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Meine Modelle"}));
+  expect(await screen.findByText("Aus, Niedrig, Mittel, Sehr hoch · Standard: Sehr hoch")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button",{name:"Einstellungen für qwen3.8-27b-8k"}));
+  const select=await screen.findByLabelText("Nachdenken (Reasoning)",{selector:"select"});
+  expect(within(select).getAllByRole("option").map(option=>option.textContent)).toEqual(["Automatisch","Aus","Niedrig","Mittel","Sehr hoch"]);
+  fireEvent.change(select,{target:{value:'"low"'}});
+  fireEvent.click(screen.getByRole("button",{name:"Speichern"}));
+  await answerConfirmation("Bestätigen");
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("set_profile_settings",expect.objectContaining({settings:expect.objectContaining({reasoningDefault:"low"})})));
  });
  it("keeps the newest selected model when detail requests finish out of order",async()=>{
   const previous=backend.invoke.getMockImplementation()!;const replies:Record<string,(v:unknown)=>void>={};
@@ -357,6 +626,41 @@ describe("Modellkatalog",()=>{
   const previous=backend.invoke.getMockImplementation()!;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>name==="model_metadata"?{gguf:{"general.name":"Qwen Beispiel","general.architecture":"qwen","general.base_model.0.organization":"Qwen","general.size_label":"27B","qwen.context_length":32768},source:null}:previous(name,args));
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Meine Modelle"}));expect(await screen.findByText("Qwen Beispiel")).toBeTruthy();expect(screen.getByText("Qwen")).toBeTruthy();expect(screen.getByText(/27B · GGUF-Größenangabe/)).toBeTruthy();expect(screen.getByRole("region",{name:/Meine Modelle – scrollbar/})).toBeTruthy();
  });
+ it("shows a spinner while reading local capability metadata and settles when the read fails", async () => {
+  const previous = backend.invoke.getMockImplementation()!;
+  let rejectMetadata: (error: Error) => void = () => {};
+  backend.invoke.mockImplementation(async (name, args) => name === "model_metadata"
+    ? new Promise((_, reject) => {rejectMetadata = reject;}) : previous(name, args));
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Meine Modelle"}));
+  const detail = await screen.findByRole("region",{name:/Meine Modelldetails/});
+  expect(detail.querySelector('[role="status"]')?.textContent).toBe("Wird geprüft …");
+  expect(detail.querySelector('.badge-progress svg')).toBeTruthy();
+  expect(screen.queryByText("Tool-Aufrufe: Unbekannt")).toBeNull();
+  rejectMetadata(new Error("Datei nicht lesbar"));
+  expect(await within(detail).findByText("JSON-Schema: Laufzeitabhängig")).toBeTruthy();
+  expect(within(detail).queryByText(/Weitere Fähigkeiten ohne Angaben/)).toBeNull();
+  expect(within(detail).queryByText("Tool-Aufrufe: Unbekannt")).toBeNull();
+  expect(detail.querySelector('.badge-progress')).toBeNull();
+ });
+ it("shows Hugging Face badges for a downloaded model without visiting the catalog", async () => {
+  const previous=backend.invoke.getMockImplementation()!;
+  const repo="test/local-model";
+  const revision="a".repeat(40);
+  backend.invoke.mockImplementation(async (name,args)=>{
+    if(name==="model_metadata")return {gguf:{},template:{reasoning:true},source:{repo,revision,pipeline:null,tags:[]}};
+    if(name==="hub_capability_cards")return [{readme:"Supports tool calling.\nReasoning: Supported."}];
+    return previous(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Meine Modelle"}));
+  const detail=screen.getByRole("region",{name:/Meine Modelldetails/});
+  expect((await within(detail).findByText("Tool-Aufrufe: Unterstützt")).title).toContain("Hugging-Face-Modellkarte");
+  expect(within(detail).queryByText(/Reasoning:/)).toBeNull();
+  expect(within(detail).queryByText("Audio-Ausgabe: Unbekannt")).toBeNull();
+  expect(within(detail).queryByText(/Weitere Fähigkeiten ohne Angaben/)).toBeNull();
+  expect(backend.invoke).toHaveBeenCalledWith("hub_capability_cards",{models:[{repo,revision}]});
+ });
  it("passes the selected Hub task filter to search",async()=>{
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Modellkatalog"}));
   fireEvent.change(screen.getByPlaceholderText(/Modelle suchen/),{target:{value:"qwen"}});
@@ -369,6 +673,84 @@ describe("Modellkatalog",()=>{
   const more=await screen.findByRole("button",{name:"Mehr laden"});fireEvent.change(screen.getByPlaceholderText(/Modelle suchen/),{target:{value:"other"}});fireEvent.click(more);
   expect(await screen.findByRole("button",{name:/publisher\/two/})).toBeTruthy();expect(screen.getAllByRole("button",{name:/publisher\/one/})).toHaveLength(1);expect(screen.queryByRole("button",{name:"Mehr laden"})).toBeNull();
   expect(backend.invoke).toHaveBeenCalledWith("search_huggingface",{query:"qwen",task:null,author:null,sort:"downloads",cursor:"next-page"});
+ });
+ it("combines the catalog filters using revision-specific model cards on each loaded page", async () => {
+  const previous = backend.invoke.getMockImplementation()!;
+  const sha = "1".repeat(40);
+  const first = ["supported", "unsupported", "unknown"].map(name => ({id:`test/${name}`,sha,baseModelRepo:name === "supported" ? "original/base" : undefined}));
+  const next = {id:"test/next",sha};
+  const baseModel = {repo:"original/base",readme:"Supports tool calling.\nThinking mode is enabled by default and can be turned off.\nVision: Yes.",tags:[]};
+  let finishSearch: (page: unknown) => void = () => {};
+  backend.invoke.mockImplementation(async (name, args) => {
+   if (name === "search_huggingface") return args.cursor ? {models:[next],nextCursor:null} : new Promise(resolve => {finishSearch=resolve;});
+   if (name === "hub_capability_cards") return args.models.map(({repo}: {repo:string}) => ({
+    "test/supported":{readme:null,baseModel},
+    "test/unsupported":{readme:"This model does not support tool calling."},
+    "test/next":{readme:"Supports tool calling.\nReasoning: Not supported."},
+   }[repo] ?? null));
+   if (name === "hub_details") return {id:args.repo,revision:sha,pipeline:"text-generation",readme:null,baseModel,files:[]};
+   return previous(name, args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Modellkatalog"}));
+  fireEvent.click(screen.getByRole("button",{name:"Suchen"}));
+  expect(screen.getByText("Suchergebnisse werden geladen …").querySelector("svg")).toBeTruthy();
+  finishSearch({models:first,nextCursor:"next"});
+  expect(await screen.findByRole("button",{name:/test\/unknown/})).toBeTruthy();
+  expect(backend.invoke.mock.calls.some(([name]) => name === "hub_capability_cards")).toBe(false);
+  const tools=screen.getByRole("switch",{name:"Tool-Aufrufe"});
+  const reasoning=screen.getByRole("switch",{name:"Reasoning"});
+  const vision=screen.getByRole("switch",{name:"Vision"});
+  expect([tools,reasoning,vision].every(control=>!(control as HTMLInputElement).checked)).toBe(true);
+  fireEvent.click(tools);
+  expect(await screen.findByText("Tool-Aufrufe: Unterstützt · Laut Basismodell")).toBeTruthy();
+  expect(screen.queryByRole("button",{name:/test\/unknown/})).toBeNull();
+  fireEvent.click(reasoning);
+  fireEvent.click(vision);
+  expect(await screen.findByText("Reasoning: Unterstützt · Laut Basismodell")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button",{name:"Mehr laden"}));
+  await waitFor(()=>expect(screen.queryByRole("button",{name:"Mehr laden"})).toBeNull());
+  expect(screen.queryByRole("button",{name:/test\/next/})).toBeNull();
+  fireEvent.click(reasoning);
+  expect(screen.queryByRole("button",{name:/test\/next/})).toBeNull();
+  fireEvent.click(vision);
+  expect(await screen.findByRole("button",{name:/test\/next/})).toBeTruthy();
+  expect(screen.queryByText("Reasoning: Nicht unterstützt")).toBeNull();
+  fireEvent.click(tools);
+  expect(screen.getByText("Tool-Aufrufe: Nicht unterstützt")).toBeTruthy();
+  expect(screen.getByRole("button",{name:/test\/unknown/})).toBeTruthy();
+  expect(screen.queryByText("Tool-Aufrufe: Unbekannt")).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:/test\/supported/}));
+  expect(await screen.findByText("JSON-Schema: Laufzeitabhängig")).toBeTruthy();
+  expect(within(screen.getByRole("region",{name:/Modelldetails/})).getByText("Reasoning: Unterstützt · Laut Basismodell")).toBeTruthy();
+ });
+ it.each([
+  {language:"de",catalog:"Modellkatalog",search:"Suchen",details:/Modelldetails/,link:"Auf Hugging Face öffnen",tools:"Tool-Aufrufe",failure:"Hugging Face konnte im Browser nicht geöffnet werden."},
+  {language:"en",catalog:"Model Catalog",search:"Search",details:/Model details/,link:"Open on Hugging Face",tools:"Tool calls",failure:"Hugging Face could not be opened in the browser."},
+ ])("opens the selected repository in the standard browser ($language)", async ({language,catalog,search,details,link,tools,failure}) => {
+  localStorage.setItem("nmsAppLanguage",language);
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:catalog}));
+  for (const name of ["Reasoning",tools,"Vision"]) expect(screen.getByRole("switch",{name})).toBeTruthy();
+  expect(screen.queryByRole("link",{name:link})).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:search}));
+  fireEvent.click(await screen.findByRole("button",{name:/publisher\/example-GGUF/}));
+  const repository=await within(screen.getByRole("region",{name:details})).findByRole("link",{name:link});
+  expect(repository.getAttribute("href")).toBe("https://huggingface.co/publisher/example-GGUF");
+  fireEvent.click(repository);
+  expect(backend.openUrl).toHaveBeenCalledWith("https://huggingface.co/publisher/example-GGUF");
+  backend.openUrl.mockRejectedValueOnce(new Error("shell unavailable"));
+  fireEvent.click(repository);
+  expect(await screen.findByText(failure)).toBeTruthy();
+ });
+ it("opens a full repository ID directly through the search button",async()=>{
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Modellkatalog"}));
+  fireEvent.change(screen.getByPlaceholderText(/Modelle suchen/),{target:{value:"publisher/example-GGUF"}});
+  fireEvent.click(screen.getByRole("button",{name:"Suchen"}));
+  expect(await screen.findByRole("link",{name:"Auf Hugging Face öffnen"})).toBeTruthy();
+  expect(backend.invoke).toHaveBeenCalledWith("hub_details",{repo:"publisher/example-GGUF",hfToken:null});
+  expect(backend.invoke.mock.calls.some(([name])=>name==="search_huggingface")).toBe(false);
  });
  it("keeps the results and allows a retry if loading another page fails",async()=>{
   const previous=backend.invoke.getMockImplementation()!;let attempts=0;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
@@ -393,43 +775,178 @@ describe("Modellkatalog",()=>{
   const previous=backend.invoke.getMockImplementation()!;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>name==="scan_model_files"?[{path:"D:\\AI\\Models\\embed.gguf",size:100,modelTask:"feature-extraction"}]:previous(name,args));
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Meine Modelle"}));expect(await screen.findByText(/Embeddings · Hugging Face/)).toBeTruthy();expect(screen.getByRole("button",{name:/zum Server hinzufügen/i})).toHaveProperty("disabled",true);
  });
+ it.each([false,true])("keeps supplemental files out of the add-model list (main file: %s)", async hasModel => {
+  const previous = backend.invoke.getMockImplementation()!;
+  const projector = "D:\\AI\\Models\\Vision\\mmproj-F16.gguf";
+  const orphan = "D:\\AI\\Models\\Extra\\MMPROJ-Q8.gguf";
+  const primary = "D:\\AI\\Models\\Vision\\model.gguf";
+  const files = [projector, orphan, ...(hasModel ? [primary] : [])];
+  backend.invoke.mockImplementation(async (name,args) => name === "scan_model_files"
+    ? files.map(path => ({path,size:100})) : previous(name,args));
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Meine Modelle"}));
+  const addButton = hasModel ? await screen.findByRole("button",{name:`${primary} zum Server hinzufügen`}) : null;
+  if (!addButton) expect(await screen.findByText("Keine weiteren GGUF-Dateien gefunden.")).toBeTruthy();
+  for (const file of [projector, orphan]) expect(screen.queryByText(file)).toBeNull();
+  if (addButton) {
+    fireEvent.click(addButton);
+    const picker = screen.getByRole("combobox",{name:"Vision-Zusatzdatei (optional)"});
+    expect(within(picker).getByRole("option",{name:projector})).toBeTruthy();
+    expect(picker).toHaveProperty("value","");
+  }
+ });
  it("shows sourced model details and starts a selected verified download",async()=>{
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Modellkatalog"}));
   fireEvent.change(screen.getByPlaceholderText(/Modelle suchen/),{target:{value:"example"}});fireEvent.click(screen.getByRole("button",{name:"Suchen"}));
   fireEvent.click(await screen.findByRole("button",{name:/publisher\/example-GGUF/}));
-  expect(await screen.findByText("apache-2.0")).toBeTruthy();expect(screen.getByText(/Tool-Aufrufe: Unbekannt/)).toBeTruthy();
+  expect(await screen.findByText("apache-2.0")).toBeTruthy();
+  expect(screen.queryByText(/Weitere Fähigkeiten ohne Angaben/)).toBeNull();
+  expect(screen.queryByText("Tool-Aufrufe: Unbekannt")).toBeNull();
+  expect(screen.queryByText("Server-Kompatibilität ungeprüft")).toBeNull();
   fireEvent.click(screen.getByRole("button",{name:"Download"}));
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_download",expect.objectContaining({repo:"publisher/example-GGUF",file:"model-Q4_K_M.gguf",modelRoot:"D:\\AI\\Models",serverRoot:"D:\\AI\\Server"})));
  });
+ it("shows capability hints in search and omits unverified Reasoning in the details",async()=>{
+  const previous=backend.invoke.getMockImplementation()!;
+  const repo="test/multimodal";
+  const hubTemplate={vision:true,tools:true,reasoning:true};
+  backend.invoke.mockImplementation(async(name,args)=>{
+    if(name==="search_huggingface")return {models:[{id:repo,sha:"a".repeat(40),hubTemplate}],nextCursor:null};
+    if(name==="hub_details")return {id:repo,revision:"a".repeat(40),pipeline:null,tags:[],hubTemplate,
+      readme:"| JSON schema | Supported |\n### ASR (audio → text)\n### TTS (text → audio)",files:[]};
+    return previous(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Modellkatalog"}));
+  fireEvent.click(screen.getByRole("button",{name:"Suchen"}));
+  const result=await screen.findByRole("button",{name:/test\/multimodal/});
+  expect(within(result).queryByText(/Reasoning:/)).toBeNull();
+  fireEvent.click(result);
+  const detail=screen.getByRole("region",{name:/Modelldetails/});
+  for(const name of ["Bildeingabe (Vision)","Tool-Aufrufe","JSON-Schema","Audio-Eingabe","Audio-Ausgabe"]){
+    expect(await within(detail).findByText(text=>text.startsWith(name+": Unterstützt"))).toBeTruthy();
+  }
+ });
+ it("shows a sourced base-model type and hides unknown catalog capabilities", async () => {
+  const previous = backend.invoke.getMockImplementation()!;
+  const repo = "publisher/gguf";
+  backend.invoke.mockImplementation(async (name,args) => {
+   if (name === "search_huggingface") return {models:[{id:repo}],nextCursor:null};
+   if (name === "hub_details") return {id:repo,revision:"a".repeat(40),pipeline:null,tags:[],readme:null,files:[],
+    baseModel:{repo:"original/base",pipeline:"text-generation",readme:"Supports tool calling.",tags:[]}};
+   return previous(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Modellkatalog"}));
+  fireEvent.click(screen.getByRole("button",{name:"Suchen"}));
+  fireEvent.click(await screen.findByRole("button",{name:/publisher\/gguf/}));
+  const detail = screen.getByRole("region",{name:/Modelldetails/});
+  expect(await within(detail).findByText("Textgenerierung / LLM · Laut Basismodell")).toBeTruthy();
+  expect(within(detail).getByText("Tool-Aufrufe: Unterstützt · Laut Basismodell")).toBeTruthy();
+  expect(within(detail).queryByText(/Weitere Fähigkeiten ohne Angaben/)).toBeNull();
+  expect(within(detail).queryByText("Reasoning: Unbekannt")).toBeNull();
+  expect(within(detail).getByText("JSON-Schema: Laufzeitabhängig")).toBeTruthy();
+  expect(within(detail).queryByText("Unbekannt")).toBeNull();
+ });
  it("shows automatic registration without asking for profile fields",async()=>{
   const previous=backend.invoke.getMockImplementation()!;
-  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{if(name==="download_status")return {id:"r/f",repo:"a/b",file:"model.gguf",status:"complete",downloaded:100,total:100,message:"SHA-256 geprüft. Modell automatisch hinzugefügt: model-8k",target:"D:/AI/Models/a/b/model.gguf"};return previous(name,args)});
+  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{if(name==="download_status")return [{id:"r/f",repo:"a/b",file:"model.gguf",status:"complete",downloaded:100,total:100,message:"SHA-256 geprüft. Modell automatisch hinzugefügt: model-8k",target:"D:/AI/Models/a/b/model.gguf"}];return previous(name,args)});
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Downloads"}));
   expect(await screen.findByText(/Modell automatisch hinzugefügt/)).toBeTruthy();expect(screen.queryByLabelText("API-Profil-ID")).toBeNull();expect(screen.queryByRole("button",{name:/Profil anlegen/})).toBeNull();
+ });
+ it.each([
+  {packageDownload:false,status:"downloading",showsSpeed:true},
+  {packageDownload:true,status:"downloading",showsSpeed:true},
+  {packageDownload:true,status:"verifying",showsSpeed:false},
+  {packageDownload:false,status:"paused",showsSpeed:false},
+ ])("shows throughput next to transferred size for $status (package: $packageDownload)",async({packageDownload,status,showsSpeed})=>{
+  const previous=backend.invoke.getMockImplementation()!;
+  const repo="a/b", file="model.gguf";
+  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
+   if(name==="download_status")return [{id:"file-1",packageFile:packageDownload,repo,file,status,downloaded:1024**3,total:2*1024**3,
+    bytesPerSecond:2.5*1024**2,message:"",target:"D:/AI/Models/a/b/model.gguf"}];
+   if(name==="package_status"&&packageDownload)return [{id:"package-1",repo,modelRoot:"D:/AI/Models",modelFile:file,status,currentFile:file,transferId:"file-1",completed:0,total:1,message:""}];
+   return previous(name,args);
+  });
+  render(<App/>);
+  await screen.findByRole("button",{name:"Übersicht"});
+  fireEvent.click(screen.getByRole("button",{name:"Downloads"}));
+  const progress=await screen.findByText(/1\.00 GiB \/ 2\.00 GiB/);
+  if(showsSpeed)expect(progress.textContent).toContain("2,5 MiB/s");
+  else expect(progress.textContent).not.toContain("MiB/s");
+ });
+ it("shows both package transfers and pauses only the selected package",async()=>{
+  const previous=backend.invoke.getMockImplementation()!;
+  const entries=["a","b"].map((id,index)=>({
+    id,repo:"test/"+id,modelRoot:"D:/AI/Models",modelFile:"same.gguf",currentFile:"same.gguf",
+    transferId:"file-"+id,status:"downloading",completed:0,total:1,message:"",
+    bytes:(index+1)*1024**3,
+  }));
+  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
+    if(name==="package_status")return entries;
+    if(name==="download_status")return entries.map(job=>({id:job.transferId,repo:job.repo,file:job.modelFile,
+      status:job.status,packageFile:true,downloaded:job.bytes,total:4*1024**3}));
+    if(name==="pause_package")return null;
+    return previous(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Downloads"}));
+  expect(await screen.findByText("1.00 GiB / 4.00 GiB")).toBeTruthy();
+  expect(screen.getByText("2.00 GiB / 4.00 GiB")).toBeTruthy();
+  const second=screen.getByRole("heading",{name:"test/b"}).closest(".access-card") as HTMLElement;
+  fireEvent.click(within(second).getByRole("button",{name:"Paket pausieren"}));
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("pause_package",{id:"b",cancel:false}));
+  expect(backend.invoke).not.toHaveBeenCalledWith("pause_package",{id:"a",cancel:false});
+ });
+ it("shows saved profiles and allows editing with the server stopped",async()=>{
+  const snapshot=initial();
+  backend.data={...snapshot,http:false,https:false,routerAvailable:false,apiAvailable:false,
+    profiles:snapshot.profiles.map(profile=>({...profile,state:"unloaded",loadedContext:null}))};
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Meine Modelle"}));
+  expect(await screen.findByText("Gespeicherte Profile und lokale GGUF-Dateien.")).toBeTruthy();
+  expect(await screen.findByRole("button",{name:"Laden"})).toHaveProperty("disabled",true);
+  fireEvent.click(screen.getByRole("button",{name:"Einstellungen für qwen3.8-27b-8k"}));
+  expect(await screen.findByText("Die Einstellungen werden beim nächsten Serverstart übernommen.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button",{name:"16K"}));
+  fireEvent.click(screen.getByRole("button",{name:"Speichern"}));
+  expect(await screen.findByText(/Sie gelten ab dem nächsten Serverstart/)).toBeTruthy();
+  await answerConfirmation("Bestätigen");
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("set_profile_settings",expect.objectContaining({
+    id:"qwen3.8-27b-8k",settings:expect.objectContaining({context:16384}),
+  })));
+  expect(backend.invoke).not.toHaveBeenCalledWith("server_action",expect.anything());
  });
  it("offers resuming and discarding a paused download",async()=>{
   const previous=backend.invoke.getMockImplementation()!;
   backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
-   if(name==="download_status")return {id:"r/f",repo:"a/b",file:"model.gguf",status:"paused",downloaded:10,total:100,message:"",target:"D:/AI/Models/a/b/model.gguf"};
-   if(name==="pending_downloads")return [{repo:"a/b",revision:"a".repeat(40),file:"model.gguf",downloaded:10,total:100}];
+   if(name==="download_status")return [{id:"r/f",repo:"a/b",revision:"a".repeat(40),file:"model.gguf",status:"paused",downloaded:10,total:100,message:"",target:"D:/AI/Models/a/b/model.gguf"}];
+   if(name==="pending_downloads")return [{repo:"a/b",revision:"a".repeat(40),file:"model.gguf",target:"D:/AI/Models/a/b/model.gguf",downloaded:10,total:100}];
    if(name==="discard_download")return "Verworfen";
    return previous(name,args);
   });
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Downloads"}));
   const resume=await screen.findByRole("button",{name:"Fortsetzen"});fireEvent.click(resume);
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_download",expect.objectContaining({repo:"a/b",file:"model.gguf"})));
-  fireEvent.click(screen.getByRole("button",{name:"Teildatei verwerfen"}));await answerConfirmation("Bestätigen");await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("discard_download"));
+  fireEvent.click(screen.getByRole("button",{name:"Teildatei verwerfen"}));await answerConfirmation("Bestätigen");await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("discard_download",{id:"r/f"}));
  });
  it("marks an EAGLE3 auxiliary file and prevents creating a chat profile",async()=>{
   const previous=backend.invoke.getMockImplementation()!;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{if(name==="scan_model_files")return [{path:"D:\\AI\\Models\\eagle3-gpt-oss-20b-BF16.gguf",size:100}];return previous(name,args)});
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Meine Modelle"}));expect(await screen.findByText(/Vermutlich EAGLE-\/Draft-Zusatzmodell/)).toBeTruthy();expect(screen.getByRole("button",{name:/zum Server hinzufügen/i})).toHaveProperty("disabled",true);
  });
- it("does not label files as unregistered while the server profile list is unavailable",async()=>{
+ it("adds a local profile while the server is stopped",async()=>{
   backend.data={...initial(),routerAvailable:false,apiAvailable:false,profiles:[]};
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Meine Modelle"}));
-  expect(await screen.findByText(/Server starten, damit bereits vorhandene Profile geprüft werden können/)).toBeTruthy();
-  expect(await screen.findByRole("button",{name:/zum Server hinzufügen/i})).toHaveProperty("disabled",true);
+  expect(await screen.findByText(/Zum Laden hinzugefügter Modelle den Server starten/)).toBeTruthy();
+  const add=screen.getByRole("button",{name:/new\.gguf zum Server hinzufügen/i});
+  expect(add).toHaveProperty("disabled",false);
   expect(screen.queryByText(/noch keinem Profil zugeordnet/)).toBeNull();
+  fireEvent.click(add);
+  fireEvent.click(screen.getByRole("button",{name:"Modell zum Server hinzufügen"}));
+  expect(await screen.findByText(/Es ist beim nächsten Serverstart verfügbar/)).toBeTruthy();
+  await answerConfirmation("Bestätigen");
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("add_local_model",expect.objectContaining({modelFile:expect.stringMatching(/new\.gguf$/)})));
+  expect(backend.invoke).not.toHaveBeenCalledWith("server_action",expect.anything());
  }); it("previews all models once and applies only after one confirmation",async()=>{
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Meine Modelle"}));
   fireEvent.click(await screen.findByRole("button",{name:"Alle Modelle hinzufügen"}));
@@ -475,6 +992,33 @@ it("shows the server button spinner while a start is pending",async()=>{
   finish?.("Server gestartet");await waitFor(()=>expect(screen.queryByRole("button",{name:"Server startet …"})).toBeNull());
 });
 
+it.each([
+  {label:"Server stoppen",question:"Server wirklich stoppen?",pending:"Server stoppt …",action:"stop",other:"Neustart"},
+  {label:"Neustart",question:"Server wirklich neu starten?",pending:"Startet neu …",action:"restart",other:"Server stoppen"},
+])("shows a spinner only on the active button for $action",async({label,question,pending,action,other})=>{
+  const previous=backend.invoke.getMockImplementation()!;
+  let finish:((value:string)=>void)|undefined;
+  backend.invoke.mockImplementation((name:string,args:Record<string,string>)=>name==="server_action"?new Promise<string>(resolve=>{finish=resolve}):previous(name,args));
+  render(<App/>);
+  const control=await screen.findByRole("button",{name:label});
+  await waitFor(()=>expect(control).toHaveProperty("disabled",false));
+  fireEvent.click(control);
+  expect(await screen.findByRole("dialog",{name:question})).toBeTruthy();
+  await answerConfirmation("Abbrechen");
+  expect(backend.invoke).not.toHaveBeenCalledWith("server_action",expect.anything());
+  fireEvent.click(screen.getByRole("button",{name:label}));
+  await answerConfirmation(label);
+  const active=await screen.findByRole("button",{name:pending});
+  const idle=screen.getByRole("button",{name:other});
+  expect(active).toHaveProperty("disabled",true);
+  expect(active.querySelector(".button-spinner")).not.toBeNull();
+  expect(idle).toHaveProperty("disabled",true);
+  expect(idle.querySelector(".button-spinner")).toBeNull();
+  expect(backend.invoke).toHaveBeenCalledWith("server_action",expect.objectContaining({action}));
+  finish?.("Aktion abgeschlossen");
+  await waitFor(()=>expect(screen.queryByRole("button",{name:pending})).toBeNull());
+});
+
 
 it("identifies both llama.cpp builds in the server status",async()=>{
   backend.data.info={build:"b123 / b456",gpus:[
@@ -483,7 +1027,7 @@ it("identifies both llama.cpp builds in the server status",async()=>{
   ]};
   render(<App/>);
   const status=within(await screen.findByRole("region",{name:"Serverstatus"}));
-  expect(await status.findByText("Zwei GPUs aktiv")).toBeTruthy();
+  expect(await status.findByText("Je GPU ein Modell")).toBeTruthy();
   expect(status.getByText("CUDA0 · llama.cpp b123").previousSibling?.textContent).toBe("NVIDIA GeForce");
   expect(status.getByText("Vulkan1 · llama.cpp b456").previousSibling?.textContent).toBe("AMD Radeon");
 });
@@ -731,7 +1275,7 @@ it.each(["llama","cuda"] as const)("shows both runtime states and installs the s
   });
   render(<App/>);
   fireEvent.click(await screen.findByRole("button",{name:"Einstellungen"}));
-  const check=screen.getByRole("button",{name:"Auf Updates prüfen"});
+  const check=await screen.findByRole("button",{name:"Auf Updates prüfen"});
   const table=screen.getByRole("table",{name:"Laufzeit-Updates"});
   await waitFor(()=>expect(check).toHaveProperty("disabled",false));
   const summary=await screen.findByText("Laufzeit-Update verfügbar");
@@ -761,6 +1305,53 @@ it.each(["llama","cuda"] as const)("shows both runtime states and installs the s
   expect(screen.queryByText("Laufzeit-Update verfügbar")).toBeNull();
 });
 
+
+it.each([false,true])("updates all runtimes in order, even when the last update fails (%s)",async(failVulkan)=>{
+  const fallback=backend.invoke.getMockImplementation()!;
+  const vulkan={runtimeMissing:false,currentBuild:13007,latestBuild:13042,updateAvailable:true,digest:"b".repeat(64),isPrerelease:true};
+  const offer={currentBuild:13007,latestBuild:13041,updateAvailable:true,cudaUpdateAvailable:true,cudaDigest:"a".repeat(64),vulkan};
+  let finishNvidia: ()=>void;
+  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
+    if(name==="check_runtime_update")return offer;
+    if(name==="install_runtime_update")return new Promise(resolve=>{
+      finishNvidia=()=>resolve({...offer,currentBuild:offer.latestBuild,updateAvailable:false,cudaUpdateAvailable:false,vulkan:null});
+    });
+    if(name==="install_vulkan_runtime"){
+      if(failVulkan)throw new Error("Vulkan test failure");
+      return {...vulkan,currentBuild:vulkan.latestBuild,updateAvailable:false};
+    }
+    return fallback(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Einstellungen"}));
+  const bulk=await screen.findByRole("button",{name:"Alle aktualisieren"});
+  const check=screen.getByRole("button",{name:"Auf Updates prüfen"});
+  expect(bulk.previousElementSibling).toBe(check);
+  await waitFor(()=>expect(bulk).toHaveProperty("disabled",false));
+  const table=screen.getByRole("table",{name:"Laufzeit-Updates"});
+  for(const [name,version] of [["llama.cpp","b13041"],["CUDA","12.4"],["AMD (Vulkan)","b13042"]]){
+    const action=within(table).getByRole("button",{name:name+"-Update installieren"});
+    expect(within(action).getByText(version)).toBeTruthy();
+  }
+  fireEvent.click(bulk);
+  await answerConfirmation("Abbrechen");
+  expect(backend.invoke).not.toHaveBeenCalledWith("install_runtime_update",expect.anything());
+  expect(backend.invoke).not.toHaveBeenCalledWith("install_vulkan_runtime",expect.anything());
+  fireEvent.click(bulk);
+  await answerConfirmation("Installieren");
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("install_runtime_update",expect.objectContaining({
+    component:"llama",expectedBuild:offer.latestBuild,expectedCudaDigest:offer.cudaDigest
+  })));
+  expect(bulk).toHaveProperty("disabled",true);
+  expect(backend.invoke).not.toHaveBeenCalledWith("install_vulkan_runtime",expect.anything());
+  await act(async()=>finishNvidia());
+  expect(backend.invoke).toHaveBeenCalledWith("install_vulkan_runtime",expect.objectContaining({
+    expectedBuild:vulkan.latestBuild,expectedDigest:vulkan.digest
+  }));
+  expect(backend.invoke.mock.calls.filter(([name])=>name==="install_runtime_update")).toHaveLength(1);
+  expect(within(table).getAllByText("Aktuell")).toHaveLength(failVulkan?2:3);
+  expect(bulk).toHaveProperty("disabled",!failVulkan);
+});
 
 it("keeps the runtime check button unchanged while an app update check is in progress",async()=>{
   const fallback=backend.invoke.getMockImplementation()!;
@@ -979,6 +1570,28 @@ describe("language and sidebar status", () => {
     await within(sidebar).findByText(status);
     const statusLine = within(sidebar).getByRole("status");
     expect(statusLine.classList.contains(tone)).toBe(true);
-    expect(statusLine.querySelector(".side-dot")).toBeTruthy();
+    const lamp = within(statusLine).getByRole("img",{name:"Keine Modellaktivität"});
+    expect(lamp.previousElementSibling?.classList.contains("side-dot")).toBe(true);
+    expect(lamp.classList.contains("working")).toBe(false);
+  });
+
+  it("lights the sidebar lamp for live requests on other pages and turns it off again", async () => {
+    const snapshot = initial();
+    const profiles = snapshot.profiles.map(profile => ({...profile, slotBusy:false}));
+    backend.data = {...snapshot, profiles, info:{capabilities:{schemaVersion:1}}, liveModelActivity:true};
+    const {container} = render(<App/>);
+    const sidebar = await screen.findByRole("complementary");
+    expect(await screen.findByText("Aktiv",{selector:".activity-indicator small"})).toBeTruthy();
+    expect(container.querySelector(".activity-orb.active i")).toBeTruthy();
+    fireEvent.click(within(sidebar).getByRole("button",{name:"Downloads"}));
+    const active = await within(sidebar).findByRole("img",{name:"Modell arbeitet"});
+    expect(active.classList.contains("working")).toBe(true);
+    expect(within(sidebar).getByRole("status").textContent).toBe("Läuft");
+    backend.data.liveModelActivity = false;
+    const idle = await within(sidebar).findByRole("img",{name:"Keine Modellaktivität"});
+    expect(idle.classList.contains("working")).toBe(false);
+    fireEvent.click(within(sidebar).getByRole("button",{name:"Übersicht"}));
+    expect(screen.getByText("Bereit",{selector:".activity-indicator small"})).toBeTruthy();
+    expect(container.querySelector(".activity-orb.active")).toBeNull();
   });
 });

@@ -72,7 +72,10 @@ pub(crate) fn ensure_offline_webview2(setup: &Path, secure_parent: &Path, expect
     }))
 }
 pub(crate) fn ensure_locked_offline_webview2(package:&mut crate::self_install_embedded::LockedBundle, secure_parent:&Path, expected:&[u8;32])->Result<bool,String>{
-    ensure_with(webview2_version, || with_staged_by(secure_parent, |output|package.extract_prerequisite(expected,output), |path| {
+    ensure_with(webview2_version, || with_staged_by(secure_parent, |output|{
+        package.verify(|_, _| {})?;
+        package.extract_prerequisite(expected,output)
+    }, |path| {
         let status=crate::background_command(&path.to_string_lossy()).args(["/silent","/install"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map_err(|_|"Die mitgelieferte WebView2-Laufzeit konnte nicht gestartet werden.")?;
         match status.code(){Some(0)|Some(3010)=>Ok(()),Some(code)=>Err(format!("Die WebView2-Einrichtung ist fehlgeschlagen (Code {code}).")),None=>Err("Die WebView2-Einrichtung wurde unerwartet beendet.".into())}
     }))

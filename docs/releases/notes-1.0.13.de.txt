@@ -1,0 +1,2 @@
+Reasoning-Optionen aus der GGUF-Chatvorlage erscheinen jetzt schon bei entladenen Profilen in „Meine Modelle“ und in der API.
+Die Quelle der Angaben ist sichtbar. Fehlen eindeutige Metadaten, kann NMS beim regulären Laden automatisch einen praktischen Nachweis speichern.

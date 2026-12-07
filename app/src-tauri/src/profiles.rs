@@ -1,15 +1,20 @@
-use crate::{hub,launcher,server_snapshot,OperationGuard};
-use std::{fs,io::Write,path::Path,time::{SystemTime,UNIX_EPOCH,Duration}};
+use crate::{hub,server_snapshot,OperationGuard};
+use std::{fs,path::Path,time::Duration};
+#[cfg(test)]
+use std::time::{SystemTime,UNIX_EPOCH};
 use serde::{Deserialize,Serialize};
 #[derive(Clone,Serialize,Deserialize,PartialEq,Debug,Default)]
 #[serde(rename_all="camelCase")]
 pub struct ProfileSettings {
     context: u32,
     gpu_layers: String,
-    gpu_slot: Option<u8>,
+    gpu_slot: Option<u32>,
+    #[serde(default)]
+    gpu_split: Option<std::collections::BTreeMap<u32,u32>>,
     temperature: Option<f64>,
     max_tokens: Option<i32>,
     reasoning: Option<String>,
+    reasoning_default: Option<serde_json::Value>,
     flash_attention: Option<String>,
     pub(crate) projector: Option<String>,
     top_p: Option<f64>,
@@ -19,9 +24,14 @@ pub struct ProfileSettings {
     seed: Option<i32>,
     cache_type_k: Option<String>,
     cache_type_v: Option<String>,
+    prompt_cache_mib: Option<i32>,
+    save_prompt_cache: Option<bool>,
+    prompt_cache_disk_mib: Option<u32>,
     fit_target_mib: Option<u32>,
     pub(crate) ram_budget_mib: Option<u32>,
     load_mode: Option<String>,
+    #[serde(default)]
+    pub(crate) tuning: crate::runtime_profile::Tuning,
 }
 
 fn read_optional<T: std::str::FromStr>(value: Option<String>, error: &str) -> Result<Option<T>, String> {
@@ -29,8 +39,12 @@ fn read_optional<T: std::str::FromStr>(value: Option<String>, error: &str) -> Re
 }
 
 fn validate_optional_settings(s: &ProfileSettings, actual: &ProfileSettings) -> Result<(), String> {
-    if s.gpu_slot.is_some_and(|slot| !matches!(slot, 1 | 2)) {
-        return Err("Wähle GPU 1 oder GPU 2.".into());
+    if s.gpu_slot==Some(0) {
+        return Err("Ungültige GPU-Zuordnung im Modellprofil.".into());
+    }
+    if s.gpu_split.as_ref().is_some_and(|split| !(2..=crate::gpu_runtime::MAX_GPUS).contains(&split.len()) ||
+        split.iter().any(|(slot,weight)|*slot==0 || !(1..=1000).contains(weight))) {
+        return Err("Die GPU-Aufteilung ist ungültig.".into());
     }
     if s.fit_target_mib != actual.fit_target_mib && s.fit_target_mib.is_some_and(|v| v > 1_048_576) {
         return Err("Die VRAM-Reserve muss zwischen 0 und 1024 GiB liegen.".into());
@@ -41,8 +55,11 @@ fn validate_optional_settings(s: &ProfileSettings, actual: &ProfileSettings) -> 
     if s.ram_budget_mib.is_some_and(|v| !(128..=1_048_576).contains(&v)) {
         return Err("Das RAM-Budget muss zwischen 0,125 und 1024 GiB liegen.".into());
     }
-    if s.load_mode != actual.load_mode && !matches!(s.load_mode.as_deref(), None | Some("mmap")) {
-        return Err("Wähle für den Dateizugriff Automatisch oder mmap.".into());
+    if s.prompt_cache_mib.is_some_and(|value| value < -1) || s.prompt_cache_disk_mib == Some(0) {
+        return Err("Die Cache-Größe ist ungültig.".into());
+    }
+    if s.load_mode != actual.load_mode && s.load_mode.as_deref().is_some_and(|mode| !crate::runtime_profile::LOAD_MODES.contains(&mode)) {
+        return Err("Ungültige Einstellung für den Dateizugriff.".into());
     }
     if s.top_p.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
         return Err("Top-P muss zwischen 0 und 1 liegen.".into());
@@ -63,48 +80,59 @@ fn validate_optional_settings(s: &ProfileSettings, actual: &ProfileSettings) -> 
         (&s.cache_type_k, &actual.cache_type_k),
         (&s.cache_type_v, &actual.cache_type_v),
     ] {
-        if desired != previous && !matches!(desired.as_deref(), None | Some("q8_0")) {
-            return Err("Wähle für den Kontextspeicher Standard oder Q8.".into());
+        if desired != previous && desired.as_deref().is_some_and(|kind| !crate::runtime_profile::CACHE_TYPES.contains(&kind)) {
+            return Err("Ungültiger Typ für den Kontextspeicher.".into());
         }
     }
     if (s.cache_type_k != actual.cache_type_k || s.cache_type_v != actual.cache_type_v ||
         s.flash_attention != actual.flash_attention) &&
-        s.cache_type_v.as_deref() == Some("q8_0") && s.flash_attention.as_deref() == Some("off") {
-        return Err("Der Q8-Kontextspeicher benötigt Flash Attention. Wähle Automatisch oder An.".into());
+        s.cache_type_v.as_deref().is_some_and(|kind| !matches!(kind, "f32" | "f16" | "bf16")) &&
+        s.flash_attention.as_deref() == Some("off") {
+        return Err("Quantisierter V-Kontextspeicher benötigt Flash Attention.".into());
+    }
+    if s.tuning != actual.tuning || s.load_mode != actual.load_mode {
+        crate::runtime_profile::validate(&s.tuning, s.load_mode.as_deref())?;
     }
     Ok(())
-}
-
-fn optional_float_matches(value: &serde_json::Value, expected: Option<f64>) -> bool {
-    expected.is_none_or(|expected| value.as_str().and_then(|s| s.parse::<f64>().ok())
-        .is_some_and(|actual| (actual - expected).abs() < 1e-6))
-}
-
-fn optional_integer_matches(value: &serde_json::Value, expected: Option<i32>) -> bool {
-    expected.is_none_or(|expected| value.as_str().and_then(|s| s.parse::<i32>().ok()) == Some(expected))
 }
 
 fn valid_profile_id(id:&str)->bool {id.len()>=3&&id.len()<=96&&id.chars().all(|c|c.is_ascii_alphanumeric()||"-_ .".contains(c))&&!id.contains(' ')&&id.chars().next().is_some_and(|c|c.is_ascii_alphanumeric())}
 fn valid_gpu(value:&str)->bool {value=="auto"||value=="all"||value.parse::<u32>().is_ok_and(|n|n<=999)}
 fn validate_reasoning_change(actual:Option<&str>,desired:Option<&str>)->Result<(),String>{if desired!=actual&&matches!(desired,Some("on"|"off")){return Err("Reasoning fest An/Aus kann Nemorys Anfrageeinstellung blockieren. Bitte Modell-/Serverstandard oder Automatisch wählen.".into())}Ok(())}
+#[derive(serde::Deserialize)]
+struct ContextSettings { minimum: u32, maximum: u32 }
+
+fn context_settings() -> &'static ContextSettings {
+    static SETTINGS: std::sync::OnceLock<ContextSettings> = std::sync::OnceLock::new();
+    SETTINGS.get_or_init(|| serde_json::from_str(include_str!("../../network/context-settings.json"))
+        .expect("Bundled context settings"))
+}
+
 fn edit_settings(text:&str,id:&str,change:Option<&ProfileSettings>)->Result<(ProfileSettings,String),String>{
  if !valid_profile_id(id){return Err("Ungültige Modell-ID.".into())}
  if let Some(s)=change {
-  if s.context!=0&&!(512..=1048576).contains(&s.context){return Err("Kontextgröße: 0 (Modellstandard) oder 512 bis 1048576.".into())}
+  let limits = context_settings();
+  if s.context!=0&&!(limits.minimum..=limits.maximum).contains(&s.context){return Err(format!("Kontextgröße: 0 (Modellstandard) oder {} bis {}.",limits.minimum,limits.maximum))}
   if !valid_gpu(&s.gpu_layers){return Err("GPU-Schichten: 0 bis 999, auto oder all verwenden.".into())}
   if s.temperature.is_some_and(|v|!v.is_finite()||!(0.0..=5.0).contains(&v)){return Err("Temperatur muss zwischen 0 und 5 liegen.".into())}
   if s.max_tokens.is_some_and(|v|!(-1..=1048576).contains(&v)){return Err("Antwortlimit: -1 bis 1048576 Token.".into())}
   if s.reasoning.as_deref().is_some_and(|v|!matches!(v,"auto"|"on"|"off")){return Err("Ungültiger Reasoning-Standard.".into())}
+  if s.reasoning_default.as_ref().is_some_and(|v| !v.is_boolean() && !v.as_str().is_some_and(|s|
+      matches!(s,"none"|"off"|"on"|"minimal"|"low"|"medium"|"high"|"xhigh"|"auto"))) {
+      return Err("Ungültiger Reasoning-Standard.".into());
+  }
   if s.flash_attention.as_deref().is_some_and(|v|!matches!(v,"auto"|"on"|"off")){return Err("Ungültige Flash-Attention-Einstellung.".into())}
   if s.projector.as_deref().is_some_and(|v|v.is_empty()||v.contains(['\r','\n','#',';'])){return Err("Ungültiger Pfad zur Vision-Zusatzdatei.".into())}
  }
+ let tuning_fields=crate::runtime_profile::fields();
  let names = ["ctx-size", "n-gpu-layers", "temp", "n-predict", "reasoning", "flash-attn", "mmproj",
               "top-p", "top-k", "min-p", "repeat-penalty", "seed", "cache-type-k", "cache-type-v",
-              "fit", "fit-target", "load-mode", "# nms-ram-budget-mib", "# nms-gpu-slot"];
+              "fit", "fit-target", "load-mode", "cache-ram", "# nms-ram-budget-mib", "# nms-gpu-slot",
+              "# nms-save-prompt-cache", "# nms-prompt-cache-limit-mib", "# nms-reasoning-default", "# nms-gpu-split"];
  let mut values=std::collections::HashMap::<String,(usize,String)>::new();let mut lines:Vec<String>=text.split_inclusive('\n').map(str::to_owned).collect();
  let mut found=0;let mut inside=false;let mut end=lines.len();
  for (index,raw) in lines.iter().enumerate(){let trimmed=raw.trim();if let Some(section)=trimmed.strip_prefix('[').and_then(|v|v.strip_suffix(']')) {if inside{end=index;}inside=section.eq_ignore_ascii_case(id);if inside{found+=1;end=lines.len();}continue}
-  if !inside || (trimmed.starts_with(['#',';']) && !trimmed.starts_with("# nms-ram-budget-mib") && !trimmed.starts_with("# nms-gpu-slot")) {continue}if let Some((key,val))=trimmed.split_once('='){let key=key.trim().to_ascii_lowercase();let key=match key.as_str(){"temperature"=>"temp".to_owned(),"predict"=>"n-predict".to_owned(),"gpu-layers"=>"n-gpu-layers".to_owned(),_=>key};if names.contains(&key.as_str()) {let value=if key=="mmproj"{val.trim()}else{val.split(['#',';']).next().unwrap_or("").trim()};if values.insert(key,(index,value.to_owned())).is_some(){return Err("Profileinstellung ist mehrfach definiert.".into())}}}
+  if !inside {continue}if let Some((key,val))=trimmed.split_once('='){let key=key.trim().to_ascii_lowercase();let key=match key.as_str(){"temperature"=>"temp".to_owned(),"predict"=>"n-predict".to_owned(),"gpu-layers"=>"n-gpu-layers".to_owned(),"ple"=>"shard".to_owned(),_=>key};if names.contains(&key.as_str()) || tuning_fields.values().any(|field|field.key==key) {let value=if matches!(key.as_str(),"mmproj"|"shard"|"spec-draft-model"|"override-tensor"){val.trim()}else{val.split(['#',';']).next().unwrap_or("").trim()};if values.insert(key,(index,value.to_owned())).is_some(){return Err("Profileinstellung ist mehrfach definiert.".into())}}}
  }
  if found!=1{return Err("Modellprofil wurde nicht eindeutig in der Konfiguration gefunden.".into())}
  let get=|key:&str|values.get(key).map(|x|x.1.clone());
@@ -112,9 +140,12 @@ fn edit_settings(text:&str,id:&str,change:Option<&ProfileSettings>)->Result<(Pro
   context:get("ctx-size").ok_or("Kontextgröße im Profil nicht gesetzt.")?.parse().map_err(|_|"Kontextgröße im Profil ist ungültig.")?,
   gpu_layers:get("n-gpu-layers").ok_or("GPU-Schichten im Profil nicht gesetzt.")?,
   gpu_slot:read_optional(get("# nms-gpu-slot"), "GPU-Zuordnung im Profil ist ungültig.")?,
+  gpu_split:get("# nms-gpu-split").map(|value|serde_json::from_str(&value).map_err(|_|"Die GPU-Aufteilung ist ungültig.")).transpose()?,
   temperature:get("temp").map(|v|v.parse::<f64>().map_err(|_|"Temperatur im Profil ist ungültig.")).transpose()?,
   max_tokens:get("n-predict").map(|v|v.parse::<i32>().map_err(|_|"Antwortlimit im Profil ist ungültig.")).transpose()?,
-  reasoning:get("reasoning"),flash_attention:get("flash-attn"),projector:get("mmproj"),
+  reasoning:get("reasoning"),
+  reasoning_default:get("# nms-reasoning-default").map(|v|serde_json::from_str(&v).map_err(|_|"Ungültiger Reasoning-Standard.")).transpose()?,
+  flash_attention:get("flash-attn"),projector:get("mmproj"),
   top_p: read_optional(get("top-p"), "Top-P im Profil ist ungültig.")?,
   top_k: read_optional(get("top-k"), "Top-K im Profil ist ungültig.")?,
   min_p: read_optional(get("min-p"), "Min-P im Profil ist ungültig.")?,
@@ -122,9 +153,13 @@ fn edit_settings(text:&str,id:&str,change:Option<&ProfileSettings>)->Result<(Pro
   seed: read_optional(get("seed"), "Seed im Profil ist ungültig.")?,
   cache_type_k: get("cache-type-k"),
   cache_type_v: get("cache-type-v"),
+  prompt_cache_mib: read_optional(get("cache-ram"), "Die Cache-Größe ist ungültig.")?,
+  save_prompt_cache: read_optional(get("# nms-save-prompt-cache"), "Die Cache-Größe ist ungültig.")?,
+  prompt_cache_disk_mib: read_optional(get("# nms-prompt-cache-limit-mib"), "Die Cache-Größe ist ungültig.")?,
   fit_target_mib: get("fit-target").and_then(|v| v.parse().ok()),
   ram_budget_mib: read_optional(get("# nms-ram-budget-mib"), "RAM-Budget im Profil ist ungültig.")?,
   load_mode: get("load-mode"),
+  tuning: tuning_fields.iter().filter_map(|(name,field)|Some((name.clone(),field.decode(&get(&field.key)?)?))).collect(),
  };
  if !valid_gpu(&actual.gpu_layers){return Err("GPU-Einstellung im Profil wird hier noch nicht unterstützt.".into())}
  if let Some(s)=change {
@@ -135,6 +170,7 @@ fn edit_settings(text:&str,id:&str,change:Option<&ProfileSettings>)->Result<(Pro
       ("temp", s.temperature.map(|v| v.to_string())),
       ("n-predict", s.max_tokens.map(|v| v.to_string())),
       ("reasoning", s.reasoning.clone()),
+      ("# nms-reasoning-default", s.reasoning_default.as_ref().map(ToString::to_string)),
       ("flash-attn", s.flash_attention.clone()),
       ("mmproj", s.projector.as_ref().map(|v| v.replace('\\', "/"))),
       ("top-p", s.top_p.map(|v| v.to_string())),
@@ -155,11 +191,33 @@ fn edit_settings(text:&str,id:&str,change:Option<&ProfileSettings>)->Result<(Pro
   if s.load_mode != actual.load_mode {
       desired.push(("load-mode", s.load_mode.clone()));
   }
+  for (name, field) in tuning_fields {
+      if s.tuning.get(name) != actual.tuning.get(name) {
+          desired.push((&field.key, s.tuning.get(name).map(|value| {
+              if let Some(value) = value.as_str() {
+                  if matches!(name.as_str(), "draftModel" | "extraShard") { return value.replace('\\', "/"); }
+                  value.to_owned()
+              } else { value.to_string() }
+          })));
+      }
+  }
   if s.gpu_slot != actual.gpu_slot {
       desired.push(("# nms-gpu-slot", s.gpu_slot.map(|v| v.to_string())));
   }
+  if s.gpu_split!=actual.gpu_split {
+      desired.push(("# nms-gpu-split", s.gpu_split.as_ref().map(|value|serde_json::to_string(value)).transpose().map_err(|_|"Die GPU-Aufteilung ist ungültig.")?));
+  }
   if s.ram_budget_mib != actual.ram_budget_mib {
       desired.push(("# nms-ram-budget-mib", s.ram_budget_mib.map(|v| v.to_string())));
+  }
+  if s.prompt_cache_mib != actual.prompt_cache_mib {
+      desired.push(("cache-ram", s.prompt_cache_mib.map(|v| v.to_string())));
+  }
+  if s.save_prompt_cache != actual.save_prompt_cache {
+      desired.push(("# nms-save-prompt-cache", s.save_prompt_cache.map(|v| v.to_string())));
+  }
+  if s.prompt_cache_disk_mib != actual.prompt_cache_disk_mib {
+      desired.push(("# nms-prompt-cache-limit-mib", s.prompt_cache_disk_mib.map(|v| v.to_string())));
   }
   let newline=if text.contains("\r\n"){"\r\n"}else{"\n"};let mut additions=String::new();
   for (key,value) in desired {if let Some((idx,_))=values.get(key) {if let Some(value)=value {let original=&lines[*idx];let line=original.trim_end_matches(['\r','\n']);let ending=&original[line.len()..];let comment=if key=="mmproj"{None}else{line.split_once('=').and_then(|(_,v)|v.find(['#',';']).map(|n|v[n..].trim_end().to_owned()))};lines[*idx]=format!("{key} = {value}{}{ending}",comment.map(|v|format!(" {v}")).unwrap_or_default());}else{lines[*idx].clear()}}else if let Some(value)=value{additions.push_str(&format!("{key} = {value}{newline}"));}}
@@ -171,40 +229,86 @@ fn edit_settings(text:&str,id:&str,change:Option<&ProfileSettings>)->Result<(Pro
 pub fn get_profile_settings(server_root:String,id:String)->Result<ProfileSettings,String>{let text=fs::read_to_string(Path::new(&server_root).join("config/models.ini")).map_err(|_|"Profilkonfiguration nicht lesbar.")?;Ok(edit_settings(&text,&id,None)?.0)}
 #[tauri::command]
 pub async fn set_profile_settings(server_root:String,id:String,model_root:String,expected:ProfileSettings,settings:ProfileSettings)->Result<String,String>{
- let _guard=OperationGuard::acquire()?;ensure_idle(&server_root).await?;
+ let _guard=OperationGuard::acquire()?;
  let file=Path::new(&server_root).join("config/models.ini");let old=fs::read(&file).map_err(|_|"Profilkonfiguration nicht lesbar.")?;let text=std::str::from_utf8(&old).map_err(|_|"Profilkonfiguration ist nicht UTF-8.")?;
  let (actual,updated)=edit_settings(text,&id,Some(&settings))?;if actual!=expected{return Err("Die Einstellungen wurden zwischenzeitlich geändert. Bitte erneut öffnen.".into())}if actual==settings{return Ok("Keine Änderung erforderlich.".into())}
+ let gpu=crate::gpu_runtime::read(Path::new(&server_root))?;
+ if settings.gpu_slot != actual.gpu_slot && settings.gpu_slot.is_some_and(|slot|!gpu.active_slots().contains(&slot)) {
+     return Err("Der gewählte GPU-Platz ist nicht eingerichtet.".into());
+ }
+ if settings.gpu_split!=actual.gpu_split {
+     let selected=gpu.shared_slots();
+     if settings.gpu_split.as_ref().is_some_and(|split| split.len()!=selected.len() || selected.iter().any(|slot|!split.contains_key(slot))) {
+         return Err("Die GPU-Aufteilung passt nicht zur aktuellen Geräteauswahl.".into());
+     }
+ }
+ crate::runtime_profile::validate_files(&model_root,&settings.tuning,&actual.tuning)?;
  if settings.ram_budget_mib != actual.ram_budget_mib && settings.ram_budget_mib.is_some() {
      crate::network_control::require_memory_estimator(&server_root)?;
  }
+ if settings.save_prompt_cache == Some(true) && settings.save_prompt_cache != actual.save_prompt_cache
+     && !crate::gpu_runtime::read(Path::new(&server_root))?.managed() {
+     return Err("Die Cache-Sicherung benötigt eine verwaltete GPU-Laufzeit.".into());
+ }
  validate_reasoning_change(actual.reasoning.as_deref(),settings.reasoning.as_deref())?;
  if settings.projector!=actual.projector {if let Some(p)=&settings.projector {let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;let file=dunce::canonicalize(p).map_err(|_|"Vision-Zusatzdatei nicht lesbar.")?;if !file.starts_with(&root)||!file.is_file()||!file.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.to_ascii_lowercase().contains("mmproj")){return Err("Bitte eine mmproj-Datei innerhalb des Modellordners wählen.".into())}validate_gguf(&file.to_string_lossy())?;}}
- let stamp=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"Systemzeit ungültig.")?.as_nanos();let backup=file.with_file_name(format!("models.ini.nms-backup-{stamp}"));let staged=file.with_file_name(format!("models.ini.nms-new-{stamp}"));
- let mut b=fs::OpenOptions::new().write(true).create_new(true).open(&backup).map_err(|_|"Profilsicherung konnte nicht erstellt werden.")?;b.write_all(&old).and_then(|_|b.sync_all()).map_err(|_|"Profilsicherung konnte nicht geschrieben werden.")?;
- let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&staged).map_err(|_|"Einstellungen konnten nicht vorbereitet werden.")?;f.write_all(updated.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|"Einstellungen konnten nicht geschrieben werden.")?;drop(f);
- let root=server_root.clone();let path=file.clone();let temp=staged.clone();let saved=old.clone();
- let result=tauri::async_runtime::spawn_blocking(move||{if fs::read(&path).ok().as_deref()!=Some(saved.as_slice()){return Err("Die Profilkonfiguration wurde zwischenzeitlich geändert. Bitte erneut öffnen.".into())}launcher(&root,"stop")?;if fs::read(&path).ok().as_deref()!=Some(saved.as_slice()){let restart=launcher(&root,"start");return Err(format!("Die Profilkonfiguration wurde zwischenzeitlich geändert und nicht überschrieben. Serverneustart: {}",if restart.is_ok(){"erfolgreich"}else{"fehlgeschlagen"}))}let changed=fs::rename(&temp,&path).map_err(|_|"Einstellungen konnten nicht übernommen werden.".to_owned()).and_then(|_|launcher(&root,"start"));if let Err(e)=changed{let restore=fs::write(&path,&saved).map_err(|_|"Rückschreiben fehlgeschlagen.".to_owned()).and_then(|_|launcher(&root,"start"));return Err(format!("{e} Wiederherstellung: {}",if restore.is_ok(){"erfolgreich"}else{"fehlgeschlagen; Sicherung prüfen"}))}Ok(())}).await.map_err(|_|"Einstellungen konnten nicht übernommen werden.")?;result?;
- for _ in 0..15 {if let Ok(s)=server_snapshot(server_root.clone()).await {if s["profiles"].as_array().is_some_and(|p|p.iter().any(|v|{
-  let temp_ok = optional_float_matches(&v["configuredTemperature"], settings.temperature);
-  let tokens_ok = optional_integer_matches(&v["configuredMaxTokens"], settings.max_tokens);
-  let options = &v["configuredOptions"];
-  let sampling_ok = optional_float_matches(&options["topP"], settings.top_p)
-      && optional_float_matches(&options["minP"], settings.min_p)
-      && optional_float_matches(&options["repeatPenalty"], settings.repeat_penalty)
-      && optional_integer_matches(&options["topK"], settings.top_k)
-      && optional_integer_matches(&options["seed"], settings.seed);
-  let memory_ok = settings.fit_target_mib.is_none_or(|m| options["fitTargetMib"].as_str().and_then(|s| s.parse().ok()) == Some(m))
-      && settings.load_mode.as_deref().is_none_or(|mode| options["loadMode"].as_str() == Some(mode));
-  let cache_ok = settings.cache_type_k.as_deref().is_none_or(|s| options["cacheTypeK"].as_str() == Some(s))
-      && settings.cache_type_v.as_deref().is_none_or(|s| options["cacheTypeV"].as_str() == Some(s));
-  let reason_ok=settings.reasoning.as_deref().is_none_or(|x|v["configuredReasoning"].as_str()==Some(x));let flash_ok=settings.flash_attention.as_deref().is_none_or(|x|v["configuredFlash"].as_str()==Some(x));
-  let proj_ok=settings.projector.as_ref().is_none_or(|x|v["configuredProjector"].as_str().is_some_and(|p|p.replace('\\',"/").eq_ignore_ascii_case(&x.replace('\\',"/"))));
-  let gpu_ok = settings.gpu_slot.is_none_or(|slot| !crate::gpu_runtime::read(Path::new(&server_root)).is_ok_and(|g| g.dual()) || v["gpuSlot"].as_u64()==Some(u64::from(slot)));
-  gpu_ok&&v["id"]==id&&v["configuredContext"]==settings.context&&v["gpuLayers"]==settings.gpu_layers&&temp_ok&&tokens_ok&&reason_ok&&flash_ok&&proj_ok&&sampling_ok&&cache_ok&&memory_ok
- })){return Ok("Modelleinstellungen gespeichert. Der Server wurde neu gestartet.".into())}}tokio::time::sleep(Duration::from_secs(1)).await;}
- let root=server_root.clone();let path=file.clone();let restored=tauri::async_runtime::spawn_blocking(move||launcher(&root,"stop").and_then(|_|fs::write(&path,old).map_err(|_|"Rückschreiben fehlgeschlagen.".to_owned())).and_then(|_|launcher(&root,"start"))).await;
- Err(format!("Neue Einstellungen konnten nicht über die API bestätigt werden. Wiederherstellung: {}",if matches!(restored,Ok(Ok(()))){"erfolgreich"}else{"fehlgeschlagen; Sicherung prüfen"}))
+ let ownership=crate::ownership::check(server_root.clone()).await?;
+ if let Some(conflict)=ownership.conflict{return Err(conflict)}
+ if !ownership.router {
+     crate::bulk_planner::commit_config(&file,&old,updated.as_bytes())?;
+     return Ok("Modelleinstellungen gespeichert. Sie gelten ab dem nächsten Serverstart.".into());
+ }
+ let result=apply_local_profile_change(&server_root,&old,&updated,&[id],&[],None).await?;
+ if result.unloaded.is_empty() {
+     Ok("Modelleinstellungen gespeichert.".into())
+ } else {
+     Ok("Modelleinstellungen gespeichert. Das Profil wurde entladen und verwendet beim nächsten Laden die neuen Werte.".into())
+ }
 }
+
+#[derive(Deserialize)]
+pub(crate) struct LocalProfileResult {
+    unloaded: Vec<String>,
+    pub(crate) retained: Vec<String>,
+}
+
+pub(crate) async fn apply_local_profile_change(
+    root: &str,
+    original: &[u8],
+    updated: &str,
+    ids: &[String],
+    files: &[String],
+    model_root: Option<&str>,
+) -> Result<LocalProfileResult,String> {
+    use sha2::{Digest,Sha256};
+    let network=crate::network_control::read(root)?
+        .ok_or("Gezielte Modelländerungen benötigen den aktuellen laufenden Nemory-Gateway.")?;
+    crate::ownership::require_router(root).await?;
+    let token=fs::read_to_string(Path::new(root).join("security/local-profile-control.token"))
+        .map_err(|_|"Gezielte Modelländerungen benötigen den aktuellen laufenden Nemory-Gateway.")?;
+    let token=token.trim();
+    if token.len()!=64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Die lokale Modellverwaltung ist nicht erreichbar.".into());
+    }
+    let endpoint=format!("http://127.0.0.1:{}/nms/local/profile-files",network.internal_port);
+    let response=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(90)).build().map_err(|_|"Die lokale Modellverwaltung ist nicht erreichbar.")?
+        .post(endpoint).bearer_auth(token).json(&serde_json::json!({
+            "expected": Sha256::digest(original).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            "updated":updated,"ids":ids,"files":files,"modelRoot":model_root,
+        })).send().await.map_err(|_|"Die lokale Modelländerung konnte nicht bestätigt werden. Bitte aktualisieren.")?;
+    let status=response.status();
+    if status.as_u16()==404 {
+        return Err("Gezielte Modelländerungen benötigen den aktuellen laufenden Nemory-Gateway.".into());
+    }
+    let body:serde_json::Value=response.json().await.map_err(|_|"Die lokale Modellverwaltung lieferte eine ungültige Antwort.")?;
+    if !status.is_success() {
+        return Err(body.pointer("/error/message").and_then(serde_json::Value::as_str)
+            .unwrap_or("Die lokale Modelländerung konnte nicht übernommen werden.").into());
+    }
+    serde_json::from_value(body).map_err(|_|"Die lokale Modellverwaltung lieferte eine ungültige Antwort.".into())
+}
+
 pub(crate) fn appended(original:&str,id:&str,context:u32,file:&str,projector:Option<&str>)->Result<String,String>{
  if id.len()<3||id.len()>96||!id.chars().all(|c|c.is_ascii_alphanumeric()||"-_.".contains(c))||!id.chars().next().is_some_and(|c|c.is_ascii_alphanumeric()){return Err("Profil-ID: 3 bis 96 Zeichen, nur Buchstaben, Ziffern, Punkt, Bindestrich oder Unterstrich.".into())}
  if !(512..=131072).contains(&context){return Err("Kontextgröße muss zwischen 512 und 131072 liegen.".into())}
@@ -212,6 +316,7 @@ pub(crate) fn appended(original:&str,id:&str,context:u32,file:&str,projector:Opt
  if file.contains(['\r','\n'])||!file.to_ascii_lowercase().ends_with(".gguf"){return Err("Ungültige Modelldatei.".into())}
   let lower=file.to_ascii_lowercase();let name=Path::new(&lower).file_name().and_then(|x|x.to_str()).unwrap_or("");
  if name.contains("mmproj"){return Err("Eine Vision-Zusatzdatei kann nicht allein als Modell verwendet werden.".into())}
+ if external_weight_file(name){return Err("Externe GGUF-Gewichte benötigen ein Hauptmodell.".into())}
  if name.starts_with("eagle3-")||name.contains("-eagle3-")||name.starts_with("draft-")||name.contains("-draft-")||name.contains("speculator"){return Err("Diese GGUF sieht nach einem Zusatzmodell für spekulative Dekodierung aus und kann nicht als eigenständiges Chatmodell eingerichtet werden.".into())}
  if let Some(projector)=projector {if projector.contains(['\r','\n']){return Err("Ungültige Zusatzdatei.".into())}}
   let path=file.replace('\\',"/");let projector_line=projector.map(|p|format!("mmproj = {}\n",p.replace('\\',"/"))).unwrap_or_default();Ok(format!("{}\n\n[{}]\nmodel = {}\n{}ctx-size = {}\nparallel = 1\nn-gpu-layers = auto\njinja = true\nload-on-startup = false\n",original.trim_end(),id,path,projector_line,context))
@@ -227,9 +332,19 @@ pub(crate) fn validate_shards(file:&str)->Result<(),String>{
 }
 #[derive(Debug,PartialEq)]
 pub(crate) enum AutoOutcome {Auxiliary,AwaitingParts,Ready(String)}
+pub(crate) fn requires_external_weights(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+    name.split(['-', '_', '.']).collect::<Vec<_>>().windows(2).any(|parts| parts == ["no", "ple"])
+}
+
+pub(crate) fn external_weight_file(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+    !requires_external_weights(&name) && name.split(['-', '_', '.']).any(|part| matches!(part,"ple"|"engram"))
+}
+
 pub(crate) fn auto_candidate(file:&str)->Result<Option<String>,String>{
  let path=Path::new(file);let name=path.file_name().and_then(|v|v.to_str()).ok_or("Modellname ist ungültig.")?;let lower=name.to_ascii_lowercase();
- if lower.contains("mmproj")||lower.starts_with("eagle3-")||lower.contains("-eagle3-")||lower.starts_with("draft-")||lower.contains("-draft-")||lower.contains("speculator"){return Ok(None)}
+ if external_weight_file(&lower)||lower.contains("mmproj")||lower.starts_with("eagle3-")||lower.contains("-eagle3-")||lower.starts_with("draft-")||lower.contains("-draft-")||lower.contains("speculator"){return Ok(None)}
  if let Some((left,right))=name.rsplit_once("-of-") {
   let count=right.strip_suffix(".gguf").or_else(||right.strip_suffix(".GGUF")).ok_or("Ungültiger Name der Teildatei.")?;
   let (prefix,index)=left.rsplit_once('-').ok_or("Ungültiger Name der Teildatei.")?;
@@ -238,22 +353,50 @@ pub(crate) fn auto_candidate(file:&str)->Result<Option<String>,String>{
  }
  Ok(Some(file.to_owned()))
 }
-pub(crate) fn profile_base(file:&str)->String{
- let stem=Path::new(file).file_stem().and_then(|x|x.to_str()).unwrap_or("modell").to_ascii_lowercase();
- let mut name:String=stem.chars().map(|c|if c.is_ascii_alphanumeric()||"-_.".contains(c){c}else{'-'}).collect();
- while !name.chars().next().is_some_and(|c|c.is_ascii_alphanumeric()){if name.is_empty(){name="modell".into();break}name.remove(0);}
- name.truncate(78);format!("{name}-8k")
+pub(crate) fn profile_base(file: &str) -> String {
+    let stem = Path::new(file).file_stem().and_then(|name| name.to_str()).unwrap_or("modell").to_ascii_lowercase();
+    let name = stem.rsplit_once("-of-").and_then(|(left, total)| {
+        let (prefix, part) = left.rsplit_once('-')?;
+        (total.len() == 5 && part.len() == 5 &&
+            total.bytes().chain(part.bytes()).all(|byte| byte.is_ascii_digit())).then_some(prefix)
+    }).unwrap_or(&stem);
+    let name = name.rsplit_once(['-', '_']).and_then(|(prefix, suffix)| {
+        let count = suffix.strip_suffix('k')?;
+        (!count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())).then_some(prefix)
+    }).unwrap_or(name);
+    let mut slug: String = name.chars().map(|ch| {
+        if ch.is_ascii_alphanumeric() || "-_.".contains(ch) { ch } else { '-' }
+    }).collect();
+    slug.truncate(78);
+    let slug = slug.trim_matches(['-', '_', '.']);
+    if slug.len() < 3 {
+        if slug.is_empty() { "modell".into() } else { format!("modell-{slug}") }
+    } else {
+        slug.to_owned()
+    }
 }
 pub(crate) async fn auto_register(server_root:String,model_root:String,file:String,projector:Option<String>)->Result<AutoOutcome,String>{
+ auto_register_package(server_root,model_root,file,projector,None).await
+}
+pub(crate) async fn auto_register_package(server_root:String,model_root:String,file:String,projector:Option<String>,shards:Option<String>)->Result<AutoOutcome,String>{
  let Some(candidate)=auto_candidate(&file)? else{return Ok(AutoOutcome::Auxiliary)};
  if !Path::new(&candidate).is_file(){return Ok(AutoOutcome::AwaitingParts)}
  if let Err(e)=validate_shards(&candidate){if e.contains("unvollständig") {return Ok(AutoOutcome::AwaitingParts)}return Err(e)}
  let candidate=dunce::canonicalize(&candidate).map_err(|_|"Modelldatei nicht lesbar.")?.to_string_lossy().into_owned();
  let snapshot=server_snapshot(server_root.clone()).await?;let entries=snapshot["profiles"].as_array().ok_or("Serverprofil-Liste nicht verfügbar.")?;
- for p in entries {if let Some(path)=p["path"].as_str(){if let Ok(resolved)=dunce::canonicalize(path){if resolved.to_string_lossy().eq_ignore_ascii_case(&candidate){return Ok(AutoOutcome::Ready(p["id"].as_str().unwrap_or("").to_owned()))}}}}
+ for p in entries {if let Some(path)=p["path"].as_str(){if let Ok(resolved)=dunce::canonicalize(path){if resolved.to_string_lossy().eq_ignore_ascii_case(&candidate){
+  let id=p["id"].as_str().unwrap_or("").to_owned();
+  if let Some(shards)=&shards {
+   let actual=get_profile_settings(server_root.clone(),id.clone())?;
+   if actual.tuning.get("extraShard").and_then(serde_json::Value::as_str)!=Some(shards) {
+    return Err("Das Modell ist bereits vorhanden. Ordne die externen Gewichte in den Modelleinstellungen zu.".into());
+   }
+  }
+  return Ok(AutoOutcome::Ready(id))
+ }}}}
  let base=profile_base(&candidate);let mut id=base.clone();let mut suffix=2;
  while entries.iter().any(|p|p["id"].as_str().is_some_and(|v|v.eq_ignore_ascii_case(&id))){id=format!("{base}-{suffix}");suffix+=1;if suffix>999{return Err("Keine freie Modell-ID gefunden.".into())}}
- create_local_profile(server_root,id.clone(),8192,model_root,candidate,projector).await?;Ok(AutoOutcome::Ready(id))
+ create_local_package(server_root,id.clone(),8192,model_root,candidate,projector,shards).await?;Ok(AutoOutcome::Ready(id))
 }
 #[tauri::command]
 pub async fn add_local_model(server_root:String,model_root:String,model_file:String,projector:Option<String>)->Result<String,String>{
@@ -266,15 +409,23 @@ pub async fn add_local_model(server_root:String,model_root:String,model_file:Str
 }
 #[tauri::command]
 pub async fn create_download_profile(server_root:String,id:String,context:u32)->Result<String,String>{
- let model=hub::completed_file()?;create_profile(server_root,id,context,model,None).await
+ let model=hub::completed_file()?;create_profile(server_root,id,context,model,None,None).await
 }
 #[tauri::command]
 pub async fn create_local_profile(server_root:String,id:String,context:u32,model_root:String,model_file:String,projector:Option<String>)->Result<String,String>{
+ create_local_package(server_root,id,context,model_root,model_file,projector,None).await
+}
+async fn create_local_package(server_root:String,id:String,context:u32,model_root:String,model_file:String,projector:Option<String>,shards:Option<String>)->Result<String,String>{
  let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;let file=dunce::canonicalize(&model_file).map_err(|_|"Modelldatei nicht lesbar.")?;
  if !file.starts_with(&root)||!file.is_file(){return Err("Die Modelldatei liegt nicht im gewählten Modellordner.".into())}
  hub::check_manual_chat(&file)?;
  let projector=match projector {Some(p) if !p.is_empty()=>{let value=dunce::canonicalize(p).map_err(|_|"Zusatzdatei nicht lesbar.")?;if !value.starts_with(&root)||!value.is_file(){return Err("Die Zusatzdatei liegt nicht im gewählten Modellordner.".into())}if !value.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.to_ascii_lowercase().contains("mmproj")){return Err("Bitte eine mmproj-Zusatzdatei wählen.".into())}Some(value.to_string_lossy().into_owned())},_=>None};
- create_profile(server_root,id,context,file.to_string_lossy().into_owned(),projector).await
+ if let Some(shards)=&shards {
+     let tuning=crate::runtime_profile::Tuning::from([("extraShard".into(), serde_json::Value::String(shards.clone()))]);
+     crate::runtime_profile::validate(&tuning,None)?;
+     crate::runtime_profile::validate_files(&model_root,&tuning,&Default::default())?;
+ }
+ create_profile(server_root,id,context,file.to_string_lossy().into_owned(),projector,shards).await
 }
 pub(crate) async fn ensure_idle(root:&str)->Result<(),String>{
  crate::ownership::require_router(root).await?;
@@ -294,37 +445,46 @@ pub(crate) async fn ensure_idle(root:&str)->Result<(),String>{
  }
  Err("Der Server bearbeitet noch Anfragen oder lädt ein Modell. Bitte später erneut versuchen.".into())
 }
-async fn create_profile(server_root:String,id:String,context:u32,model:String,projector:Option<String>)->Result<String,String>{
+async fn create_profile(server_root:String,id:String,context:u32,model:String,projector:Option<String>,shards:Option<String>)->Result<String,String>{
  let _guard=OperationGuard::acquire()?;
- ensure_idle(&server_root).await?;
  if !Path::new(&model).is_file(){return Err("Die Modelldatei wurde nicht gefunden.".into())}
  validate_shards(&model)?;
  hub::check_manual_chat(Path::new(&model))?;
- if let Some(ref p)=projector {validate_gguf(p)?;}
- {use std::io::Read;let mut magic=[0u8;4];fs::File::open(&model).and_then(|mut f|f.read_exact(&mut magic)).map_err(|_|"Modelldatei nicht lesbar.")?;if &magic!=b"GGUF"{return Err("Die Datei ist keine unterstützte GGUF-Datei.".into())}}
- let file=Path::new(&server_root).join("config/models.ini");let old=fs::read(&file).map_err(|_|"Profilkonfiguration nicht lesbar.")?;let text=std::str::from_utf8(&old).map_err(|_|"Profilkonfiguration ist nicht UTF-8.")?;let updated=appended(text,&id,context,&model,projector.as_deref())?;
- let stamp=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"Systemzeit ungültig.")?.as_nanos();
- let backup=file.with_file_name(format!("models.ini.nms-backup-{stamp}"));let staged=file.with_file_name(format!("models.ini.nms-new-{stamp}"));
- let mut b=fs::OpenOptions::new().write(true).create_new(true).open(&backup).map_err(|_|"Sicherung der Profile konnte nicht erstellt werden.")?;b.write_all(&old).and_then(|_|b.sync_all()).map_err(|_|"Sicherung konnte nicht geschrieben werden.")?;
- let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&staged).map_err(|_|"Neue Profilkonfiguration konnte nicht vorbereitet werden.")?;f.write_all(updated.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|"Neue Profilkonfiguration konnte nicht geschrieben werden.")?;drop(f);
- let root=server_root.clone();let file2=file.clone();let staged2=staged.clone();let old2=old.clone();
- let result=tauri::async_runtime::spawn_blocking(move||{
-  launcher(&root,"stop")?;
-  let change=fs::rename(&staged2,&file2).map_err(|_|"Neue Profile konnten nicht übernommen werden.".to_owned()).and_then(|_|launcher(&root,"start"));
-  if let Err(e)=change {let recovery=fs::write(&file2,&old2).map_err(|_|"Alte Profile konnten nicht wiederhergestellt werden.".to_owned()).and_then(|_|launcher(&root,"start"));return Err(format!("Profil konnte nicht angelegt werden: {e}. Wiederherstellung: {}",if recovery.is_ok(){"erfolgreich"}else{"fehlgeschlagen; Server und Sicherung prüfen"}))}Ok(())
- }).await.map_err(|_|"Profiländerung konnte nicht abgeschlossen werden.")?;
- result?;
- for _ in 0..10 {if let Ok(s)=server_snapshot(server_root.clone()).await {if s["profiles"].as_array().is_some_and(|p|p.iter().any(|v|v["id"]==id)){return Ok(format!("Profil {id} ist angelegt und über die Modell-API verfügbar."))}}tokio::time::sleep(Duration::from_secs(1)).await;}
- let root=server_root.clone();let file2=file.clone();let old2=old.clone();let restored=tauri::async_runtime::spawn_blocking(move||launcher(&root,"stop").and_then(|_|fs::write(&file2,old2).map_err(|_|"Rückschreiben fehlgeschlagen.".to_owned())).and_then(|_|launcher(&root,"start"))).await;
- Err(format!("Profil erschien nicht in der Modell-API. Wiederherstellung: {}",if matches!(restored,Ok(Ok(()))){"erfolgreich"}else{"fehlgeschlagen; Server und Sicherung prüfen"}))
+ if let Some(ref path)=projector {validate_gguf(path)?;}
+ validate_gguf(&model).map_err(|_|"Die Modelldatei ist keine lesbare GGUF-Datei.")?;
+
+ let root=Path::new(&server_root);
+ let file=root.join("config/models.ini");
+ let old=fs::read(&file).map_err(|_|"Profilkonfiguration nicht lesbar.")?;
+ let text=std::str::from_utf8(&old).map_err(|_|"Profilkonfiguration ist nicht UTF-8.")?;
+ let mut updated=appended(text,&id,context,&model,projector.as_deref())?;
+ if let Some(shards)=shards {
+     updated.push_str(&format!("shard = {}\n",shards.replace('\\',"/")));
+ }
+ let ownership=crate::ownership::check(server_root.clone()).await?;
+ if let Some(conflict)=ownership.conflict{return Err(conflict)}
+ if ownership.router && crate::gpu_runtime::read(root)?.managed() {
+     apply_local_profile_change(&server_root,&old,&updated,std::slice::from_ref(&id),&[],None).await?;
+ } else {
+     crate::bulk_planner::commit_config(&file,&old,updated.as_bytes())?;
+     if !ownership.router {
+         return Ok(format!("Profil {id} ist gespeichert und nach dem nächsten Serverstart verfügbar."));
+     }
+     crate::bulk_planner::reload_added_profiles(&server_root,std::slice::from_ref(&id)).await?;
+ }
+ Ok(format!("Profil {id} ist angelegt und über die Modell-API verfügbar."))
 }
+
 #[cfg(test)] mod tests {use super::*;#[test]fn validates_and_preserves_existing_profiles(){let original="[existing]\nmodel = D:/x.gguf\n";let result=appended(original,"new-8k",8192,"D:/Models/a.gguf",None).unwrap();assert!(result.contains("[existing]"));assert!(result.contains("[new-8k]"));assert!(appended(original,"existing",8192,"D:/x.gguf",None).is_err());assert!(appended(original,"bad]id",8192,"D:/x.gguf",None).is_err());assert!(appended(original,"ok-id",8192,"D:/mmproj.gguf",None).is_err());assert!(appended(original,"ok-id",8192,"D:/eagle3-gpt-oss-20b-BF16.gguf",None).is_err());assert!(appended(original,"ok-id",8192,"D:/split-00001-of-00002.gguf",None).is_ok());}}#[cfg(test)] mod shard_tests {
  use super::*;
  use serde_json::json;
  #[test] fn automatic_selection_excludes_auxiliary_and_maps_shards(){
   assert_eq!(auto_candidate("D:/m/eagle3-model.gguf").unwrap(),None);assert_eq!(auto_candidate("D:/m/mmproj-model.gguf").unwrap(),None);
   assert!(auto_candidate("D:/m/model-00002-of-00003.gguf").unwrap().unwrap().ends_with("model-00001-of-00003.gguf"));
-  assert_eq!(profile_base("D:/m/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"),"qwen2.5-0.5b-instruct-q4_k_m-8k");
+  assert_eq!(profile_base("D:/m/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"),"qwen2.5-0.5b-instruct-q4_k_m");
+  assert_eq!(profile_base("D:/m/Qwen3.8-27B-UD-IQ3_S.gguf"),"qwen3.8-27b-ud-iq3_s");
+  assert_eq!(profile_base("D:/m/Qwen3.8-27B-Q4_K_M-8K-00001-of-00002.gguf"),"qwen3.8-27b-q4_k_m");
+  assert_eq!(profile_base("D:/m/A.gguf"),"modell-a");
  }
  #[test] fn requires_all_shards_and_rejects_a_later_shard(){
   let dir=Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("shard-test-{}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir_all(&dir).unwrap();
@@ -336,6 +496,22 @@ async fn create_profile(server_root:String,id:String,context:u32,model:String,pr
   let input="version = 1\r\n[a-model]\r\nmodel = x\r\nctx-size = 8192 # keep\r\nn-gpu-layers = 99\r\n\r\n[b-model]\r\nctx-size = 16384\r\nn-gpu-layers = 99\r\n";
   let next=ProfileSettings{context:4096,gpu_layers:"auto".into(),..Default::default()};let (old,out)=edit_settings(input,"a-model",Some(&next)).unwrap();assert_eq!(old,ProfileSettings{context:8192,gpu_layers:"99".into(),..Default::default()});assert!(out.contains("ctx-size = 4096 # keep\r\nn-gpu-layers = auto"));assert!(out.ends_with("[b-model]\r\nctx-size = 16384\r\nn-gpu-layers = 99\r\n"));
   assert!(edit_settings(input,"missing",Some(&next)).is_err());assert!(edit_settings(input,"a-model",Some(&ProfileSettings{context:10,gpu_layers:"99".into(),..Default::default()})).is_err());assert!(edit_settings(input,"a-model",Some(&ProfileSettings{context:4096,gpu_layers:"99\nmodel = unsafe".into(),..Default::default()})).is_err());assert!(edit_settings("[a-model]\nctx-size = 8192\nctx-size = 1024\nn-gpu-layers = 99\n","a-model",None).is_err());
+ }
+ #[test]
+ fn runtime_settings_round_trip_without_changing_other_profiles() {
+     let config="[test-model]\nctx-size = 8192\nn-gpu-layers = auto\n[second]\nctx-size = 4096\nn-gpu-layers = all\n";
+     let mut settings=edit_settings(config,"test-model",None).unwrap().0;
+     settings.tuning=serde_json::from_value(serde_json::json!({
+         "cpuMoeLayers":4,"expertCacheMiB":256,"expertCacheCpuShare":0.25,
+         "batchSize":256,"microBatchSize":128,"lazyMode":"on",
+         "extraShard":"D:/Models/model-ple.gguf","speculativeType":"draft-mtp"
+     })).unwrap();
+     settings.load_mode=Some("mmap".into());
+     let (_,updated)=edit_settings(config,"test-model",Some(&settings)).unwrap();
+     assert_eq!(edit_settings(&updated,"test-model",None).unwrap().0,settings);
+     assert!(updated.ends_with("[second]\nctx-size = 4096\nn-gpu-layers = all\n"));
+     settings.tuning.insert("microBatchSize".into(),serde_json::json!(512));
+     assert!(edit_settings(config,"test-model",Some(&settings)).is_err());
  }
  #[test] fn model_defaults_round_trip_and_preserve_other_profiles(){
   let text="version = 1\n[first-model]\nmodel = D:/first.gguf\nctx-size = 8192\nn-gpu-layers = 99\nreasoning-format = deepseek\n[other-model]\nctx-size = 16384\nn-gpu-layers = 99\n";
@@ -353,6 +529,7 @@ async fn create_profile(server_root:String,id:String,context:u32,model:String,pr
      let before = edit_settings(original, "my-model", None).unwrap().0;
      let manual = ProfileSettings {
          gpu_layers: "auto".into(), fit_target_mib: Some(1536), ram_budget_mib: Some(4096),
+         prompt_cache_mib: Some(8192), save_prompt_cache: Some(true), prompt_cache_disk_mib: Some(512),
          load_mode: Some("mmap".into()), ..before.clone()
      };
      let (_, updated) = edit_settings(original, "my-model", Some(&manual)).unwrap();
@@ -360,10 +537,14 @@ async fn create_profile(server_root:String,id:String,context:u32,model:String,pr
      assert!(updated.contains("fit = on"));
      assert!(updated.contains("# nms-ram-budget-mib = 4096"));
      assert!(updated.contains("load-mode = mmap"));
+     assert!(updated.contains("cache-ram = 8192"));
+     assert!(updated.contains("# nms-save-prompt-cache = true"));
+     assert!(updated.contains("# nms-prompt-cache-limit-mib = 512"));
      let (_, reset) = edit_settings(&updated, "my-model", Some(&before)).unwrap();
      assert!(!reset.contains("nms-ram-budget-mib"));
      assert!(!reset.contains("load-mode"));
      assert!(!reset.contains("fit-target"));
+     assert!(!reset.contains("cache-ram =") && !reset.contains("# nms-save-prompt-cache") && !reset.contains("# nms-prompt-cache-limit-mib"));
      let legacy = format!("{original}fit-target = 4096,2048\n");
      let mut desired = edit_settings(&legacy, "my-model", None).unwrap().0;
      desired.temperature = Some(0.25);

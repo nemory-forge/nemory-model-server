@@ -1,0 +1,4 @@
+1.0.3
+- Temporäre Kontextgrößen funktionieren auch, wenn llama.cpp das aktive Fenster aufrundet. Gespeicherte und aktive Werte bleiben getrennt.
+- Die geschützte Profil-API unterstützt Bearbeiten und Kopieren, temporäre Ladeoptionen, GPU-Zuordnung, Speichervorschau und Ladephasen.
+- Die SSD-Cache-Belegung lässt sich abfragen und gezielt pro Profil oder eigener Chat-Session leeren. Erweiterte Verwaltungsrechte werden pro Schlüssel einzeln vergeben.

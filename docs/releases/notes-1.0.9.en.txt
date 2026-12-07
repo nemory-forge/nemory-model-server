@@ -1,0 +1,2 @@
+Verified reasoning levels remain available after changing the llama.cpp version or GPU. The verification applies to the tested model file and chat template.
+The server migrates verifiable older records at startup. Automatic is available again for profiles without verified levels.

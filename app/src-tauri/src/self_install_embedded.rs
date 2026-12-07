@@ -2,18 +2,30 @@
 //! it is not an Authenticode signature or publisher verification.
 use sha2::{Digest, Sha256};
 use std::{fs, io::{Read, Seek, SeekFrom}, path::Path};
-use crate::self_install::{install_stream, install_transaction, validate_stream, InstallTransaction, PayloadFile};
+use crate::self_install::{install_stream, install_transaction, install_transaction_reporting, validate_stream, InstallTransaction, PayloadFile};
 
 fn open_verified_embedded(path: &Path) -> Result<(fs::File, u64), String> {
+    let mut bundle = LockedBundle::open_for_setup(path)?;
+    bundle.verify(|_, _| {})?;
+    Ok((bundle.file, bundle.length))
+}
+
+fn open_locked(path: &Path) -> Result<fs::File, String> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
     // Keep the same, write/delete-denying handle from verification through
     // extraction so the package cannot be replaced between the two steps.
-    let file = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path).map_err(|_| "Setup-Datei ist nicht lesbar oder wird gerade verändert.")?;
-    open_verified_embedded_file(file)
+    fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path).map_err(|_| "Setup-Datei ist nicht lesbar oder wird gerade verändert.".into())
 }
-fn open_verified_embedded_file(mut file:fs::File)->Result<(fs::File,u64),String>{
+
+/// Keeps one write/delete-denying handle from package verification through extraction.
+pub(crate) struct LockedBundle { file: fs::File, length: u64, offset: u64, expected: [u8; 32], verified: bool }
+impl LockedBundle {
+ pub(crate) fn open_for_setup(path: &Path) -> Result<Self, String> {
+    Self::read_footer(open_locked(path)?)
+ }
+ fn read_footer(mut file: fs::File) -> Result<Self, String> {
     use std::os::windows::fs::MetadataExt;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 { return Err("Setup-Datei ist keine reguläre Datei.".into()); }
@@ -25,33 +37,46 @@ fn open_verified_embedded_file(mut file:fs::File)->Result<(fs::File,u64),String>
     let offset = u64::from_le_bytes(footer[8..16].try_into().unwrap());
     let length = u64::from_le_bytes(footer[16..24].try_into().unwrap());
     if offset < 64 || length < 16 || offset.checked_add(length) != Some(size - 56) { return Err("Ungültige Paketgrenzen.".into()); }
-    file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-    let mut remaining = length; let mut hash = Sha256::new(); let mut buf = [0u8; 64 * 1024];
-    while remaining > 0 { let n = remaining.min(buf.len() as u64) as usize; file.read_exact(&mut buf[..n]).map_err(|_| "Setup-Paket ist unvollständig.")?; hash.update(&buf[..n]); remaining -= n as u64; }
-    if hash.finalize().as_slice() != &footer[24..] { return Err("Die Setup-Paketprüfsumme stimmt nicht.".into()); }
-    file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-    Ok((file, length))
-}
-
-/// Keeps one verified, write/delete-denying handle for the full setup session.
-/// All later reads use this handle even if the original parent path moves.
-pub(crate) struct LockedBundle { file: fs::File, length: u64, offset: u64 }
-impl LockedBundle {
+    Ok(Self {file, length, offset, expected:footer[24..].try_into().unwrap(), verified:false})
+ }
+    pub(crate) fn verify(&mut self, mut report: impl FnMut(u64, u64)) -> Result<(), String> {
+        self.verified = false;
+        self.rewind()?;
+        report(0, self.length);
+        let mut remaining = self.length;
+        let mut hash = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        while remaining > 0 {
+            let size = remaining.min(buf.len() as u64) as usize;
+            self.file.read_exact(&mut buf[..size]).map_err(|_| "Setup-Paket ist unvollständig.")?;
+            hash.update(&buf[..size]);
+            remaining -= size as u64;
+            report(self.length - remaining, self.length);
+        }
+        if hash.finalize().as_slice() != self.expected {return Err("Die Setup-Paketprüfsumme stimmt nicht.".into())}
+        self.rewind()?;
+        self.verified = true;
+        Ok(())
+    }
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
-        let (mut file, length) = open_verified_embedded(path)?;
-        let offset = file.stream_position().map_err(|e|e.to_string())?;
-        Ok(Self { file, length, offset })
+        Self::from_locked_file(open_locked(path)?)
     }
     pub(crate) fn from_locked_file(file:fs::File)->Result<Self,String>{
-        let (mut file,length)=open_verified_embedded_file(file)?;
-        let offset=file.stream_position().map_err(|e|e.to_string())?;
-        Ok(Self{file,length,offset})
+        let mut bundle = Self::read_footer(file)?;
+        bundle.verify(|_, _| {})?;
+        Ok(bundle)
     }
     fn rewind(&mut self)->Result<(),String>{self.file.seek(SeekFrom::Start(self.offset)).map(|_|()).map_err(|e|e.to_string())}
     pub(crate) fn transaction(&mut self,target:&Path)->Result<InstallTransaction,String>{
-        self.rewind()?; install_transaction(&mut (&mut self.file).take(self.length),target)
+        self.transaction_reporting(target, |_, _| {})
+    }
+    pub(crate) fn transaction_reporting(&mut self, target: &Path, report: impl FnMut(u64, u64)) -> Result<InstallTransaction,String> {
+        if !self.verified { return Err("Setup-Paket wurde nicht geprüft.".into()); }
+        self.rewind()?;
+        install_transaction_reporting(&mut (&mut self.file).take(self.length), target, report)
     }
     pub(crate) fn extract_prerequisite(&mut self,expected:&[u8;32],output:&mut impl std::io::Write)->Result<(),String>{
+        if !self.verified { return Err("Setup-Paket wurde nicht geprüft.".into()); }
         self.rewind()?;crate::self_install::extract_stream_file(&mut (&mut self.file).take(self.length),Path::new("prerequisites/WebView2Setup.exe"),expected,output)
     }
 }

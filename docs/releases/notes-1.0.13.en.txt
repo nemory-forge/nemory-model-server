@@ -1,0 +1,2 @@
+Reasoning options from the GGUF chat template now appear in My Models and the API while a profile is unloaded.
+The source is shown. If template metadata is inconclusive, NMS can verify and save the options after the profile is loaded in normal use.

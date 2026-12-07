@@ -1,0 +1,3 @@
+Die App startet mit 1280 × 800 und einer Mindestbreite von 1100. Im Modellkatalog sind die seitlichen Außenabstände jetzt gleich.
+Reasoning, Tool-Aufrufe und Vision lassen sich direkt unter der Suche ein- und ausschalten. Der Link in den Modelldetails öffnet das ausgewählte Repository auf Hugging Face im Standardbrowser.
+Der Installer öffnet größer. Die Schaltflächen bleiben beim Scrollen sichtbar. Das deutsche und englische Handbuch erklären die neuen Bedienelemente.

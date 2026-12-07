@@ -1,0 +1,5 @@
+Bis zu zwei Modell-Downloads laufen gleichzeitig. Beide zeigen ihren eigenen Fortschritt und lassen sich separat pausieren oder fortsetzen.
+
+„Meine Modelle“ zeigt gespeicherte Profile auch bei gestopptem Server. Änderungen gelten ab dem nächsten Serverstart.
+
+Fehlt die GGUF-Datei bereits, kann der verwaiste Profileintrag mit „Profil entfernen“ aus der Liste entfernt werden. Andere Profile und Dateien bleiben erhalten.

@@ -88,7 +88,7 @@ pub fn run(source:PathBuf,installed:Option<PathBuf>){
  let temp=match TemporaryWebviewDir::create_in(&std::env::temp_dir()){Ok(dir)=>dir,Err(message)=>{show_setup_error(&message);std::process::exit(1)}};
  let webview_dir=temp.path.clone();let title=if installed.is_some(){"Nemory Model Server – Deinstallation"}else{"Nemory Model Server – Installation"};let busy=Arc::new(AtomicBool::new(false));let mut context=tauri::generate_context!();context.config_mut().app.windows.clear();
  let result=tauri::Builder::default().manage(SetupState{source,installed,busy}).invoke_handler(tauri::generate_handler![installer_info,installer_install,installer_uninstall,crate::folder_picker::select_folder])
-  .setup(move|app|{tauri::WebviewWindowBuilder::new(app,"installer",tauri::WebviewUrl::App("index.html".into())).title(title).data_directory(webview_dir).inner_size(820.0,680.0).min_inner_size(620.0,540.0).center().build()?;Ok(())})
+  .setup(move|app|{tauri::WebviewWindowBuilder::new(app,"installer",tauri::WebviewUrl::App("index.html".into())).title(title).data_directory(webview_dir).inner_size(900.0,740.0).min_inner_size(620.0,540.0).center().build()?;Ok(())})
   .on_window_event(|window,event|{if let tauri::WindowEvent::CloseRequested{api,..}=event{if window.app_handle().state::<SetupState>().busy.load(Ordering::SeqCst){api.prevent_close()}}})
   .run(context);
  drop(temp);if let Err(error)=result{show_setup_error(&format!("Die Setup-Oberfläche konnte nicht gestartet werden: {error}"));std::process::exit(1)}

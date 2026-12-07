@@ -1,0 +1,3 @@
+The model catalog uses Hugging Face metadata, model cards, and published chat templates to identify image input, tool calls, reasoning, JSON Schema, and audio input and output. My Models uses the same sources alongside local and verified server data.
+
+Both views hide unknown capabilities. Hover over a badge to see its source.

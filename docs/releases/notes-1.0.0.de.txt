@@ -1,0 +1,3 @@
+- Nemory erkennt die Version des laufenden Modellservers und dessen Diagnosefunktionen über die API.
+- Jede API-Antwort enthält eine Anfrage-ID. Unter Aktivität kannst du sie kopieren und damit auch archivierte Einträge finden.
+- Streamfehler bleiben trotz HTTP 200 sichtbar. Die API meldet einen redigierten Fehlercode und die passende Anfrage-ID.

@@ -1,0 +1,3 @@
+- An orange activity light next to “Local server” pulses while a model processes a request. It is visible on every page.
+- After connecting, Nemory can check which chat session header the server supports for prompt caching and which profiles are configured to save their cache to disk.
+- The German and English manuals cover the activity light and cache discovery.

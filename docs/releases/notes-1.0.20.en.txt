@@ -1,0 +1,3 @@
+Setup and Uninstall use a fixed 900 × 740 pixel client area at 100% Windows scaling. The standard views, including optional data removal, fit without a visible scrollbar.
+
+The progress bar shows the current step. It counts bytes during verification and extraction and files during removal. Steps without a measurable total use an animated bar.

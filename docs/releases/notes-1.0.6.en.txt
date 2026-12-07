@@ -1,0 +1,4 @@
+1.0.6
+- An orange spinner shows searches and checks in progress in Model Catalog and My Models.
+- The catalog uses the declared base model card for tool calling and reasoning when needed. JSON Schema is marked as dependent on the runtime.
+- The list of models available to add hides vision projector files (`mmproj`). You can assign them to a main model manually.

@@ -5,7 +5,7 @@ const http = require('node:http');
 const { spawn, execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { setTimeout: delay } = require('node:timers/promises');
-const { checkBudget, profilesWithBudgets, estimateHost } = require('./model-memory.cjs');
+const tuning = require('./runtime-profile.cjs');
 const { preparePreset, validateConfig } = require('./model-startup.cjs');
 
 const configName = 'gpu-runtime.json';
@@ -13,15 +13,41 @@ const configName = 'gpu-runtime.json';
 function readConfig(root) {
   const file = path.join(root, 'config', configName);
   if (!fs.existsSync(file)) return { workers: [] };
-  const { workers } = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (!Array.isArray(workers) || workers.length > 2) throw Error('Ungültige GPU-Konfiguration.');
-  const used = new Set();
-  for (const { backend, device } of workers) {
-    const pattern = backend === 'cuda' ? /^CUDA[0-9]{1,3}$/ : backend === 'vulkan' ? /^Vulkan[0-9]{1,3}$/ : null;
-    if (!pattern?.test(device) || used.has(device)) throw Error('Ungültige oder doppelte GPU-Auswahl.');
-    used.add(device);
+  const { workers:configured, mode, sharedWorkers } = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (!validDevices(configured)) throw Error('Ungültige oder doppelte GPU-Auswahl.');
+  const workers=configured.map((worker,index)=>({...worker,slot:worker.slot??index+1}));
+  const resolvedMode=mode ?? (workers.length>1?'separate':'single');
+  if (!['single','separate','shared'].includes(resolvedMode) || (resolvedMode!=='single' && workers.length<2)) {
+    throw Error('Ungültiger GPU-Betriebsmodus.');
   }
-  return { workers };
+  if (resolvedMode==='shared' && (!validDevices(sharedWorkers) || sharedWorkers.length!==workers.length ||
+    sharedWorkers.some((w,index)=>w.backend!==sharedWorkers[0].backend || w.slot!==workers[index].slot))) {
+    throw Error('Für den gemeinsamen Modus fehlt eine passende Laufzeit für alle GPU-Geräte.');
+  }
+  return { workers, mode:resolvedMode, sharedWorkers };
+}
+
+function validDevices(workers) {
+  if (!Array.isArray(workers) || workers.length>5) return false;
+  const names=new Set(), slots=new Set();
+  for (const [index, worker] of workers.entries()) {
+    const {backend,device,slot=index+1}=worker??{};
+    const pattern = backend === 'cuda' ? /^CUDA[0-9]{1,3}$/ : backend === 'vulkan' ? /^Vulkan[0-9]{1,3}$/ : null;
+    if (!pattern?.test(device) || names.has(device) || !Number.isSafeInteger(slot) || slot<1 || slot>0xffffffff || slots.has(slot)) return false;
+    names.add(device);
+    slots.add(slot);
+  }
+  return true;
+}
+
+function workerPlan(settings) {
+  const mode=settings.mode ?? (settings.workers.length>1?'separate':'single');
+  const configured=settings.workers.map((worker,index)=>({...worker,slot:worker.slot??index+1}));
+  if (mode==='shared') {
+    const devices=settings.sharedWorkers;
+    return [{...devices[0],mode,devices}];
+  }
+  return (mode==='separate'?configured:configured.slice(0,1)).map(worker=>({...worker,mode,devices:[worker]}));
 }
 
 function workerDirectory(root, backend) {
@@ -33,7 +59,8 @@ function readJson(file, fallback) {
   catch (e) { if (e.code === 'ENOENT') return fallback; throw e; }
 }
 
-function splitPresets(text, count) {
+function splitPresets(text, selection, sharedDevices=[]) {
+  const slots=typeof selection==='number'?Array.from({length:selection},(_,i)=>i+1):selection;
   const common = [];
   const sections = [];
   let current = null;
@@ -52,24 +79,45 @@ function splitPresets(text, count) {
       sections.push(current);
       continue;
     }
-    const assignment = /^#\s*nms-gpu-slot\s*=\s*([12])\s*$/i.exec(trimmed);
+    const assignment = /^#\s*nms-gpu-slot\s*=\s*(\d{1,10})\s*$/i.exec(trimmed);
     if (assignment) {
-      if (!current || current.slot !== null) throw Error('Ungültige GPU-Zuordnung im Modellprofil.');
+      if (!current || current.slot !== null || Number(assignment[1])<1 || Number(assignment[1])>0xffffffff) throw Error('Ungültige GPU-Zuordnung im Modellprofil.');
       current.slot = Number(assignment[1]);
+      current.lines.push(line);
       continue;
     }
     if (/^#\s*nms-gpu-slot\s*=/i.test(trimmed)) throw Error('Ungültige GPU-Zuordnung im Modellprofil.');
-    // A worker owns one device. Per-preset overrides would defeat that assignment.
+    // The worker owns its assigned devices. Only the validated profile weights may override the split.
     if (/^(?:device|split-mode|tensor-split|main-gpu|mmproj-device)\s*=/i.test(trimmed)) continue;
+    if (/^(?:spec-draft-device|device-draft)\s*=/i.test(trimmed)) continue;
     (current ? current.lines : common).push(line);
   }
-  const parts = Array.from({ length: count }, () => [...common]);
+  const parts = slots.map(()=>[...common]);
   for (const entry of sections) {
-    const slot = count === 1 ? 1 : entry.slot ?? 1;
-    parts[slot - 1].push('', ...entry.lines);
+    const slot = slots.length === 1 || !slots.includes(entry.slot) ? slots[0] : entry.slot;
+    const part=parts[slots.indexOf(slot)];
+    part.push('', ...entry.lines);
+    const weights=splitWeights(entry.lines,sharedDevices);
+    if (weights) part.push('tensor-split = '+weights);
+    if (entry.lines.some(line=>/^\s*(?:spec-draft-model|model-draft)\s*=/.test(line))) {
+      // The admission check estimates the separate draft model on the CPU.
+      part.push('spec-draft-device = none', 'spec-draft-ngl = 0');
+    }
     assignments.set(entry.id.toLowerCase(), slot);
   }
   return { parts: parts.map(lines => lines.join('\n') + '\n'), assignments };
+}
+
+function splitWeights(lines,devices) {
+  if (devices.length<2) return null;
+  const line=lines.find(line=>/^\s*#\s*nms-gpu-split\s*=/.test(line));
+  if (!line) return null;
+  try {
+    const weights=JSON.parse(line.slice(line.indexOf('=')+1));
+    if (!weights || Object.keys(weights).length!==devices.length ||
+      devices.some(({slot})=>!Number.isInteger(weights[slot]) || weights[slot]<1 || weights[slot]>1000)) return null;
+    return devices.map(({slot})=>weights[slot]).join(',');
+  } catch { return null; }
 }
 
 async function allocatePort() {
@@ -83,61 +131,71 @@ async function allocatePort() {
   return port;
 }
 
-function deviceName(text, id, backend) {
+function deviceName(text, id) {
   const entry = text.split(/\r?\n/).map(line => line.trim()).find(line => line.startsWith(id + ':'));
   const name = entry?.slice(id.length + 1).trim().replace(/\s*\(\d+ MiB, \d+ MiB free\)$/, '');
-  return name && (backend !== 'vulkan' || /amd|radeon/i.test(name)) ? name : null;
+  return name && !/llvmpipe|lavapipe|swiftshader|software|basic render/i.test(name) ? name : null;
 }
 
-function deviceListed(text, id, backend) {
-  return deviceName(text, id, backend) !== null;
+function deviceListed(text, id) {
+  return deviceName(text, id) !== null;
 }
 
-async function prepareWorkers(root, settings) {
+async function prepareWorkers(root, settings, promptCache) {
   const config = path.join(root, 'config');
   const text = fs.readFileSync(path.join(config, 'models.ini'), 'utf8');
-  const { parts } = splitPresets(text, settings.workers.length);
-  const dual = settings.workers.length === 2;
-  const lifecycle = readJson(path.join(config, 'model-lifecycle.json'), dual ? {loadLastModel:true,idleMinutes:0} : null);
+  const plan=workerPlan(settings);
+  const slots=plan.map(w=>w.slot);
+  const { parts } = splitPresets(text, slots, plan[0]?.devices);
+  const lifecycle = readJson(path.join(config, 'model-lifecycle.json'), plan.length>1 ? {loadLastModel:true,idleMinutes:0} : null);
   const last = readJson(path.join(config, 'last-model.json'), null);
   if (lifecycle) validateConfig(lifecycle);
   // Compute startup selection once over all profiles to retain the existing single last-model setting.
   const defaultModel = lifecycle ? preparePreset(text, lifecycle, last?.model ?? null).selected : null;
-  return Promise.all(settings.workers.map(async (worker, index) => {
+  const probes=new Map();
+  const prepared=await Promise.all(plan.map(async (worker, index) => {
     const bin = workerDirectory(root, worker.backend);
     const exe = path.join(bin, 'llama-server.exe');
-    const result = await promisify(execFile)(exe, ['--list-devices'], { cwd: bin, windowsHide: true, timeout: 15000 });
+    if (!probes.has(bin)) probes.set(bin,promisify(execFile)(exe, ['--list-devices'], { cwd: bin, windowsHide: true, timeout: 15000 }));
+    const result = await probes.get(bin);
     const listed = result.stdout + '\n' + result.stderr;
-    const name = deviceName(listed, worker.device, worker.backend);
-    if (!name) throw Error('llama.cpp erkennt das gewählte GPU-Gerät nicht: ' + worker.device);
+    const devices=worker.devices.map(device=>{
+      const name=deviceName(listed,device.device);
+      if (!name) throw Error('llama.cpp erkennt das gewählte GPU-Gerät nicht: ' + device.device);
+      return {...device,name};
+    });
+    const runtimeOptions = await tuning.runtimeHelp(bin).catch(()=>undefined);
+    if (worker.mode==='shared' && (!runtimeOptions?.has('split-mode') || !runtimeOptions.has('tensor-split'))) {
+      throw Error('Die Laufzeit unterstützt die gemeinsame GPU-Aufteilung nicht.');
+    }
     let preset = parts[index];
     let startupProfile;
     if (lifecycle) {
       const available = splitPresets(preset, 1).assignments;
-      const previous = readJson(path.join(config,'last-model-gpu-'+(index+1)+'.json'),null)?.model;
+      const history=worker.mode==='shared'?'last-model-shared.json':'last-model-gpu-'+worker.slot+'.json';
+      const previous = readJson(path.join(config,history),null)?.model;
       const selection = typeof previous==='string' && available.has(previous.toLowerCase()) ? previous : defaultModel;
       const hasSelected = lifecycle.loadLastModel && selection && available.has(selection.toLowerCase());
-      let start = !!hasSelected;
-      if (start && dual) {
-        startupProfile = selection;
-        start = false;
-      }
-      if (start) {
-        const profile = profilesWithBudgets(preset).get(selection.toLowerCase());
-        try { await checkBudget(root, profile, (r,p) => estimateHost(r,p,{bin,device:worker.device})); }
-        catch (error) { console.error('Startprofil übersprungen: ' + error.message); start = false; }
-      }
-      preset = preparePreset(preset, { ...lifecycle, loadLastModel: start }, start ? selection : null).text;
+      if (hasSelected) startupProfile = selection;
+      preset = preparePreset(preset, { ...lifecycle, loadLastModel:false }, null).text;
     }
-    const slot = index + 1;
+    const slot = worker.slot;
     const presetPath = path.join(config, 'models-gpu-' + slot + '.ini');
-    fs.writeFileSync(presetPath, preset, 'utf8');
+    fs.writeFileSync(presetPath, promptCache ? promptCache.applyPreset(preset) : preset, 'utf8');
     const version=await promisify(execFile)(exe, ['--version'], { cwd:bin, windowsHide:true, timeout:10000 });
     const build=/\bbuild\s+(\d+)/i.exec(version.stdout+'\n'+version.stderr)?.[1];
     if (!build) throw Error('GPU-Laufzeitversion nicht lesbar: ' + worker.device);
-    return { ...worker, name, bin, exe, slot, presetPath, startupProfile, build:'b'+build, idleSeconds: (lifecycle?.idleMinutes ?? 0) * 60 };
+    return { ...worker, name:devices[0].name, devices, bin, exe, slot, presetPath, startupProfile, runtimeOptions, build:'b'+build, idleSeconds: (lifecycle?.idleMinutes ?? 0) * 60 };
   }));
+  for (const [index,worker] of prepared.entries()) {
+    if (prepared.slice(0,index).some(other=>other.backend!==worker.backend && adapterName(other.name)===adapterName(worker.name))) {
+      throw Error('Dieselbe Grafikkarte kann nur einmal ausgewählt werden.');
+    }
+  }
+  return prepared;
 }
+
+const adapterName=name=>name.split(' (')[0].toLowerCase().replace(/[^a-z0-9]/g,'');
 
 function jsonRequest(port, pathname, headers, body, timeout = 4000) {
   return new Promise((resolve, reject) => {
@@ -182,8 +240,8 @@ async function stopWorkers(workers, headers) {
   }));
 }
 
-async function startWorkers(root, network, settings, headers, requireKey) {
-  const workers = await prepareWorkers(root, settings);
+async function startWorkers(root, network, settings, headers, requireKey, promptCache) {
+  const workers = await prepareWorkers(root, settings, promptCache);
   const occupied = new Set([network.internalPort, network.httpPort, network.httpsPort]);
   try {
     for (const worker of workers) {
@@ -196,7 +254,7 @@ async function startWorkers(root, network, settings, headers, requireKey) {
         try {
           const args = ['--host','127.0.0.1','--port',String(worker.port),'--models-preset',worker.presetPath,
             '--models-max','1','--verbosity','4','--path',path.join(root,'public'),
-            '--device',worker.device,'--split-mode','none'];
+            '--device',worker.devices.map(device=>device.device).join(','),'--split-mode',worker.mode==='shared'?'layer':'none'];
           if (worker.idleSeconds) args.push('--metrics','--sleep-idle-seconds',String(worker.idleSeconds));
           if (requireKey) args.push('--api-key-file',path.join(root,'security','api-key.txt'));
           worker.child = spawn(worker.exe, args, {
@@ -240,27 +298,45 @@ async function ownsListener(worker) {
   } catch (_) { return false; }
 }
 
-async function reloadWorkers(root, workers, headers, updateRoutes) {
-  const text = fs.readFileSync(path.join(root,'config','models.ini'),'utf8');
-  const {parts} = splitPresets(text,workers.length);
-  const files = workers.map(worker=>worker.presetPath);
-  const previous = files.map(file=>fs.readFileSync(file));
-  const reload = worker => jsonRequest(worker.port,'/models?reload=1',headers());
+function mergeProfileSections(current, desired, ids) {
+  const sections = text => text.split(/(?=^[ \t]*\[[^\]\r\n]+\][ \t]*\r?$)/m);
+  const id = section => /^\s*\[([^\]\r\n]+)\]/.exec(section)?.[1].toLowerCase();
+  const replacements = new Map(sections(desired).filter(section => ids.has(id(section))).map(section => [id(section),section]));
+  const kept = sections(current).map(section => {
+    const key = id(section);
+    if (!ids.has(key)) return section;
+    const value = replacements.get(key);
+    replacements.delete(key);
+    return value === undefined ? '' : value.trimEnd() + '\n';
+  }).join('');
+  return replacements.size ? kept.trimEnd() + '\n\n' + [...replacements.values()].join('\n') : kept;
+}
+
+async function reloadWorkers(root, workers, headers, updateRoutes, promptCache, options={}) {
+  const text = options.text ?? fs.readFileSync(path.join(root,'config','models.ini'),'utf8');
+  const slots=workers.map(worker=>worker.slot);
+  const {parts} = splitPresets(text,slots,workers[0]?.devices);
+  const selected = options.slots ? workers.filter(worker=>options.slots.includes(worker.slot)) : workers;
+  const previous = selected.map(worker=>fs.readFileSync(worker.presetPath));
   const reloadAll = async () => {
-    const results = await Promise.allSettled(workers.map(reload));
+    const results = await Promise.allSettled(workers.map(worker=>jsonRequest(worker.port,
+      selected.includes(worker) ? '/models?reload=1' : '/v1/models',headers())));
     const failure = results.find(result=>result.status==='rejected');
     if (failure) throw failure.reason;
     return results.map(result=>result.value);
   };
   try {
-    files.forEach((file,i)=>{
-      const preset = workers.length === 2 ? preparePreset(parts[i],{loadLastModel:false,idleMinutes:0},null).text : parts[i];
-      fs.writeFileSync(file,preset,'utf8');
+    selected.forEach((worker,index)=>{
+      const part=parts[slots.indexOf(worker.slot)];
+      const preset=workers.length>1 || options.slots ? preparePreset(part,{loadLastModel:false,idleMinutes:0},null).text : part;
+      const prepared = promptCache ? promptCache.applyPreset(preset) : preset;
+      const next = options.profiles ? mergeProfileSections(previous[index].toString('utf8'),prepared,options.profiles) : prepared;
+      fs.writeFileSync(worker.presetPath,next,'utf8');
     });
-    updateRoutes(await reloadAll());
+    updateRoutes(await reloadAll(),options.slots);
   } catch(error) {
-    files.forEach((file,i)=>fs.writeFileSync(file,previous[i]));
-    updateRoutes(await reloadAll());
+    selected.forEach((worker,i)=>fs.writeFileSync(worker.presetPath,previous[i]));
+    updateRoutes(await reloadAll(),options.slots);
     throw error;
   }
 }
@@ -282,4 +358,4 @@ function watchStop(root, stop) {
 }
 
 
-module.exports = {readConfig, workerDirectory, splitPresets, deviceListed, jsonRequest, startWorkers, stopWorkers, reloadWorkers, watchStop};
+module.exports = {readConfig, workerDirectory, workerPlan, splitPresets, deviceListed, jsonRequest, startWorkers, stopWorkers, reloadWorkers, watchStop};

@@ -1,0 +1,4 @@
+1.0.5
+- Filter the model catalog by tool calls and reasoning independently or together. The filters use Hugging Face tags and model cards for the loaded results.
+- Under My Models, capability badges distinguish Supported, Not supported, and Unknown. Hover over a badge to see its source. Unloaded models can also show evidence from the GGUF chat template.
+- When you edit or delete a profile, the managed model server updates the affected profiles while it runs. Other models remain available.

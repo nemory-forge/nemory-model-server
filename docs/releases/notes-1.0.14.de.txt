@@ -1,0 +1,2 @@
+Serverinformationen und Profilverwaltung haben einheitliche /v1-Pfade. Die bisherigen URLs bleiben als Aliase verfügbar.
+Der Modellkatalog zeigt nur Client-Metadaten. Lokale Pfade, Startargumente und Presets bleiben im Zugriff der Windows-App. Einzelne Profile lassen sich direkt abrufen.

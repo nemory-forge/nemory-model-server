@@ -107,7 +107,11 @@ impl Stage {
     }
 }
 
-fn consume_bundle(stream: &mut impl Read, manifest: BundleManifest, mut stage: Option<&mut Stage>) -> Result<Vec<PayloadFile>, String> {
+fn consume_bundle(stream: &mut impl Read, manifest: BundleManifest, mut stage: Option<&mut Stage>, mut report: impl FnMut(u64, u64)) -> Result<Vec<PayloadFile>, String> {
+    let total = manifest.files.iter().try_fold(0u64, |sum, entry| sum.checked_add(entry.size))
+        .ok_or("Ungültige Gesamtgröße des Setup-Pakets.")?;
+    let mut processed = 0;
+    report(processed, total);
     let mut seen = HashSet::new(); let mut files = Vec::with_capacity(manifest.files.len());
     for entry in manifest.files {
         let relative = PathBuf::from(&entry.path);
@@ -119,7 +123,15 @@ fn consume_bundle(stream: &mut impl Read, manifest: BundleManifest, mut stage: O
             Some(stage.create_file(&relative)?)
         } else { None };
         let mut hash = Sha256::new(); let mut remaining = entry.size; let mut buf = [0u8; 64 * 1024];
-        while remaining > 0 { let n = remaining.min(buf.len() as u64) as usize; stream.read_exact(&mut buf[..n]).map_err(|_| "Paketdatei ist unvollständig.")?; hash.update(&buf[..n]); if let Some(output) = &mut output { output.write_all(&buf[..n]).map_err(|e| e.to_string())?; } remaining -= n as u64; }
+        while remaining > 0 {
+            let size = remaining.min(buf.len() as u64) as usize;
+            stream.read_exact(&mut buf[..size]).map_err(|_| "Paketdatei ist unvollständig.")?;
+            hash.update(&buf[..size]);
+            if let Some(output) = &mut output { output.write_all(&buf[..size]).map_err(|e| e.to_string())?; }
+            remaining -= size as u64;
+            processed += size as u64;
+            report(processed, total);
+        }
         let digest: [u8; 32] = hash.finalize().into();
         let encoded = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
         if encoded != entry.sha256 { return Err("Die Prüfsumme einer Paketdatei stimmt nicht.".into()); }
@@ -174,7 +186,7 @@ pub(crate) fn validate_bundle(path: &Path) -> Result<Vec<PayloadFile>, String> {
 
 pub(crate) fn validate_stream(stream: &mut impl Read) -> Result<Vec<PayloadFile>, String> {
     let manifest = read_manifest(stream)?;
-    consume_bundle(stream, manifest, None)
+    consume_bundle(stream, manifest, None, |_, _| {})
 }
 
 /// Experimental extraction to a fresh destination using a protected temporary
@@ -207,6 +219,10 @@ impl Drop for InstallTransaction {
 }
 
 pub(crate) fn install_transaction(stream: &mut impl Read, target: &Path) -> Result<InstallTransaction, String> {
+    install_transaction_reporting(stream, target, |_, _| {})
+}
+
+pub(crate) fn install_transaction_reporting(stream: &mut impl Read, target: &Path, report: impl FnMut(u64, u64)) -> Result<InstallTransaction, String> {
     if !target.is_absolute() || target.file_name().is_none() || target.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("Bitte einen gültigen absoluten Installationsordner wählen.".into());
     }
@@ -225,7 +241,7 @@ pub(crate) fn install_transaction(stream: &mut impl Read, target: &Path) -> Resu
     let root = Directory::open_root(&parent)?;
     let mut stage = Stage::new(&root, &format!(".nemory-install-{suffix}"))?;
     let result = (|| -> Result<Vec<PayloadFile>, String> {
-        let files = consume_bundle(stream, manifest, Some(&mut stage))?;
+        let files = consume_bundle(stream, manifest, Some(&mut stage), report)?;
         root.verify_path(&parent)?;
         stage.seal();
         stage.directories[0].handle.as_ref().ok_or("Installationsordner ist geschlossen.")?.publish(&root, target_name)?;
@@ -262,28 +278,39 @@ pub(crate) fn remove_payload(root: &Path, files: &[PayloadFile]) -> Result<Vec<P
 }
 
 pub(crate) fn remove_from_directory(root: &Directory, files: &[PayloadFile]) -> Result<Vec<PathBuf>, String> {
+    remove_from_directory_reporting(root, files, |_, _| {})
+}
+
+pub(crate) fn remove_from_directory_reporting(root: &Directory, files: &[PayloadFile], mut report: impl FnMut(u64, u64)) -> Result<Vec<PathBuf>, String> {
     let mut seen = HashSet::new();
     for file in files {
         if !relative_file(&file.relative) || !seen.insert(file.relative.to_string_lossy().replace('/', "\\").to_lowercase()) {
             return Err("Ungültige Dateiliste für die Deinstallation.".into());
         }
     }
-    let mut retained = Vec::new();
-    for file in files {
+    let remove_file = |file: &PayloadFile| -> Result<bool, String> {
         let mut opened = Vec::new(); let mut failed = false;
         for component in file.relative.parent().ok_or("Ungültiger Dateipfad.")?.components() {
             let name = component.as_os_str().to_str().ok_or("Ungültiger Dateipfad.")?;
             let current = opened.last().unwrap_or(root);
             match current.open_directory(name) { Ok(directory) => opened.push(directory), Err(_) => { failed = true; break; } }
         }
-        if failed { retained.push(file.relative.clone()); continue; }
+        if failed { return Ok(false); }
         let current = opened.last().unwrap_or(root);
         let name = file.relative.file_name().and_then(|x| x.to_str()).ok_or("Ungültiger Dateipfad.")?;
-        let mut input = match current.open_file(name) { Ok(input) => input, Err(_) => { retained.push(file.relative.clone()); continue; } };
+        let mut input = match current.open_file(name) { Ok(input) => input, Err(_) => return Ok(false) };
         let mut hash = Sha256::new(); let mut buf = [0u8; 64 * 1024];
         loop { let n = input.read(&mut buf).map_err(|e| e.to_string())?; if n == 0 { break; } hash.update(&buf[..n]); }
-        if hash.finalize().as_slice() != file.sha256 { retained.push(file.relative.clone()); continue; }
+        if hash.finalize().as_slice() != file.sha256 { return Ok(false); }
         mark_delete(&input)?;
+        Ok(true)
+    };
+    let mut retained = Vec::new();
+    let total = files.len() as u64;
+    report(0, total);
+    for (index, file) in files.iter().enumerate() {
+        if !remove_file(file)? { retained.push(file.relative.clone()); }
+        report(index as u64 + 1, total);
     }
     Ok(retained)
 }

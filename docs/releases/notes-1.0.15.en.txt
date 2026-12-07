@@ -1,0 +1,2 @@
+The Overview now has a Restart button for the running model server. The app asks for confirmation and shows a spinner for the active start, stop, or restart action.
+The legacy network aliases for profile management, the model catalog, and server information have been removed. Clients use the documented /v1 paths.

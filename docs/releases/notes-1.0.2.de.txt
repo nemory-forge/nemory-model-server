@@ -1,0 +1,2 @@
+- Die Profilverwaltung lässt sich jetzt pro API-Schlüssel im Dialog „Schlüssel bearbeiten“ freigeben. Änderungen gelten ab der nächsten Anfrage.
+- Der Server meldet die Freigabe über HTTPS. HTTP und Schlüssel ohne Freigabe erhalten bei Kontextänderungen einen einheitlichen Fehlercode mit Anfrage-ID.

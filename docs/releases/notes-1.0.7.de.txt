@@ -1,0 +1,4 @@
+1.0.7 – Fix für 1.0.6
+- Der Modellkatalog liest das angegebene Basismodell auch direkt aus der Modellkarte. Typ und Fähigkeiten aus dieser Quelle sind als „Laut Basismodell“ gekennzeichnet.
+- Modellkatalog und „Meine Modelle“ fassen fehlende Fähigkeitsangaben in einem Badge zusammen. Bei JSON-Schema steht ohne bestätigte Profilangabe „Laufzeitabhängig“.
+- Ein kurzer Hinweis erklärt im Modellkatalog, wovon die Kompatibilität mit dem Server abhängt.

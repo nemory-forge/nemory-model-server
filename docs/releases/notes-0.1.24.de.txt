@@ -1,0 +1,3 @@
+- Die Aktivitätsansicht zeigt aufklappbare Anfragedetails mit UTC-Zeitstempeln, Anfrage-ID sowie HTTP- und Backend-Status.
+- API-Clients können Anfragen per Korrelations-ID zuordnen. Backend-Fehler liefern einen Fehlercode und die Anfrage-ID.
+- Parser- und Vorlagenfehler lassen sich anhand von Rollen, Tool-Aufrufzahlen und Reasoning-Einstellungen eingrenzen. Die Diagnose speichert keine Chattexte, Tool-Argumente oder API-Schlüssel.

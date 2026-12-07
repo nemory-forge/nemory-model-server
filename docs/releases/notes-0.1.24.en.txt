@@ -1,0 +1,3 @@
+- Expand request details in Activity to see UTC timestamps, the request ID, and the HTTP and backend status.
+- API clients can link related requests with a correlation ID. Backend failures include an error code and the request ID.
+- Role, tool call, and reasoning metadata help diagnose response parser and template errors. The diagnostics omit chat content, tool arguments, and API keys.

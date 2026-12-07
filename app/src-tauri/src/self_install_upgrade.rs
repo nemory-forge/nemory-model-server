@@ -162,6 +162,101 @@ async fn signed_update_gate_swaps_only_valid_local_fixture(){
 }
 
 #[cfg(test)]
+#[tokio::test]
+#[ignore = "requires two local release installers and a signature made with the isolated test key"]
+async fn signed_release_packages_install_upgrade_and_uninstall_in_isolation() {
+    use std::{fs, io::{Read, Write}, net::TcpListener};
+    use winreg::{RegKey, enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_CREATED_NEW_KEY}};
+    use crate::{self_install::verify_installed_payload, self_install_embedded::LockedBundle,
+        self_install_lifecycle::{install_embedded_and_register, uninstall_and_unregister},
+        self_install_registry::{registered_files, update_registry_recovery}};
+
+    let old = std::env::var_os("NMS_TEST_RELEASE_OLD").expect("old installer");
+    let new = std::path::PathBuf::from(std::env::var_os("NMS_TEST_RELEASE_NEW").expect("new installer"));
+    let signature = fs::read_to_string(std::env::var_os("NMS_TEST_RELEASE_SIGNATURE").expect("test signature")).unwrap();
+    let old_version = std::env::var("NMS_TEST_RELEASE_OLD_VERSION").unwrap();
+    let new_version = std::env::var("NMS_TEST_RELEASE_NEW_VERSION").unwrap();
+    let test_key = std::env::var_os("NMS_TEST_RELEASE_PUBLIC_KEY")
+        .map(|path| fs::read_to_string(path).expect("isolated public key"))
+        .unwrap_or_else(|| include_str!("../tests/fixtures/update-test.pub").to_owned());
+    let name = format!("nms-release-lifecycle-{}-{}", std::process::id(), getrandom::u64().unwrap());
+    let base = std::env::temp_dir().join(&name);
+    fs::create_dir(&base).unwrap();
+    let target = base.join("installed");
+    let registry = RegKey::predef(HKEY_CURRENT_USER);
+    let branch = format!("Software\\{name}");
+    let (parent, disposition) = registry.create_subkey_with_flags(&branch, KEY_ALL_ACCESS).unwrap();
+    assert_eq!(disposition, REG_CREATED_NEW_KEY);
+
+    let fresh = base.join("fresh");
+    let fresh_files = install_embedded_and_register(&new, &fresh, &parent, "Fresh", &new_version).unwrap();
+    {
+        let installed = Directory::open_root(&fresh).unwrap();
+        verify_installed_payload(&installed, &fresh_files).unwrap();
+    }
+    assert_eq!(parent.open_subkey("Fresh").unwrap().get_value::<String, _>("DisplayVersion").unwrap(), new_version);
+    assert!(uninstall_and_unregister(&fresh, &parent, "Fresh").unwrap().is_empty());
+    assert!(!fresh.exists());
+
+    let entry = "Owned";
+    let old_files = install_embedded_and_register(std::path::Path::new(&old), &target, &parent, entry, &old_version).unwrap();
+    let active = Directory::open_root(&target).unwrap();
+    verify_installed_payload(&active, &old_files).unwrap();
+    let profile = base.join("profile.ini");
+    let model = base.join("model.gguf");
+    fs::write(&profile, b"keep profile").unwrap();
+    fs::write(&model, b"keep model").unwrap();
+    assert!(crate::app_updates::verify_tauri_signature(fs::File::open(&new).unwrap(), &test_key, "invalid", &new_version).is_err());
+    assert!(crate::app_updates::verify_tauri_signature(fs::File::open(&new).unwrap(), &test_key, &signature, &old_version).is_err());
+    verify_installed_payload(&active, &old_files).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = [0; 4096];
+        let _ = socket.read(&mut request).unwrap();
+        let mut source = fs::File::open(new).unwrap();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            source.metadata().unwrap().len()).unwrap();
+        std::io::copy(&mut source, &mut socket).unwrap();
+    });
+    let downloaded = base.join("download.exe");
+    let output = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&downloaded).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let verified = crate::app_updates::download_verified_into(&client, &format!("http://{addr}/test"), output,
+        &test_key, &signature, &new_version, |_| {}).await.unwrap();
+    drop(verified);
+    server.join().unwrap();
+
+    let stage = base.join("stage");
+    let backup_path = base.join("backup");
+    fs::create_dir(&backup_path).unwrap();
+    let mut bundle = LockedBundle::open(&downloaded).unwrap();
+    let new_files = bundle.transaction(&stage).unwrap().commit();
+    assert_ne!(old_files.iter().find(|f| f.relative == std::path::Path::new("app.exe")).unwrap().sha256,
+        new_files.iter().find(|f| f.relative == std::path::Path::new("app.exe")).unwrap().sha256);
+    let staging = Directory::open_root(&stage).unwrap();
+    let backup = Directory::open_root(&backup_path).unwrap();
+    update_registry_recovery::begin(&parent, entry, &target).unwrap();
+    let swap = apply(&active, &staging, &backup, &old_files, &new_files, None).unwrap();
+    update_registry_recovery::install_metadata(&parent, entry, &target, &new_files, &new_version).unwrap();
+    update_registry_recovery::finish(&parent, entry, &target).unwrap();
+    swap.commit();
+    assert_eq!(parent.open_subkey(entry).unwrap().get_value::<String, _>("DisplayVersion").unwrap(), new_version);
+    verify_installed_payload(&active, &registered_files(&parent, entry).unwrap()).unwrap();
+    drop((bundle, active, staging, backup));
+
+    assert!(uninstall_and_unregister(&target, &parent, entry).unwrap().is_empty());
+    assert!(!target.exists());
+    assert_eq!(fs::read(profile).unwrap(), b"keep profile");
+    assert_eq!(fs::read(model).unwrap(), b"keep model");
+    drop(parent);
+    registry.delete_subkey(branch).unwrap();
+    remove_update_fixture(&base);
+}
+
+#[cfg(test)]
 #[test]
 fn upgrade_refuses_to_overwrite_a_foreign_file_and_rolls_back(){
  use sha2::{Digest,Sha256};

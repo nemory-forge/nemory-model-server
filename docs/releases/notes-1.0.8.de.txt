@@ -1,0 +1,3 @@
+Modellnamen in der Auswahl zeigen Modell und Quantisierung. Kontextwerte bleiben in den Profildetails und in der API verfügbar.
+Meine Modelle zeigt bestätigte Reasoning-Stufen und ihren Standard. Eine explizite API-Vorgabe hat Vorrang vor dem gespeicherten Standard.
+Die Anfragedetails zeigen Wartezeit, Modellladen, Backend-Header und das erste Streaming-Ereignis. Ein Kontextüberlauf hat einen eigenen API-Fehlercode.

@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { capabilityBadges, fileBadges, modelType, modelVariants, projectorFiles } from './catalog';
+import { capabilityBadges, catalogCardEvidence, fileBadges, modelDetailBadges, modelType, modelVariants, profileDisplayLabel, projectorFiles } from './catalog';
 
 describe('Modellkatalog: nachvollziehbare Kennzeichnung', () => {
+  it('displays the model and quantization independently of the profile ID', () => {
+    expect(profileDisplayLabel({id:'qwen3-4b-q4_k_m-8k',displayName:'Qwen3 4B',quantization:'Q4_K_M'})).toBe('Qwen3 4B · Q4_K_M');
+    expect(profileDisplayLabel({id:'qwen3-4b-q4_k_m-8k',quantization:'Q4_K_M'})).toBe('qwen3-4b-q4_k_m');
+    expect(profileDisplayLabel({id:'custom-profile'})).toBe('custom-profile');
+  });
   it('unterscheidet Text, Audio, Bild und Embeddings anhand des Hub-Typs', () => {
     expect(modelType('text-generation').label).toContain('Text');
     expect(modelType('automatic-speech-recognition').label).toBe('Sprache → Text');
@@ -18,29 +23,97 @@ describe('Modellkatalog: nachvollziehbare Kennzeichnung', () => {
   });
   it('kennzeichnet Fähigkeiten nur mit passenden Hub-Angaben und behandelt fehlende Daten als unbekannt', () => {
     const badges = capabilityBadges('text-generation', ['tool-use']);
-    expect(badges.find(b => b.label.startsWith('Tool-Aufrufe'))?.label).toContain('Hub-Angabe');
+    expect(badges[1]).toMatchObject({label:'Tool-Aufrufe: Unterstützt', detail:expect.stringContaining('Hugging-Face-Metadatum')});
     expect(badges.find(b => b.label.startsWith('Bildeingabe'))?.label).toContain('Unbekannt');
-    expect(capabilityBadges('image-text-to-text')[0].label).toContain('Hub-Angabe');
+    expect(capabilityBadges('image-text-to-text')[0].label).toContain('Unterstützt');
   });
   it('shows the source of a capability and prefers the active profile report over Hub claims', () => {
     const fromHub = capabilityBadges(null, ['Thinking', 'Tool-Calling', 'json-schema'], {projector:'available'});
-    expect(fromHub[0].label).toBe('Vision: Zusatzdatei angeboten');
-    expect(fromHub[1].label).toBe('Tool-Aufrufe: Hub-Angabe');
-    expect(fromHub[2].label).toBe('Reasoning: Hub-Angabe');
-    expect(fromHub[3].label).toBe('JSON-Schema: Hub-Angabe');
+    expect(fromHub[0]).toMatchObject({label:'Bildeingabe (Vision): Unbekannt', detail:expect.stringContaining('angeboten')});
+    expect(fromHub[1].label).toBe('Tool-Aufrufe: Unterstützt');
+    expect(fromHub[2].label).toBe('Reasoning: Unbekannt');
+    expect(fromHub[3].label).toBe('JSON-Schema: Unterstützt');
     const fromProfile = capabilityBadges('image-text-to-text', [], {
       reported: {vision:false, tools:true, reasoningControl:true, audioInput:false},
       projector:'configured',
     });
     expect(fromProfile.map(b => b.label)).toEqual([
-      'Bildeingabe (Vision): Laut Server nicht verfügbar',
-      'Tool-Aufrufe: Laut Server verfügbar',
-      'Reasoning-Steuerung: Laut Server verfügbar',
+      'Bildeingabe (Vision): Nicht unterstützt',
+      'Tool-Aufrufe: Unterstützt',
+      'Reasoning: Unbekannt',
       'JSON-Schema: Unbekannt',
-      'Audio-Eingabe: Laut Server nicht verfügbar',
+      'Audio-Eingabe: Nicht unterstützt',
       'Audio-Ausgabe: Unbekannt',
     ]);
-    expect(capabilityBadges(null, [], {projector:'configured'})[0].label).toBe('Vision: Zusatzdatei zugeordnet');
+    expect(capabilityBadges(null, [], {projector:'configured'})[0].detail).toContain('zugeordnet');
+  });
+  it('distinguishes model-card statements from verified profile capabilities', () => {
+    const readme='## Switching Between Thinking and Non-Thinking Mode\n\nQwen3 excels in tool calling capabilities.';
+    expect(capabilityBadges(null,[],{readme})[1]).toMatchObject({label:'Tool-Aufrufe: Unterstützt', detail:expect.stringContaining('Modellkarte')});
+    expect(capabilityBadges(null,[],{readme})[2].label).toBe('Reasoning: Unbekannt');
+    const releaseCard='- **Expertise in agent capabilities**, enabling precise integration with external tools in both thinking and unthinking modes.';
+    expect(capabilityBadges(null,[],{readme:releaseCard})[1].label).toBe('Tool-Aufrufe: Unterstützt');
+    const fenced='~~~text\nThis example supports tool calling.\n~~~\nThis model does not support tool calling.';
+    expect(capabilityBadges(null,[],{readme:fenced})[1].label).toBe('Tool-Aufrufe: Nicht unterstützt');
+    expect(capabilityBadges(null,[],{readme:'This model does not support tool calling with batched requests.'})[1].label).toBe('Tool-Aufrufe: Unbekannt');
+    const conflicting = `${readme}\nThis model does not support tool calling.`;
+    expect(capabilityBadges(null,['tool-use'],{readme:conflicting})[1].label).toBe('Tool-Aufrufe: Unbekannt');
+    const verified=capabilityBadges(null,[],{readme,reported:{tools:false},confirmed:{toolCalls:true,reasoning:{mode:'fixed'}}});
+    expect(verified[1].label).toBe('Tool-Aufrufe: Unterstützt');
+    expect(verified[2]).toMatchObject({label:'Reasoning: Unterstützt',detail:expect.stringContaining('fest aktiv')});
+  });
+  it('shows declared Reasoning in the catalog and only verified Reasoning for profiles', () => {
+    const readme='Reasoning: Supported.';
+    const badges=modelDetailBadges(null,['thinking'],{...catalogCardEvidence({readme}),catalog:true,hubTemplate:{reasoning:true}});
+    expect(badges.some(badge=>badge.label==='Reasoning: Unterstützt · Laut Hugging Face')).toBe(true);
+    expect(modelDetailBadges(null,[],{readme:'Thinking mode is on by default and can be disabled per request.',catalog:true})
+      .some(badge=>badge.label==='Reasoning: Unterstützt · Laut Hugging Face')).toBe(true);
+    expect(modelDetailBadges(null,[],{readme:'Reasoning: No.',catalog:true}).some(badge=>badge.label.startsWith('Reasoning'))).toBe(false);
+    expect(modelDetailBadges(null,['reasoning'],{readme,template:{reasoning:true}})).toEqual([]);
+    expect(modelDetailBadges(null,[],{confirmed:{reasoning:false}}).map(badge=>badge.label)).toEqual(['Reasoning: Nicht unterstützt']);
+  });
+  it('resolves all six catalog badges and reports where the evidence came from',()=>{
+    const readme=[
+      '| Vision | ✅ Yes |', '| Tool calling | Supported |', '| Thinking mode | No |',
+      '| JSON Schema | Yes |', '| Audio input | ✅ |', '| Audio output | ❌ |',
+    ].join('\n');
+    const badges=capabilityBadges(null,[],{readme,catalog:true});
+    expect(badges.map(badge=>badge.label)).toEqual([
+      'Bildeingabe (Vision): Unterstützt', 'Tool-Aufrufe: Unterstützt', 'Reasoning: Nicht unterstützt',
+      'JSON-Schema: Unterstützt · Laut Modellkarte', 'Audio-Eingabe: Unterstützt', 'Audio-Ausgabe: Nicht unterstützt',
+    ]);
+    const directions=capabilityBadges(null,[],{readme:'### ASR (audio -> text)\n### TTS (text → audio)',catalog:true});
+    expect(directions[4].label).toBe('Audio-Eingabe: Unterstützt');
+    expect(directions[5].label).toBe('Audio-Ausgabe: Unterstützt');
+    const template=capabilityBadges(null,[],{catalog:true,hubTemplate:{vision:true,tools:true,reasoning:true,audioInput:true}});
+    expect(template[1].detail).toContain('auf Hugging Face veröffentlichte Chat-Vorlage');
+    expect(template[3].label).toBe('JSON-Schema: Laufzeitabhängig');
+    expect(template[5].label).toBe('Audio-Ausgabe: Unbekannt');
+    const conflict=capabilityBadges(null,['reasoning'],{catalog:true,hubTemplate:{reasoning:true},readme:'Reasoning: Not supported.'});
+    expect(conflict[2].label).toBe('Reasoning: Unbekannt');
+    expect(capabilityBadges(null,['json mode','audio','speech'],{catalog:true})[3].label).toBe('JSON-Schema: Laufzeitabhängig');
+  });
+  it('distinguishes no reasoning_effort parameter from no reasoning capability', () => {
+    const reported = {reasoningControl:false, tools:false};
+    const template = {tools:true, reasoning:true};
+    expect(capabilityBadges(null,[],{reported})[2].label).toBe('Reasoning: Unbekannt');
+    const badges = capabilityBadges(null,[],{reported,template});
+    expect(badges[1].label).toBe('Tool-Aufrufe: Nicht unterstützt');
+    expect(badges[2].label).toBe('Reasoning: Unbekannt');
+    expect(capabilityBadges(null,[],{reported,template,confirmed:{reasoning:false}})[2].label).toBe('Reasoning: Nicht unterstützt');
+  });
+  it('uses the declared base source only when the variant has no direct evidence', () => {
+    const evidence = catalogCardEvidence({readme:'This model does not support tool calling.',baseModel:{repo:'openai/example',
+      readme:'- **Configurable reasoning effort:**\n- Use the native capabilities for function calling.',tags:[]}});
+    const badges = capabilityBadges(null, ['structured-outputs'], {...evidence,catalog:true});
+    expect(badges[1].label).toBe('Tool-Aufrufe: Nicht unterstützt');
+    expect(badges[2].label).toBe('Reasoning: Unbekannt');
+    expect(badges[3].label).toBe('JSON-Schema: Laufzeitabhängig');
+    expect(capabilityBadges(null,[],{confirmed:{jsonSchema:true}})[3].label).toBe('JSON-Schema: Unterstützt');
+    const profile = modelDetailBadges(null,[],{profileSchema:true,confirmed:{jsonSchema:false},template:{tools:true}});
+    expect(profile.map(badge => badge.label)).toEqual([
+      'Tool-Aufrufe: Unterstützt', 'JSON-Schema: Nicht unterstützt',
+    ]);
   });
   it('schlägt nur eine vollständige Variante vor und fasst ihre Teile zusammen',()=>{
     const hash='a'.repeat(64);const files=[{path:'model-Q4_K_M-00001-of-00002.gguf',size:100,sha256:hash},{path:'model-Q4_K_M-00002-of-00002.gguf',size:150,sha256:hash},{path:'model-Q8_0.gguf',size:400,sha256:hash},{path:'mmproj-F16.gguf',size:20,sha256:hash},{path:'mmproj-Q8.gguf',size:10,sha256:hash},{path:'mtp-extra.gguf',size:1,sha256:hash}];

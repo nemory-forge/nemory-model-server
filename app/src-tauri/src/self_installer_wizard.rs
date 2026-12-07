@@ -1,8 +1,27 @@
 //! Experimental standalone elevated frontend for the self-written installer.
 use std::{fs,path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,Ordering}}};
 use tauri::Manager;
+use tauri::ipc::Channel;
+use crate::self_install_progress::{SetupPhase, SetupProgress};
+use crate::setup_update::{self, RegisteredSetup};
 
-struct SetupState{source:PathBuf,installed:Option<PathBuf>,busy:Arc<AtomicBool>,package:Option<Arc<std::sync::Mutex<crate::self_install_embedded::LockedBundle>>>,cleanup:Arc<std::sync::Mutex<Option<crate::self_install_data::CleanupPlan>>>}
+fn progress_reporter(channel: Channel<SetupProgress>) -> impl FnMut(SetupProgress) {
+    let mut last = None::<(SetupProgress, std::time::Instant)>;
+    move |progress| {
+        let now = std::time::Instant::now();
+        if last.is_some_and(|(previous, at)| {
+            previous.phase == progress.phase && previous.total == progress.total
+                && progress.completed != progress.total
+                && now.duration_since(at) < std::time::Duration::from_millis(80)
+        }) {
+            return;
+        }
+        let _ = channel.send(progress);
+        last = Some((progress, now));
+    }
+}
+
+struct SetupState{source:PathBuf,installed:Option<PathBuf>,update:Result<Option<RegisteredSetup>,String>,busy:Arc<AtomicBool>,package:Option<Arc<std::sync::Mutex<crate::self_install_embedded::LockedBundle>>>,cleanup:Arc<std::sync::Mutex<Option<crate::self_install_data::CleanupPlan>>>}
 struct BusyGuard(Arc<AtomicBool>);impl Drop for BusyGuard{fn drop(&mut self){self.0.store(false,Ordering::SeqCst)}}
 
 fn default_program_directory(name: &str) -> Result<PathBuf, String> {
@@ -36,6 +55,17 @@ impl Drop for TemporaryWebviewDir{fn drop(&mut self){
 fn installer_info(app:tauri::AppHandle,window:tauri::WebviewWindow)->Result<serde_json::Value,String>{
  if window.label()!="installer"{return Err("Setup ist nicht aktiv.".into())}
  let state=app.state::<SetupState>();if let Some(ref installed)=state.installed{let language=crate::localization::from_installation(installed).unwrap_or_else(crate::localization::windows_language);let result=crate::self_install_data::discover(installed);let (locations,location_error)=match result{Ok(data)=>(Some(data),None),Err(error)=>(None,Some(error))};return Ok(serde_json::json!({"defaultDir":installed.to_string_lossy(),"version":app.package_info().version.to_string(),"mode":"uninstall","language":language,"dataLocations":locations,"dataLocationsError":location_error}))}
+ if let Some(installed)=state.update.as_ref().map_err(Clone::clone)? {
+  let version=setup_update::version()?;
+  let message=match version.cmp_precedence(&installed.version) {
+   std::cmp::Ordering::Greater=>None,
+   std::cmp::Ordering::Equal=>Some("Diese Version ist bereits installiert."),
+   std::cmp::Ordering::Less=>Some("Die installierte Version ist neuer als dieses Setup."),
+  };
+  return Ok(serde_json::json!({"mode":"update","defaultDir":installed.target,"version":version.to_string(),
+   "installedVersion":installed.version.to_string(),"updateBlocked":message,
+   "language":crate::localization::from_installation(&installed.target).unwrap_or_else(crate::localization::windows_language)}));
+ }
  let name=app.config().product_name.as_deref().unwrap_or("Nemory Model Server");
  Ok(serde_json::json!({"defaultDir":default_program_directory(name)?.to_string_lossy(),"version":app.package_info().version.to_string(),"mode":"install","language":crate::localization::windows_language()}))
 }
@@ -49,12 +79,30 @@ fn validate_destination(path:&Path)->Result<(),String>{
 }
 
 #[tauri::command]
-async fn installer_install(app:tauri::AppHandle,window:tauri::WebviewWindow,directory:String,language:Option<String>)->Result<Vec<String>,String>{
+async fn installer_install(app:tauri::AppHandle,window:tauri::WebviewWindow,directory:String,language:Option<String>,progress:Channel<SetupProgress>)->Result<Vec<String>,String>{
  if window.label()!="installer"{return Err("Setup ist nicht aktiv.".into())}
- let state=app.state::<SetupState>();if state.installed.is_some(){return Err("Installation ist in diesem Fenster nicht verfügbar.".into())}if state.busy.compare_exchange(false,true,Ordering::SeqCst,Ordering::SeqCst).is_err(){return Err("Die Installation läuft bereits.".into())}
+ let state=app.state::<SetupState>();if state.installed.is_some()||state.update.as_ref().map_err(Clone::clone)?.is_some(){return Err("Installation ist in diesem Fenster nicht verfügbar.".into())}if state.busy.compare_exchange(false,true,Ordering::SeqCst,Ordering::SeqCst).is_err(){return Err("Die Installation läuft bereits.".into())}
  let locale=match language.as_deref(){Some("de")=> "de",Some("en")=> "en",_=>crate::localization::windows_language()};
  let guard=BusyGuard(state.busy.clone());let package=state.package.clone().ok_or("Setup-Paket ist nicht verfügbar.")?;
- tauri::async_runtime::spawn_blocking(move||{let _guard=guard;perform_install(&package,&directory,locale)}).await.map_err(|_|"Installation konnte nicht abgeschlossen werden.".to_string())?
+ tauri::async_runtime::spawn_blocking(move||{let _guard=guard;perform_install(&package,&directory,locale,progress_reporter(progress))}).await.map_err(|_|"Installation konnte nicht abgeschlossen werden.".to_string())?
+}
+#[tauri::command]
+async fn installer_update(app:tauri::AppHandle,window:tauri::WebviewWindow,progress:Channel<SetupProgress>)->Result<(),String>{
+ if window.label()!="installer"{return Err("Setup ist nicht aktiv.".into())}
+ let state=app.state::<SetupState>();
+ let installed=state.update.as_ref().map_err(Clone::clone)?.clone().ok_or("Hier ist kein Setup-Update verfügbar.")?;
+ let version=setup_update::version()?;
+ if !version.cmp_precedence(&installed.version).is_gt(){return Err("Die Updateversion ist nicht neuer als die installierte Version.".into())}
+ if state.busy.compare_exchange(false,true,Ordering::SeqCst,Ordering::SeqCst).is_err(){return Err("Eine andere Aktion läuft bereits.".into())}
+ let guard=BusyGuard(state.busy.clone());
+ let source=state.source.clone();
+ let mut report=progress_reporter(progress);
+ report(SetupProgress::pending(SetupPhase::FetchingSignature));
+ let signature=setup_update::signature(&source,&version).await?;
+ tauri::async_runtime::spawn_blocking(move||{
+  let _guard=guard;
+  setup_update::perform(&source,&installed,&version,&signature,report)
+ }).await.map_err(|_|"Das Update konnte nicht abgeschlossen werden.".to_string())?
 }
 #[tauri::command]
 async fn prepare_uninstall_data(app:tauri::AppHandle,window:tauri::WebviewWindow)->Result<crate::self_install_data::CleanupSummary,String>{
@@ -65,12 +113,12 @@ async fn prepare_uninstall_data(app:tauri::AppHandle,window:tauri::WebviewWindow
  tauri::async_runtime::spawn_blocking(move||{let _guard=guard;ensure_installed_app_stopped(&installed)?;let review=crate::self_install_data::discover(&installed)?;let (plan,summary)=crate::self_install_data::prepare(&installed,&review)?;*stored.lock().map_err(|_|"Löschvorschau ist nicht verfügbar.")?=Some(plan);Ok(summary)}).await.map_err(|_|"Löschvorschau konnte nicht erstellt werden.".to_string())?
 }
 #[tauri::command]
-async fn installer_uninstall(app:tauri::AppHandle,window:tauri::WebviewWindow,remove_server:Option<bool>,remove_models:Option<bool>)->Result<Vec<String>,String>{
+async fn installer_uninstall(app:tauri::AppHandle,window:tauri::WebviewWindow,remove_server:Option<bool>,remove_models:Option<bool>,progress:Channel<SetupProgress>)->Result<Vec<String>,String>{
  if window.label()!="installer"{return Err("Deinstallation ist nicht aktiv.".into())}
  let state=app.state::<SetupState>();let installed=state.installed.clone().ok_or("Deinstallation ist in diesem Fenster nicht verfügbar.")?;
  if state.busy.compare_exchange(false,true,Ordering::SeqCst,Ordering::SeqCst).is_err(){return Err("Die Deinstallation läuft bereits.".into())}
  let guard=BusyGuard(state.busy.clone());let source=state.source.clone();let remove_server=remove_server.unwrap_or(false);let remove_models=remove_models.unwrap_or(false);let plan=if remove_server||remove_models{Some(state.cleanup.lock().map_err(|_|"Löschvorschau ist nicht verfügbar.")?.as_ref().cloned().ok_or("Bitte zuerst die Speicherorte prüfen.")?)}else{None};
- tauri::async_runtime::spawn_blocking(move||{let _guard=guard;perform_uninstall(&source,&installed,plan,remove_server,remove_models)}).await.map_err(|_|"Deinstallation konnte nicht abgeschlossen werden.".to_string())?
+ tauri::async_runtime::spawn_blocking(move||{let _guard=guard;perform_uninstall(&source,&installed,plan,remove_server,remove_models,progress_reporter(progress))}).await.map_err(|_|"Deinstallation konnte nicht abgeschlossen werden.".to_string())?
 }
 fn remove_owned_autostart(installed: &Path) -> Result<(), String> {
     use std::process::Stdio;
@@ -109,33 +157,41 @@ pub(crate) fn ensure_installed_app_stopped(installed:&Path)->Result<(),String>{
  if !check.success(){return Err("Bitte die installierte App zuerst über ihr Symbol im Infobereich vollständig beenden. Der Modellserver kann weiterlaufen.".into())}
  Ok(())
 }
-fn perform_uninstall(_source:&Path,installed:&Path,plan:Option<crate::self_install_data::CleanupPlan>,remove_server:bool,remove_models:bool)->Result<Vec<String>,String>{
+fn perform_uninstall(_source:&Path,installed:&Path,plan:Option<crate::self_install_data::CleanupPlan>,remove_server:bool,remove_models:bool,mut report:impl FnMut(SetupProgress))->Result<Vec<String>,String>{
+ report(SetupProgress::pending(SetupPhase::Preparing));
  ensure_installed_app_stopped(installed)?;
  crate::self_install_machine::verify_installation(installed)?;
  let id=if remove_server&&remove_models{Some(crate::self_install_data::installation_id(installed)?)}else{None};
- if let Some(plan)=plan{plan.remove_selected(remove_server,remove_models)?;}
+ if let Some(plan)=plan{plan.remove_selected(remove_server,remove_models,&mut report)?;}
+ if remove_server||remove_models{report(SetupProgress::pending(SetupPhase::Preparing));}
  remove_owned_autostart(installed)?;
- let retained=crate::self_install_machine::uninstall(installed)?;
+ let retained=crate::self_install_machine::uninstall(installed,report)?;
  let mut output:Vec<String>=retained.iter().map(|path|path.to_string_lossy().into_owned()).collect();
  if let Some(id)=id{if let Err(error)=crate::self_install_data::forget_installation(&id){output.push(error)}}
  Ok(output)
 }
-fn perform_install(package:&Arc<std::sync::Mutex<crate::self_install_embedded::LockedBundle>>,directory:&str,language:&str)->Result<Vec<String>,String>{
+fn perform_install(package:&Arc<std::sync::Mutex<crate::self_install_embedded::LockedBundle>>,directory:&str,language:&str,mut report:impl FnMut(SetupProgress))->Result<Vec<String>,String>{
+ report(SetupProgress::pending(SetupPhase::Preparing));
  let destination=PathBuf::from(directory);
  validate_destination(&destination)?;
  if destination.exists(){return Err("Bitte einen neuen, noch nicht vorhandenen Installationsordner wählen.".into())}
  let mut locked=package.lock().map_err(|_|"Setup-Paket ist nicht verfügbar.")?;
- crate::self_install_machine::install_locked(&mut locked,&destination,crate::app_updates::build_version(),Some(language))
+ locked.verify(|done, total| report(SetupProgress::counted(SetupPhase::Verifying, done, total)))?;
+ crate::self_install_machine::install_locked(&mut locked,&destination,crate::app_updates::build_version(),Some(language),report)
 }
 
 pub(crate) fn run(source:PathBuf,installed:Option<PathBuf>,package:Option<Arc<std::sync::Mutex<crate::self_install_embedded::LockedBundle>>>){
  let temp=match TemporaryWebviewDir::create_in(&std::env::temp_dir()){Ok(dir)=>dir,Err(message)=>{show_setup_error(&message);std::process::exit(1)}};
  let webview_dir=temp.path.clone();
+ let update=if installed.is_none(){crate::self_install_machine::uninstall_parent().and_then(|parent|setup_update::find(&parent))}else{Ok(None)};
+ let update_mode=update.as_ref().is_ok_and(Option::is_some);
  let english=installed.as_deref().and_then(crate::localization::from_installation).unwrap_or_else(crate::localization::windows_language)=="en";
- let title=match (installed.is_some(),english){(true,true)=>"Nemory Model Server – Uninstallation",(true,false)=>"Nemory Model Server – Deinstallation",_=>"Nemory Model Server – Installation"};let busy=Arc::new(AtomicBool::new(false));let cleanup=Arc::new(std::sync::Mutex::new(None));let mut context=tauri::generate_context!();context.config_mut().app.windows.clear();
- let result=tauri::Builder::default().manage(SetupState{source,installed,busy,package,cleanup}).invoke_handler(tauri::generate_handler![installer_info,installer_install,installer_uninstall,prepare_uninstall_data,crate::folder_picker::select_folder])
+ let title=match (installed.is_some(),update_mode,english){(true,_,true)=>"Nemory Model Server – Uninstallation",(true,_,false)=>"Nemory Model Server – Deinstallation",(_,true,_)=>"Nemory Model Server – Update",_=>"Nemory Model Server – Installation"};let busy=Arc::new(AtomicBool::new(false));let cleanup=Arc::new(std::sync::Mutex::new(None));let mut context=tauri::generate_context!();context.config_mut().app.windows.clear();
+ let result=tauri::Builder::default().manage(SetupState{source,installed,update,busy,package,cleanup}).invoke_handler(tauri::generate_handler![installer_info,installer_install,installer_update,installer_uninstall,prepare_uninstall_data,crate::folder_picker::select_folder])
   .setup(move|app|{
-    let window=tauri::WebviewWindowBuilder::new(app,"installer",tauri::WebviewUrl::App("index.html".into())).title(title).data_directory(webview_dir).inner_size(820.0,680.0).min_inner_size(620.0,540.0).center();
+    let window=tauri::WebviewWindowBuilder::new(app,"installer",tauri::WebviewUrl::App("index.html".into()))
+        .title(title).data_directory(webview_dir).inner_size(900.0,740.0)
+        .resizable(false).maximizable(false).center();
     #[cfg(feature = "local-update-test")]
     let window=if let Some(args)=crate::localization::test_browser_args(){window.additional_browser_args(&args)}else{window};
     window.build()?;

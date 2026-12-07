@@ -1,0 +1,2 @@
+- Profile management can now be granted per API key in the Edit key dialog. Changes apply on the next request.
+- The server reports the permission over HTTPS. Context changes over HTTP or with an unauthorized key return a consistent error code and request ID.

@@ -42,6 +42,17 @@ export type RuntimeUpdate = {
   isPrerelease?: boolean;
 };
 
+export function runtimeUpdateQueue(update: RuntimeUpdate | null): RuntimeComponent[] {
+  const queue: RuntimeComponent[] = [];
+  if (update && !update.runtimeMissing) {
+    if (update.updateAvailable === true) queue.push("llama");
+    // The llama.cpp installer already includes the CUDA package when needed.
+    else if (update.currentBuild && update.cudaUpdateAvailable) queue.push("cuda");
+  }
+  if (update?.vulkan?.updateAvailable && !update.vulkan.runtimeMissing) queue.push("vulkan");
+  return queue;
+}
+
 export function AppUpdateSettings({ update, checking, installing, progress, installBlocked, onCheck, onInstall }: {
   update: AppUpdate | null;
   checking: boolean;
@@ -119,7 +130,7 @@ function RuntimeInstallProgress({ progress }: { progress: RuntimeProgress | null
   </div>;
 }
 
-export function RuntimeUpdateSettings({ update, missing, busy, checking, failed, installing, progress, installBlocked, onCheck, onInstall }: {
+export function RuntimeUpdateSettings({ update, missing, busy, checking, failed, installing, progress, installBlocked, onCheck, onInstall, onInstallAll }: {
   update: RuntimeUpdate | null;
   missing: boolean;
   busy: boolean;
@@ -130,12 +141,13 @@ export function RuntimeUpdateSettings({ update, missing, busy, checking, failed,
   installBlocked: boolean;
   onCheck: () => void;
   onInstall: (component: RuntimeComponent) => void;
+  onInstallAll: () => void;
 }) {
 
-  const components: { id: RuntimeComponent; label: string; version: string; available: boolean | null; missing?: boolean; prerelease?: boolean }[] = [
-    { id: "llama", label: "llama.cpp", version: update?.currentBuild ? "b" + update.currentBuild : "", available: missing ? true : update?.updateAvailable ?? null, missing, prerelease:update?.isPrerelease },
-    { id: "cuda", label: "CUDA", version: update && !missing ? "12.4" : "", available: missing ? null : update?.cudaUpdateAvailable ?? null },
-    { id: "vulkan", label: "AMD (Vulkan)", version: update?.vulkan?.currentBuild ? "b" + update.vulkan.currentBuild : "", available: update?.vulkan?.updateAvailable ?? null, missing:update?.vulkan?.runtimeMissing, prerelease:update?.vulkan?.isPrerelease },
+  const components: { id: RuntimeComponent; label: string; version: string; targetVersion: string; available: boolean | null; missing?: boolean; prerelease?: boolean }[] = [
+    { id: "llama", label: "llama.cpp", version: update?.currentBuild ? "b" + update.currentBuild : "", targetVersion: update?.latestBuild ? "b" + update.latestBuild : "", available: missing ? true : update?.updateAvailable ?? null, missing, prerelease:update?.isPrerelease },
+    { id: "cuda", label: "CUDA", version: update && !missing ? "12.4" : "", targetVersion: "12.4", available: missing ? null : update?.cudaUpdateAvailable ?? null },
+    { id: "vulkan", label: "AMD (Vulkan)", version: update?.vulkan?.currentBuild ? "b" + update.vulkan.currentBuild : "", targetVersion: update?.vulkan?.latestBuild ? "b" + update.vulkan.latestBuild : "", available: update?.vulkan?.updateAvailable ?? null, missing:update?.vulkan?.runtimeMissing, prerelease:update?.vulkan?.isPrerelease },
   ];
   const installed = components.filter(row => !row.missing && row.available !== null);
   const hasUpdate = installed.some(row => row.available === true);
@@ -143,7 +155,10 @@ export function RuntimeUpdateSettings({ update, missing, busy, checking, failed,
   return <section className="update-section" aria-labelledby="runtime-update-heading">
     <h2 id="runtime-update-heading">{t("Laufzeiten & Updates")}</h2>
     <div className="runtime-update-layout">
-      <button className="button" disabled={busy} onClick={onCheck}>{checking ? t("Wird geprüft …") : t("Auf Updates prüfen")}</button>
+      <div className="runtime-update-buttons">
+        <button className="button" disabled={busy} onClick={onCheck}>{checking ? t("Wird geprüft …") : t("Auf Updates prüfen")}</button>
+        <button className="button" disabled={busy || failed || installBlocked || !runtimeUpdateQueue(update).length} onClick={onInstallAll}>{t("Alle aktualisieren")}</button>
+      </div>
       <span className={"runtime-update-summary " + (hasUpdate ? "update-warning" : "update-current")} role="status">
         {hasUpdate ? <><AlertTriangle size={16} aria-hidden="true" /><span>{t("Laufzeit-Update verfügbar")}</span></>
           : allCurrent ? t("Laufzeiten aktuell") : null}
@@ -159,9 +174,14 @@ export function RuntimeUpdateSettings({ update, missing, busy, checking, failed,
               {installing === row.id ? <RuntimeInstallProgress progress={progress} />
                 : row.available === true ? (
                   <button type="button" className="runtime-update-state runtime-update-download" disabled={busy || installBlocked}
-                    aria-label={row.missing ? t(row.id === "vulkan" ? "AMD/Vulkan installieren" : "Laufzeit installieren") : row.label + t("-Update installieren")} title={row.prerelease ? t("Vorabversion") : undefined} onClick={() => onInstall(row.id)}>
+                    aria-label={row.missing ? t(row.id === "vulkan" ? "AMD/Vulkan installieren" : "Laufzeit installieren") : row.label + t("-Update installieren")}
+                    aria-description={[row.targetVersion, row.prerelease ? t("Vorabversion") : ""].filter(Boolean).join(" ") || undefined} onClick={() => onInstall(row.id)}>
                     <AlertTriangle size={15} aria-hidden="true" />
-                    <span className="runtime-state-text">{t(row.missing ? "Laufzeit installieren" : "Update verfügbar")}{row.prerelease && <small>{t("Vorabversion")}</small>}</span>
+                    <span className="runtime-state-text">
+                      {t(row.missing ? "Laufzeit installieren" : "Update verfügbar")}
+                      {row.targetVersion && <span className="runtime-target-version">{row.targetVersion}</span>}
+                      {row.prerelease && <small>{t("Vorabversion")}</small>}
+                    </span>
                     <Download size={15} aria-hidden="true" />
                   </button>
                 ) : row.available === false ? (

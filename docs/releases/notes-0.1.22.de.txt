@@ -1,0 +1,3 @@
+- Eine orange Aktivitätslampe neben „Lokaler Server“ pulsiert, während ein Modell eine Anfrage verarbeitet. Sie ist auf allen Seiten sichtbar.
+- Nemory kann nach dem Verbinden abfragen, welchen Chat-Session-Header der Server für den Prompt-Cache unterstützt und bei welchen Profilen die SSD-Sicherung eingerichtet ist.
+- Das deutsche und englische Handbuch beschreibt die neue Anzeige und die Cache-Erkennung.

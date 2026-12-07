@@ -14,7 +14,7 @@ pub struct NativeState{root:Mutex<String>,error:Mutex<Option<String>>,quitting:A
 fn show(app:&tauri::AppHandle){if let Some(w)=app.get_webview_window("main"){let _=w.show();let _=w.unminimize();let _=w.set_focus();}}
 fn root(app:&tauri::AppHandle)->String{app.state::<NativeState>().root.lock().map(|r|r.clone()).unwrap_or_default()}
 fn report_error(app:&tauri::AppHandle,error:String){if let Ok(mut value)=app.state::<NativeState>().error.lock(){*value=Some(error)}show(app)}
-pub(crate) fn active_download()->bool{[crate::hub::download_status(),crate::package::package_status()].into_iter().flatten().any(|v|v["status"].as_str().is_some_and(|s|matches!(s,"preparing"|"downloading"|"verifying"|"registering"|"pausing"|"cancelling")))}
+pub(crate) fn active_download()->bool{crate::hub::is_active()}
 fn launch_plan(autostart:bool,prefs:crate::preferences::StartupPreferences)->(bool,bool){(!autostart||prefs.app_start,autostart&&prefs.server_start)}
 #[tauri::command]
 pub fn set_tray_root(app:tauri::AppHandle,server_root:String)->Result<(),String>{if !std::path::Path::new(&server_root).join("launcher.ps1").is_file(){return Err("Serververzeichnis ist nicht gültig.".into())}*app.state::<NativeState>().root.lock().map_err(|_|"Serververzeichnis nicht verfügbar.")?=server_root;Ok(())}

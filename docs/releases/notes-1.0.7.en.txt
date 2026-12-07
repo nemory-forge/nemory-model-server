@@ -1,0 +1,4 @@
+1.0.7 – Fix for 1.0.6
+- The catalog reads the declared base model directly from the model card. It labels the model type and capabilities reported by that source.
+- Model Catalog and My Models group missing capability details in a single badge. JSON Schema is marked as runtime-dependent when the profile has no confirmed result.
+- The catalog briefly explains what determines server compatibility.

@@ -1,0 +1,3 @@
+- Der Server entlädt beim Modellwechsel im Zwei-GPU-Betrieb zuerst das inaktive Modell auf derselben GPU und misst dann den freien RAM. Die Windows-Reserve von 1,5 GiB bleibt bestehen.
+- Laufende Chats können zu Ende streamen. Bei zu wenig RAM meldet die API den Bedarf, den freien RAM, die Reserve und den Fehlbetrag als separate Felder.
+- Das deutsche und englische Handbuch erklären die mögliche Defender-Meldung von llama.cpp. Wenn Modellstart und Chat funktionieren, ist keine Defender-Freigabe nötig.

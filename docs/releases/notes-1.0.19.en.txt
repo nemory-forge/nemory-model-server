@@ -1,0 +1,5 @@
+The new server overview shows CPU usage, system memory, and model drive activity. Each GPU card includes model selection, load state, and live usage.
+
+Model settings offer up to three hardware recommendations. The model's context limit, GPU, VRAM, and system RAM determine the suggested context size up to 256K. The app can estimate settings for unloaded models. You choose which suggestion to apply and save.
+
+Switches in the model catalog and hardware recommendations now slide between states. The German and English manuals cover the new features.

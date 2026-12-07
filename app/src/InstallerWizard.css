@@ -1,9 +1,11 @@
 .installer{min-height:100vh;background:#101010;color:#f3f3f3;font-family:"Segoe UI",sans-serif;display:flex;flex-direction:column}.installer *{box-sizing:border-box}.installer-header{height:80px;border-bottom:1px solid #303030;background:#181818;display:flex;align-items:center;gap:12px;padding:0 32px}.installer-header img{width:36px;height:36px}.installer-header strong,.installer-header span{display:block}.installer-header strong{font-size:17px}.installer-header span{font-size:11px;color:#aaa}.installer-header small{margin-left:auto;color:#999;letter-spacing:.08em}.installer-content{width:100%;max-width:780px;margin:0 auto;padding:34px 36px;flex:1}.installer-eyebrow{font-size:10px;font-weight:700;letter-spacing:.14em;color:#999}.installer h1{font-size:28px;line-height:1.2;margin:12px 0}.installer-subtitle{color:#b7b7b7;margin:0 0 28px}.installer-card{border:1px solid #3b3025;background:#1a1816;border-radius:12px;padding:22px}.installer-card-heading{display:flex;gap:13px;align-items:flex-start}.installer-card-heading svg,.installer-note svg,.installer-success svg{color:#f68a17;flex-shrink:0}.installer-card-heading p,.installer-card p{color:#bcbcbc;font-size:13px;margin:5px 0 18px}.installer label{display:block;font-size:12px;color:#ccc;margin:18px 0 8px}.installer-path{display:flex;gap:10px}.installer-path input{min-width:0;flex:1;background:#252525;border:1px solid #444;border-radius:7px;color:#fff;padding:11px;font:inherit}.installer button{border:1px solid #3d3d3d;border-radius:7px;background:#272727;color:#f4f4f4;padding:10px 16px;font:600 13px "Segoe UI",sans-serif;cursor:pointer}.installer button:disabled{opacity:.55;cursor:default}.installer-path button{display:flex;gap:8px;align-items:center;white-space:nowrap}.installer-hint{font-size:12px!important;margin:10px 0 0!important}.installer-note{display:flex;gap:13px;align-items:flex-start;color:#c2c2c2;margin:22px 4px}.installer-note p{font-size:13px;line-height:1.5;margin:0}.installer-error{background:#3e1d1d;color:#ffbaba;border:1px solid #8a3636;border-radius:8px;padding:12px;margin-top:14px}.installer-progress{display:flex;align-items:center;gap:10px;color:#f7c68e;font-size:13px}.installer-spinner{height:17px;width:17px;border:2px solid #6a4a28;border-top-color:#f68a17;border-radius:50%;animation:installer-spin .8s linear infinite}@keyframes installer-spin{to{transform:rotate(360deg)}}.installer-success{display:flex;gap:15px}.installer-success p{margin:5px 0}.installer-footer{display:flex;justify-content:flex-end;gap:10px;padding:18px 32px;border-top:1px solid #303030;background:#181818}.installer .installer-primary{background:#f68a17;border-color:#f68a17;color:#17120c}.installer .installer-primary:disabled{opacity:.55}@media(max-width:600px){.installer-header{padding:0 20px}.installer-content{padding:24px 20px}.installer-path{flex-direction:column}.installer-path button{justify-content:center}}
 
 /* Compact setup flow, using the same surfaces and accent as the application. */
-.installer-header{height:74px;background:#171717;border-bottom-color:#262626}
-.installer-content{max-width:740px;padding-top:27px}
-.installer-steps{display:flex;align-items:center;gap:10px;margin:0 0 30px;color:#777;font-size:12px;font-weight:600}
+.installer{height:100vh;min-height:0;overflow:hidden}
+.installer-header{height:74px;flex-shrink:0;background:#171717;border-bottom-color:#262626}
+.installer-content{max-width:780px;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:none;padding-top:22px;padding-bottom:18px}
+.installer-steps{display:flex;align-items:center;gap:10px;margin:0 0 20px;color:#777;font-size:12px;font-weight:600}
+.installer .installer-subtitle{margin-bottom:18px}
 .installer-steps span{display:flex;align-items:center;gap:8px;white-space:nowrap}
 .installer-steps span:not(:last-child)::after{content:"";width:42px;height:1px;background:#3b3b3b;margin-left:8px}
 .installer-steps i{font-style:normal;display:grid;place-items:center;width:25px;height:25px;border:1px solid #444;border-radius:50%;font-size:11px}
@@ -11,12 +13,32 @@
 .installer-steps .complete i{border-color:#805324;color:#f68a17}
 .installer-card{background:#1a1a1a;border-color:#343434;padding:20px 22px}
 .installer-card-heading svg{background:#332719;border-radius:8px;width:36px;height:36px;padding:8px}
-.installer-note{padding:15px 17px;background:#191919;border:1px solid #2c2c2c;border-radius:10px}
-.installer-footer{background:#171717;border-color:#292929}.installer-footer .installer-primary{display:inline-flex;gap:8px;align-items:center}
+.installer-note{margin:12px 0;padding:11px 15px;background:#191919;border:1px solid #2c2c2c;border-radius:10px}
+.installer-footer{flex-shrink:0;flex-wrap:wrap;background:#171717;border-color:#292929}.installer-footer .installer-primary{display:inline-flex;gap:8px;align-items:center}
 .installer button:hover:not(:disabled){filter:brightness(1.13)}
 @media(max-width:600px){.installer-steps{gap:5px}.installer-steps span:not(:last-child)::after{width:14px;margin-left:4px}}
 
-.installer-removal{margin-top:16px;padding:15px 17px;border:1px solid #563b22;border-radius:10px;background:#1c1814}.installer-removal label{display:flex;align-items:center;gap:9px;font-weight:600}.installer-preview{max-height:180px;overflow:auto;margin-top:12px;padding:12px;background:#111;border-radius:8px;overflow-wrap:anywhere}.installer-preview p{margin:5px 0;font-size:12px}
+.installer-removal{margin-top:12px;padding:12px 15px;border:1px solid #563b22;border-radius:10px;background:#1c1814}
+.installer-uninstall-destination{display:flex;align-items:center;gap:12px;padding:13px 15px}
+.installer-uninstall-destination svg{color:#f68a17;flex:none}
+.installer-uninstall-destination>div{flex:1;min-width:0}
+.installer-uninstall-destination label{margin:0 0 5px}
+.installer-uninstall-destination input{width:100%;padding:7px 10px}
+.installer-removal-options{display:flex;flex-wrap:wrap;gap:8px 22px}
+.installer-removal-options label{display:inline-flex;align-items:center;gap:8px;margin:0;font-weight:600}
+.installer-preview{max-height:166px;overflow:auto;scrollbar-width:none;overscroll-behavior:contain;margin-top:9px;padding:8px 12px;background:#111;border-radius:8px;overflow-wrap:anywhere}
+.installer-preview p{margin:4px 0;font-size:12px}
+.installer-success{overflow-wrap:anywhere}
+
+.installer-operation-status{display:flex;justify-content:space-between;align-items:baseline;gap:8px 16px;flex-wrap:wrap;margin-bottom:12px}
+.installer-operation-status span{color:#c4c4c4;font-size:12px;font-variant-numeric:tabular-nums}
+.installer-progress-track{display:block;width:100%;height:8px;border:0;border-radius:8px;overflow:hidden;background:#323232;appearance:none}
+.installer-progress-track::-webkit-progress-bar{background:#323232}
+.installer-progress-track::-webkit-progress-value{background:#f68a17;border-radius:8px}
+.installer-progress-pending{position:relative}
+.installer-progress-pending span{position:absolute;height:100%;width:35%;border-radius:8px;background:#f68a17;animation:installer-progress-sweep 1.25s ease-in-out infinite alternate}
+@keyframes installer-progress-sweep{from{transform:translateX(-20%)}to{transform:translateX(206%)}}
+@media(prefers-reduced-motion:reduce){.installer-progress-pending span{animation:none;left:32.5%}}
 
 
 .installer .installer-language{margin:0 0 0 auto;display:flex;align-items:center;gap:8px;white-space:nowrap}

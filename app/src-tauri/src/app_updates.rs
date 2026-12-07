@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use tokio::sync::oneshot;
-const ENDPOINT:&str=if cfg!(feature="local-update-test") {"http://127.0.0.1:49381/latest.json"} else {"https://nemory.bityou.de/nms/latest.json"};
+pub(crate) const ENDPOINT:&str=if cfg!(feature="local-update-test") {"http://127.0.0.1:49381/latest.json"} else {"https://nemory.bityou.de/nms/latest.json"};
 pub(crate) fn build_version()->&'static str { option_env!("NMS_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")) }
 pub(crate) fn public_key()->Option<&'static str> {
     if cfg!(feature="local-update-test") {

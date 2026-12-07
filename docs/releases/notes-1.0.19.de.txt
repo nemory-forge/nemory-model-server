@@ -1,0 +1,5 @@
+Die neue Serverübersicht zeigt CPU-Auslastung, Arbeitsspeicher und das Modelllaufwerk. Modellwahl, Ladezustand und Live-Auslastung stehen direkt in der jeweiligen GPU-Karte.
+
+Die Modelleinstellungen bieten bis zu drei Hardware-Empfehlungen. Modellgrenze, GPU, VRAM und Arbeitsspeicher bestimmen den vorgeschlagenen Kontext bis 256K. Die App berechnet Vorschläge auch für entladene Modelle. Du entscheidest, welche Empfehlung du übernimmst und speicherst.
+
+Die Schalter im Modellkatalog und bei den Hardware-Empfehlungen gleiten beim Umschalten. Das Handbuch erklärt die neuen Funktionen auf Deutsch und Englisch.

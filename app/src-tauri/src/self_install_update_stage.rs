@@ -26,6 +26,10 @@ impl Drop for StagedUpdate{
 /// Caller supplies a system-resolved parent that is protected against path
 /// replacement, and a public key compiled into the trusted application.
 pub(crate) fn stage_signed(source:&Path,parent:&Directory,parent_path:&Path,public:&str,signature:&str,version:&str)->Result<StagedUpdate,String>{
+ stage_signed_reporting(source,parent,parent_path,public,signature,version, |_| {})
+}
+pub(crate) fn stage_signed_reporting(source:&Path,parent:&Directory,parent_path:&Path,public:&str,signature:&str,version:&str,mut report:impl FnMut(crate::self_install_progress::SetupProgress))->Result<StagedUpdate,String>{
+ use crate::self_install_progress::{SetupPhase,SetupProgress};
  use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
  use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,FILE_ATTRIBUTE_REPARSE_POINT};
  if !source.is_absolute(){return Err("Updatepaket ist nicht eindeutig angegeben.".into())}
@@ -40,14 +44,17 @@ pub(crate) fn stage_signed(source:&Path,parent:&Directory,parent_path:&Path,publ
  let identity=file_identity(&output)?;
  let mut staged=StagedUpdate{directory:Some(dir),file:Some(output),identity,path:parent_path.join(&name).join("update.exe"),keep:false};
  let mut copied=0u64;let mut buf=[0u8;65536];
+ report(SetupProgress::counted(SetupPhase::CopyingUpdate,0,meta.len()));
  loop{let n=input.read(&mut buf).map_err(|_|"Updatepaket konnte nicht gelesen werden.")?;if n==0{break}
   copied=copied.checked_add(n as u64).ok_or("Updatepaket ist zu groß.")?;if copied>8*1024*1024*1024{return Err("Updatepaket ist zu groß.".into())}
   staged.file.as_mut().ok_or("Updatepaket fehlt.")?.write_all(&buf[..n]).map_err(|_|"Updatepaket konnte nicht geschützt gespeichert werden.")?;
+  report(SetupProgress::counted(SetupPhase::CopyingUpdate,copied,meta.len()));
  }
  staged.file.as_mut().ok_or("Updatepaket fehlt.")?.sync_all().map_err(|_|"Updatepaket konnte nicht gespeichert werden.")?;
  drop(staged.file.take());
  let mut locked=staged.directory.as_ref().ok_or("Updateordner fehlt.")?.open_file("update.exe")?;
  if file_identity(&locked)?!=identity{return Err("Das Updatepaket wurde ausgetauscht.".into())}
+ report(SetupProgress::pending(SetupPhase::VerifyingUpdate));
  crate::app_updates::verify_tauri_signature(&mut locked,public,signature,version)?;
  locked.seek(SeekFrom::Start(0)).map_err(|_|"Updatepaket ist nicht lesbar.")?;
  parent.verify_path(parent_path)?;

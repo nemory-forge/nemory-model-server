@@ -453,18 +453,15 @@ fn park_current(bin: &Path, backup: &Path, next: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn apply(root: &Path, stage: &Path, failed: &Path) -> Result<(), String> {
-    apply_backend(root, stage, failed, crate::gpu_runtime::Backend::Cuda)
-}
-
-fn apply_backend(root: &Path, stage: &Path, failed: &Path, backend: crate::gpu_runtime::Backend) -> Result<(), String> {
+async fn apply_backend(root: &Path, stage: &Path, failed: &Path, backend: crate::gpu_runtime::Backend) -> Result<(), String> {
     use crate::gpu_runtime::Backend;
     let root_text = root.to_str().ok_or("Der Serverpfad kann nicht verarbeitet werden.")?;
-    let owned = crate::ownership::inspect(root_text)?;
+    let owned = crate::ownership::check(root_text.to_owned()).await?;
     if let Some(conflict) = owned.conflict {
         return Err(conflict);
     }
-    let running = (owned.router || owned.gateway) && crate::gpu_runtime::read(root)?.uses(backend);
+    let settings = crate::gpu_runtime::read(root)?;
+    let running = (owned.router || owned.gateway) && settings.uses(backend);
     let bin = backend.directory(root);
     let backup = root.join(match backend { Backend::Cuda => BACKUP, Backend::Vulkan => ".nms-vulkan-backup" });
     if backup.symlink_metadata().is_ok() {
@@ -478,10 +475,29 @@ fn apply_backend(root: &Path, stage: &Path, failed: &Path, backend: crate::gpu_r
         Err(error) => return Err(error.to_string()),
         Ok(_) => {}
     }
+    let drain = if running && crate::network_control::read(root_text)?.is_some() {
+        Some(crate::gpu_runtime::drain_gateway(root_text, settings.managed()).await?)
+    } else {
+        None
+    };
+    if running && !settings.managed() && owned.router {
+        crate::profiles::ensure_idle(root_text).await?;
+    }
+    let root_text=root_text.to_owned();
+    let stage=stage.to_owned();
+    let failed=failed.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result=swap_backend(&root_text,&bin,&backup,&stage,&failed,running);
+        drop(drain);
+        result
+    }).await.map_err(|_|"Die Laufzeit konnte nicht übernommen werden.".to_owned())?
+}
+
+fn swap_backend(root_text: &str, bin: &Path, backup: &Path, stage: &Path, failed: &Path, running: bool) -> Result<(), String> {
     if running {
         crate::launcher(root_text, "stop")?;
     }
-    if let Err(error) = park_current(&bin, &backup, stage) {
+    if let Err(error) = park_current(bin, backup, stage) {
         if running && bin.is_dir() {
             let _ = crate::launcher(root_text, "start");
         }
@@ -489,13 +505,13 @@ fn apply_backend(root: &Path, stage: &Path, failed: &Path, backend: crate::gpu_r
     }
     if running && let Err(error) = crate::launcher(root_text, "start") {
         let _ = crate::launcher(root_text, "stop");
-        fs::rename(&bin, failed).and_then(|()| fs::rename(&backup, &bin)).map_err(|restore| {
+        fs::rename(bin, failed).and_then(|()| fs::rename(backup, bin)).map_err(|restore| {
             format!("Serverstart nach dem Update fehlgeschlagen. Die Sicherung liegt unter {}. {restore}", backup.display())
         })?;
         crate::launcher(root_text, "start").map_err(|restart| format!("Alte Laufzeit wiederhergestellt. Modellserver konnte nicht gestartet werden. {restart}"))?;
         return Err(format!("Die bisherige Laufzeit wurde wiederhergestellt. Serverstart mit dem Update fehlgeschlagen. {error}"));
     }
-    fs::remove_dir_all(&backup).map_err(|error| format!("Das Update ist installiert. Die Laufzeitsicherung konnte nicht entfernt werden. {error}"))
+    fs::remove_dir_all(backup).map_err(|error| format!("Das Update ist installiert. Die Laufzeitsicherung konnte nicht entfernt werden. {error}"))
 }
 
 #[tauri::command]
@@ -569,8 +585,10 @@ async fn install(
         completed_bytes += asset.size;
     }
     report(RuntimeProgress::Preparing);
-    tauri::async_runtime::spawn_blocking(move || {
-        let bin = root.join("bin");
+    let bin = root.join("bin");
+    let stage = next.clone();
+    let staged = tauri::async_runtime::spawn_blocking(move || {
+        let next=stage;
         prepare_bin(&bin, &next, update_llama, update_cuda)?;
         if update_llama {
             extract(&llama_zip, &next, RuntimeComponent::Llama)?;
@@ -588,10 +606,11 @@ async fn install(
         if staged.current_build != expected || expected.is_none() || staged.cuda_update_available || !next.join("ggml-cuda.dll").is_file() {
             return Err("Die vorbereitete Laufzeit hat die Kompatibilitätsprüfung nicht bestanden.".into());
         }
-        report(RuntimeProgress::Installing);
-        apply(&root, &next, &work.0.join("failed"))?;
-        Ok(staged)
-    }).await.map_err(|_| "Das Laufzeitupdate konnte nicht abgeschlossen werden.")?
+        Ok::<_,String>(staged)
+    }).await.map_err(|_| "Das Laufzeitupdate konnte nicht abgeschlossen werden.")??;
+    report(RuntimeProgress::Installing);
+    apply_backend(&root, &next, &work.0.join("failed"), crate::gpu_runtime::Backend::Cuda).await?;
+    Ok(staged)
 }
 
 #[tauri::command]
@@ -621,23 +640,22 @@ pub(crate) async fn install_vulkan_runtime(
         report(RuntimeProgress::Downloading { component: RuntimeComponent::Vulkan,
             downloaded_bytes, total_bytes: release.archive.size });
     }).await?;
-    if crate::gpu_runtime::read(&root)?.uses(Backend::Vulkan) {
-        let owned = crate::ownership::check(server_root.clone()).await?;
-        if owned.router { crate::profiles::ensure_idle(&server_root).await?; }
-    }
     report(RuntimeProgress::Preparing);
-    tauri::async_runtime::spawn_blocking(move || {
-        let next = work.0.join("vulkan");
+    let next = work.0.join("vulkan");
+    let stage = next.clone();
+    let staged = tauri::async_runtime::spawn_blocking(move || {
+        let next=stage;
         fs::create_dir(&next).map_err(|e| e.to_string())?;
         extract(&archive, &next, RuntimeComponent::Vulkan)?;
         let staged = vulkan_status(&next, &release)?;
         if staged.runtime_missing || staged.current_build != Some(release.build) {
             return Err("Die vorbereitete Vulkan-Laufzeit hat die Kompatibilitätsprüfung nicht bestanden.".into());
         }
-        report(RuntimeProgress::Installing);
-        apply_backend(&root, &next, &work.0.join("failed"), Backend::Vulkan)?;
-        Ok(staged)
-    }).await.map_err(|_| "Das Vulkan-Update konnte nicht abgeschlossen werden.")?
+        Ok::<_,String>(staged)
+    }).await.map_err(|_| "Das Vulkan-Update konnte nicht abgeschlossen werden.")??;
+    report(RuntimeProgress::Installing);
+    apply_backend(&root, &next, &work.0.join("failed"), Backend::Vulkan).await?;
+    Ok(staged)
 }
 
 #[cfg(test)]
@@ -774,6 +792,97 @@ mod tests {
         let reports = reports.into_inner().unwrap();
         assert_eq!(reports.last(), Some(&10));
         assert!(reports.len() >= 2 && reports.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    #[ignore = "uses the dedicated Windows audit fixture and swaps its copied CUDA and Vulkan runtimes"]
+    fn live_audit_fixes_preserve_streams_profiles_and_gpu_slots() {
+        let root=PathBuf::from(std::env::var("NMS_AUDIT_FIXTURE_ROOT").unwrap());
+        assert_eq!(root.file_name().unwrap(),"audit-fixes-acceptance");
+        let root_text=root.to_str().unwrap();
+        let net=crate::network_control::read(root_text).unwrap().unwrap();
+        assert!(!net.lan_enabled);
+        assert_eq!((net.http_port,net.https_port,net.internal_port),(18301,18302,18303));
+        let models=root.join("test-models");
+        let gateway_pid=||fs::read_to_string(root.join("config/https-proxy.pid")).unwrap().trim().to_owned();
+
+        tauri::async_runtime::block_on(async {
+            let client=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(60)).build().unwrap();
+            let base=format!("http://127.0.0.1:{}",net.http_port);
+            let post_load=||client.post(format!("{base}/v1/profiles/stream-audit/load")).json(&serde_json::json!({}));
+            let open_stream=||client.post(format!("{base}/v1/chat/completions")).json(&serde_json::json!({
+                "model":"stream-audit","messages":[{"role":"user","content":"List animals, one per line."}],
+                "stream":true,"max_tokens":160,"ignore_eos":true,
+            }));
+            let add=|file:&str|crate::profiles::add_local_model(root_text.to_owned(),models.to_str().unwrap().to_owned(),
+                models.join(file).to_str().unwrap().to_owned(),None);
+            let catalogue_url=format!("{base}/v1/models");
+            let no_token=None;
+            let catalogue=||crate::get_json(&client,&catalogue_url,&no_token);
+
+            assert!(!crate::ownership::check(root_text.to_owned()).await.unwrap().router);
+            add("offline-audit.gguf").await.unwrap();
+            assert!(!crate::ownership::check(root_text.to_owned()).await.unwrap().router);
+            crate::launcher(root_text,"start").unwrap();
+            assert!(catalogue().await.unwrap()["data"].as_array().unwrap().iter().any(|item|item["id"]=="offline-audit"));
+            println!("Offline profile appeared on the first start.");
+
+            let original_pid=gateway_pid();
+            assert!(post_load().send().await.unwrap().status().is_success());
+            let mut active=open_stream().send().await.unwrap().error_for_status().unwrap();
+            let first=active.chunk().await.unwrap().unwrap();
+            add("online-audit.gguf").await.unwrap();
+            assert_eq!(gateway_pid(),original_pid);
+            let entries=catalogue().await.unwrap();
+            let rows=entries["data"].as_array().unwrap();
+            assert!(rows.iter().any(|item|item["id"]=="online-audit" && item["status"]["value"]=="unloaded"));
+            assert!(rows.iter().any(|item|item["id"]=="stream-audit" && item["status"]["value"]=="loaded"));
+            assert!(first.windows(6).any(|bytes|bytes==b"[DONE]") || active.text().await.unwrap().contains("[DONE]"));
+            println!("Live profile appeared without restarting or unloading the active stream.");
+
+            for (backend,stage_name) in [(crate::gpu_runtime::Backend::Cuda,"staged-cuda"),(crate::gpu_runtime::Backend::Vulkan,"staged-vulkan")] {
+                let prev_pid=gateway_pid();
+                assert!(post_load().send().await.unwrap().status().is_success());
+                let mut stream=open_stream().send().await.unwrap().error_for_status().unwrap();
+                let first=stream.chunk().await.unwrap().unwrap();
+                assert!(!first.windows(6).any(|bytes|bytes==b"[DONE]"));
+                let target=root.clone();
+                let update=tauri::async_runtime::spawn(async move {
+                    apply_backend(&target,&target.join(stage_name),&target.join("failed-runtime"),backend).await
+                });
+                let mut blocked=false;
+                for _ in 0..45 {
+                    if let Ok(response)=post_load().send().await {
+                        if response.status()==503 && response.json::<serde_json::Value>().await.unwrap()["error"]["code"]=="gpu_mode_switching" {
+                            blocked=true;
+                            assert_eq!(gateway_pid(),prev_pid);
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                assert!(blocked,"maintenance should block new loads before restart");
+                assert!(stream.text().await.unwrap().contains("[DONE]"));
+                update.await.unwrap().unwrap();
+                assert_ne!(gateway_pid(),prev_pid);
+                assert!(catalogue().await.is_ok());
+                println!("{backend:?} replacement waited for DONE, blocked new requests, then restarted on the same ports.");
+
+                if backend==crate::gpu_runtime::Backend::Cuda {
+                    let requested=serde_json::from_value(serde_json::json!({
+                        "mode":"separate","workers":[{"backend":"vulkan","device":"Vulkan0"},{"backend":"vulkan","device":"Vulkan1"}]
+                    })).unwrap();
+                    crate::gpu_runtime::set_gpu_configuration(root_text.to_owned(),requested).await.unwrap();
+                    let entries=catalogue().await.unwrap();
+                    let assigned=entries["data"].as_array().unwrap().iter().find(|item|item["id"]=="stream-audit").unwrap();
+                    assert_eq!(assigned["nmsGpuSlot"],1);
+                    assert_eq!(assigned["nmsConfiguredGpuSlot"],1);
+                    let info=crate::get_json(&client,&format!("{base}/v1/server"),&None).await.unwrap();
+                    assert!(info["gpus"].as_array().unwrap().iter().any(|gpu|gpu["slot"]==1 && gpu["device"]=="Vulkan0"));
+                    println!("The manually selected Vulkan alias preserved GPU slot 1 and its profile.");
+                }
+            }
+        });
     }
 
     #[test]

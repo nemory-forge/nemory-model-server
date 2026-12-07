@@ -1,0 +1,17 @@
+{
+  "cpuFfnLayers": {"key":"n-cpu-ffn","type":"integer","minimum":0,"maximum":999},
+  "cpuMoeLayers": {"key":"n-cpu-moe","type":"integer","minimum":0,"maximum":999},
+  "allExpertsOnCpu": {"key":"cpu-moe","type":"boolean"},
+  "expertCacheMiB": {"key":"moe-cache-mib","type":"integer","minimum":0,"maximum":1048576},
+  "expertCacheCpuShare": {"key":"moe-cache-cpu-share","type":"number","minimum":0,"maximum":1},
+  "tensorOverride": {"key":"override-tensor","type":"string","maxLength":512,"local":true},
+  "threads": {"key":"threads","type":"integer","minimum":1,"maximum":1024},
+  "promptThreads": {"key":"threads-batch","type":"integer","minimum":1,"maximum":1024},
+  "batchSize": {"key":"batch-size","type":"integer","minimum":1,"maximum":1048576},
+  "microBatchSize": {"key":"ubatch-size","type":"integer","minimum":1,"maximum":1048576},
+  "lazyMode": {"key":"lazy-mode","type":"string","values":["auto","off","on"]},
+  "extraShard": {"key":"shard","type":"string","maxLength":8192,"local":true},
+  "speculativeType": {"key":"spec-type","type":"string","values":["none","draft-simple","draft-mtp","ngram-simple","ngram-map-k","ngram-map-k4v","ngram-mod","ngram-cache"]},
+  "draftModel": {"key":"spec-draft-model","type":"string","maxLength":8192,"local":true},
+  "draftMaxTokens": {"key":"spec-draft-n-max","type":"integer","minimum":1,"maximum":128}
+}

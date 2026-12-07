@@ -7,7 +7,7 @@ use std::{fs,net::Ipv4Addr,path::{Path,PathBuf},process::Stdio};
 pub struct NetworkSettings {pub local_enabled:bool,pub lan_enabled:bool,pub lan_address:String,pub http_port:u16,pub https_port:u16,pub internal_port:u16}
 impl Default for NetworkSettings {fn default()->Self{Self{local_enabled:true,lan_enabled:true,lan_address:"192.168.178.10".into(),http_port:11111,https_port:11112,internal_port:11113}}}
 fn file(root:&str)->PathBuf {Path::new(root).join("config/api-network.json")}
-fn node_path(root:&str)->PathBuf {let bundled=Path::new(root).join("runtime/node.exe");if bundled.is_file()||Path::new(root).join("config/managed-runtime").is_file(){bundled}else{PathBuf::from(r"C:\Program Files\nodejs\node.exe")}}
+pub(crate) fn node_path(root:&str)->PathBuf {let bundled=Path::new(root).join("runtime/node.exe");if bundled.is_file()||Path::new(root).join("config/managed-runtime").is_file(){bundled}else{PathBuf::from(r"C:\Program Files\nodejs\node.exe")}}
 pub fn read(root:&str)->Result<Option<NetworkSettings>,String>{let p=file(root);if !p.exists(){return Ok(None)};let c=serde_json::from_slice(&fs::read(p).map_err(|e|e.to_string())?).map_err(|_|"Ungültige Netzwerkkonfiguration.".to_owned())?;Ok(Some(c))}
 #[tauri::command]
 pub fn get_network_settings(server_root:String)->Result<NetworkSettings,String>{Ok(read(&server_root)?.unwrap_or_default())}
@@ -28,6 +28,29 @@ fn validate(c: &NetworkSettings, root: &str) -> Result<(), String> {
  }
  Ok(())
 }
+pub(crate) fn gateway_script() -> String {
+ let build = crate::app_updates::build_version();
+ let version = if semver::Version::parse(build).is_ok() { build } else { env!("CARGO_PKG_VERSION") };
+ let metadata = serde_json::json!({"version":version,"appVersion":version});
+ include_str!("../../network/gateway.cjs").replacen(
+  "const nmsBuildMetadata = null;",
+  &format!("const nmsBuildMetadata = {metadata};"),
+  1,
+ )
+}
+
+#[cfg(test)]
+#[test]
+fn gateway_contains_release_build_metadata() {
+ let source = gateway_script();
+ let line = source.lines().find(|line| line.starts_with("const nmsBuildMetadata = ")).unwrap();
+ let metadata:serde_json::Value = serde_json::from_str(line.split_once(" = ").unwrap().1.split_once(';').unwrap().0).unwrap();
+ let version = metadata["version"].as_str().unwrap();
+ assert!(semver::Version::parse(version).is_ok());
+ assert_eq!(version, crate::app_updates::build_version());
+ assert_eq!(metadata["appVersion"], version);
+}
+
 pub(crate) fn install(root:&str)->Result<(),String>{
  let p=Path::new(root);let launcher_path=p.join("launcher.ps1");let source=fs::read_to_string(&launcher_path).map_err(|_|"Starter nicht lesbar.".to_owned())?;
  let marker="# Nemory network gateway delegation";
@@ -42,8 +65,16 @@ pub(crate) fn install(root:&str)->Result<(),String>{
  fs::write(p.join("model-tracker.cjs"),include_str!("../../network/model-tracker.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("model-startup.cjs"),include_str!("../../network/model-startup.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("model-memory.cjs"),include_str!("../../network/model-memory.cjs")).map_err(|e|e.to_string())?;
- fs::write(p.join("network-gateway.cjs"),include_str!("../../network/gateway.cjs")).map_err(|e|e.to_string())?;
+ fs::write(p.join("runtime-profile.cjs"),include_str!("../../network/runtime-profile.cjs")).map_err(|e|e.to_string())?;
+ fs::write(p.join("runtime-profile-settings.json"),include_str!("../../network/runtime-profile-settings.json")).map_err(|e|e.to_string())?;
+ fs::write(p.join("profile-metadata.cjs"),include_str!("../../network/profile-metadata.cjs")).map_err(|e|e.to_string())?;
+ fs::write(p.join("check-profile-capabilities.cjs"),include_str!("../../network/check-profile-capabilities.cjs")).map_err(|e|e.to_string())?;
+ fs::write(p.join("profile-context.cjs"),include_str!("../../network/profile-context.cjs")).map_err(|e|e.to_string())?;
+ fs::write(p.join("profile-management.cjs"),include_str!("../../network/profile-management.cjs")).map_err(|e|e.to_string())?;
+ fs::write(p.join("context-settings.json"),include_str!("../../network/context-settings.json")).map_err(|e|e.to_string())?;
+ fs::write(p.join("network-gateway.cjs"),gateway_script()).map_err(|e|e.to_string())?;
  fs::write(p.join("gpu-runtime.cjs"),include_str!("../../network/gpu-runtime.cjs")).map_err(|e|e.to_string())?;
+ fs::write(p.join("prompt-cache.cjs"),include_str!("../../network/prompt-cache.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("config/firewall-helper.ps1"),include_str!("../../network/firewall-helper.ps1")).map_err(|e|e.to_string())?;
  sync_discovery(root,false)?;
  Ok(())
@@ -72,12 +103,21 @@ pub(crate) fn sync_discovery(root:&str,replace_helper:bool)->Result<(),String>{
    if let Err(error)=result{let _=fs::remove_file(staged);return Err(format!("mDNS-Laufzeit konnte nicht übernommen werden: {error}"))}
   }
  }
+ let gateway = gateway_script();
  for (path,bytes) in [
   ("launcher-v2.ps1",include_bytes!("../../network/launcher-v2.ps1").as_slice()),
   ("model-memory.cjs",include_bytes!("../../network/model-memory.cjs").as_slice()),
+  ("runtime-profile.cjs",include_bytes!("../../network/runtime-profile.cjs").as_slice()),
+  ("runtime-profile-settings.json",include_bytes!("../../network/runtime-profile-settings.json").as_slice()),
+  ("profile-metadata.cjs",include_bytes!("../../network/profile-metadata.cjs").as_slice()),
+  ("check-profile-capabilities.cjs",include_bytes!("../../network/check-profile-capabilities.cjs").as_slice()),
+  ("profile-context.cjs",include_bytes!("../../network/profile-context.cjs").as_slice()),
+  ("profile-management.cjs",include_bytes!("../../network/profile-management.cjs").as_slice()),
+  ("context-settings.json",include_bytes!("../../network/context-settings.json").as_slice()),
   ("model-startup.cjs",include_bytes!("../../network/model-startup.cjs").as_slice()),
-  ("network-gateway.cjs",include_bytes!("../../network/gateway.cjs").as_slice()),
+  ("network-gateway.cjs",gateway.as_bytes()),
   ("gpu-runtime.cjs",include_bytes!("../../network/gpu-runtime.cjs").as_slice()),
+  ("prompt-cache.cjs",include_bytes!("../../network/prompt-cache.cjs").as_slice()),
   ("config/firewall-helper.ps1",include_bytes!("../../network/firewall-helper.ps1").as_slice()),
  ] {
   let path=root.join(path);

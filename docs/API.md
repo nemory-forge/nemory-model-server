@@ -1,0 +1,116 @@
+# Nemory Model Server API
+
+Seit 1.0.14 nutzen der Modellkatalog und die Serververwaltung einheitliche `/v1`-Pfade. JSON-Antworten verwenden `Content-Type: application/json`. Streaming bleibt Server-Sent Events. Die Modell-ID ist in allen Routen dieselbe. Verwende URL-Kodierung, wenn du eine ID in einen Pfad einsetzt.
+
+## Server und Modellclients
+
+| Methode und Pfad | Inhalt |
+| --- | --- |
+| `GET /health` | Erreichbarkeit mit `status: "ok"` |
+| `GET /v1/server` | `version`, optional `appVersion`, llama.cpp in `software` und `build`, `gpus` sowie `capabilities` und `api_key_required` |
+| `GET /v1/models` | Liste der Profile mit `object: "list"` und `data` |
+| `GET /v1/models/{id}` | Einzelnes Modellprofil im selben Format wie ein Eintrag in `data` |
+| `POST /v1/chat/completions` | Chat, Streaming, Tool-Aufrufe und Reasoning, soweit das Profil sie unterstützt |
+| `POST /v1/embeddings` | Vektoren für passende Profile |
+| `POST /v1/responses`, `POST /v1/completions` | Bestehende Kompatibilitätsrouten. Der Funktionsumfang hängt von Profil und Laufzeit ab. |
+
+Chat und Katalog behalten ihre OpenAI-kompatiblen Pfade. Verwaltungsrouten sind NMS-Erweiterungen. Ab 1.0.15 entfallen die Netzwerk-Aliase aus der Umstellungsphase. Verwende `/v1/server` für Serverinformationen. Pfadangaben mit `{id}` in der Serverantwort sind Vorlagen für eine URL-kodierte Profil-ID.
+
+## Modelleintrag
+
+```json
+{
+  "id": "gemma-4-26b-a4b-it-ud-iq3_s",
+  "object": "model",
+  "displayName": "Gemma 4 26B",
+  "quantization": "UD-IQ3_S",
+  "status": {"value": "unloaded"},
+  "nmsGpuSlot": 1,
+  "nmsPromptCacheEnabled": false,
+  "limits": {"contextTokens": 128000, "modelContextTokens": 262144},
+  "capabilities": {
+    "reasoning": {
+      "parameter": "chat_template_kwargs.enable_thinking",
+      "options": [false, true],
+      "default": false
+    }
+  },
+  "nmsReasoningSource": "runtime_probe"
+}
+```
+
+| Felder | Bedeutung |
+| --- | --- |
+| `id`, `displayName`, `quantization`, optional `revision` und `type` | Stabile Profil-ID für API-Aufrufe, Name für die Anzeige und Angaben zur Datei |
+| `status.value`, `nmsGpuSlot`, `nmsPromptCacheEnabled` | Ladezustand, zugeordneter GPU-Platz und Information zur SSD-Sicherung, soweit verfügbar |
+| `limits.contextTokens`, `limits.activeContextTokens`, `limits.modelContextTokens`, `limits.maxOutputTokens` | Konfigurierter Kontext, aktuell wirksamer Kontext, Modellangabe und separat gesetztes Ausgabelimit. Der aktive Kontext ist nur bei verfügbarer Laufzeitangabe enthalten. |
+| `capabilities`, `modalities` | Merkmale des Profils. Bei Reasoning erscheinen ausschließlich praktisch geprüfte Werte. Ohne gültigen Nachweis fehlt `capabilities.reasoning`. |
+| `nmsReasoningSource` | `runtime_probe`, sobald ein gültiger praktischer Nachweis vorliegt. Der Nachweis kann Optionswerte, `{"mode":"fixed"}` oder `false` für bestätigte fehlende Unterstützung enthalten. |
+| `generationDefaults`, `contextOptions`, `contextProfiles` | Optionale Profilvorgaben, erlaubte Kontextgrößen und verwandte Profile derselben Datei |
+| `runtimeSettings` | Optional bei erkannter llama.cpp-Laufzeit. `supportedFields` nennt Optionen des Builds. `configured` nennt die Profilwerte, `loaded` erscheint bei geladenem Profil. `files` meldet die Zuordnung externer Gewichte und eines Entwurfsmodells als boolesche Werte. |
+| `architecture`, `context_length`, `created`, `owned_by`, `aliases`, `tags` | Kompatibilitätsangaben, soweit verfügbar. `context_length` kann die Modellangabe sein. Für den aktiven Kontext verwende `limits.activeContextTokens` oder den Token-Preflight. |
+
+Die Startargumente, das rohe Preset und lokale Datei- und Cache-Pfade des Workers werden im LAN-Katalog ausgelassen. Die Windows-App liest interne Daten über ihren geschützten Loopback-Zugriff. Ein Katalogabruf lädt kein Modell. Das frühere `?reload=1` kann Profile nur am internen Loopback-Port der Windows-App neu einlesen.
+
+Die Runtime-Angaben stehen auch bei entladenen Profilen zur Verfügung. Sie beschreiben die vom Build erkannten Optionen und die konfigurierten Werte. GPU-Belegung und tatsächliche Tensor-Verteilung werden separat gemessen. Die Profilverwaltung bietet die freigegebenen skalaren Felder über `GET /v1/profiles/{id}` an. Dateipfade und freie Tensor-Zuordnungen werden in der Windows-App eingerichtet.
+
+Bei konfigurierten GPUs meldet `GET /v1/server` den Betriebsmodus als `gpuMode` (`single`, `separate` oder `shared`). Jeder Eintrag in `gpus` beschreibt eine physische GPU. `slot` bezeichnet ihren stabilen GPU-Platz und `workerSlot` den zugehörigen Worker. Im gemeinsamen Betrieb haben die beteiligten Karten denselben Worker.
+
+`nmsGpuSlot` bezeichnet den aktuell zuständigen Worker. `nmsGpuDevices` nennt die beteiligten Geräte, soweit verfügbar. `nmsConfiguredGpuSlot` ist die gespeicherte Zuordnung für den getrennten Betrieb. Wenn dieser Platz im getrennten Betrieb fehlt, bleibt das Profil im Katalog, `nmsGpuAssignmentMissing` wird gesetzt und ein Ladeversuch meldet `profile_gpu_unavailable`. Die Profil-ID gilt in allen Betriebsarten.
+
+`GET /v1/server` kann `gpuMode` als `single`, `separate` oder `shared` liefern. `gpus[].slot` bezeichnet die Gerätezuordnung, `gpus[].workerSlot` den bedienenden Worker. Im gemeinsamen Modus haben mehrere Geräte denselben `workerSlot`. `nmsGpuSlot` im Katalog bezeichnet weiterhin den Worker. Optional nennt `nmsGpuDevices` dessen beteiligte Karten. Ein Profil mit `nmsGpuAssignmentMissing: true` benötigt im getrennten Betrieb eine neue Gerätezuordnung. Beim kurzen Moduswechsel kann eine neue Anfrage HTTP 503 mit `gpu_mode_switching` erhalten und später wiederholt werden. Die speicherbezogene Vorprüfung kann `devices` mit den Schätzwerten pro Gerät und `insufficient_device_vram` ausweisen.
+
+Beim Laden kann der Gateway `model_extra_shard_required`, `model_auxiliary_file_missing`, `model_draft_required`, `profile_runtime_option_unsupported` oder `memory_policy_invalid` zurückgeben. Die Fehlerantwort enthält `error.request_id`. Bei einem fehlenden Zusatz steht in `error.details.field` gegebenenfalls das betroffene Feld.
+
+## Profilverwaltung und Cache
+
+| Methode und Pfad | Aufgabe |
+| --- | --- |
+| `GET`, `PATCH /v1/profiles/{id}` | Einstellungen, erlaubte Felder und Revision abfragen oder ändern |
+| `PATCH /v1/profiles/{id}/context` | Kontextgröße dauerhaft speichern, mit separater Kontextfreigabe |
+| `POST /v1/profiles/{id}/duplicate` | Ein weiteres Profil derselben Modelldatei anlegen |
+| `POST /v1/profiles/{id}/load` | Regulär laden oder mit passender Freigabe temporäre Werte setzen |
+| `POST /v1/profiles/{id}/unload` | Profil entladen |
+| `GET /v1/profiles/{id}/load-status` | `state`, `gpuSlot` sowie optional `phase` und `reasoningVerification` |
+| `POST /v1/profiles/{id}/token-preflight` | Eingabetokens und aktiven Kontext einer Anfrage am bereits geladenen Modell ermitteln |
+| `POST /v1/profiles/{id}/load-preflight` | RAM und VRAM für einen möglichen Modellstart prüfen |
+| `GET /v1/cache` | Gesamtbelegung des SSD-Caches |
+| `GET`, `DELETE /v1/profiles/{id}/cache` | Cache für ein Profil abfragen oder löschen, optional mit `scope=session` |
+
+Bei den Profilpfaden steht die Modell-ID in der URL. `POST /v1/profiles/{id}/load` und `/unload` brauchen für den Normalfall keinen JSON-Body. Ein zusätzliches `model` im Body muss mit der ID im Pfad übereinstimmen. Die Parameter, Antwortfelder und Fehlercodes für temporäre Werte und Profiländerungen sind in [Profilinformationen und Kontextwahl](PROFILE-CONTEXT-API.md) dokumentiert.
+
+## Gezielte Reasoning-Prüfung
+
+Ab NMS 1.0.16 meldet `GET /v1/server` die Unterstützung unter `capabilities.reasoningVerification`. Der Agent liest beim Öffnen von `/model` den Katalog. Sobald der Benutzer ein Profil bestätigt, kann der Agent den folgenden Auftrag senden. Ist das Profil entladen und der Slot frei, beginnt der Ladevorgang sofort.
+
+```http
+POST /v1/profiles/gemma-4-26b-a4b-it-ud-iq3_s/load
+Content-Type: application/json
+
+{"verifyReasoning":true}
+```
+
+Das Laden bleibt ein zusammenhängender Vorgang pro GPU-Slot. Ist der bisherige Worker frei, kann NMS ihn automatisch entladen und das gewählte Profil laden. Ist er belegt, liefert NMS HTTP 503 mit `model_switch_busy` und `error.request_id`. Ein gesonderter Entladeaufruf ist unnötig. `verifyReasoning` akzeptiert einen booleschen Wert. Zusammen mit `contextTokens` oder `overrides` ergibt `true` HTTP 400, damit der Nachweis zum gespeicherten Profil passt.
+
+Nach erfolgreichem Laden antwortet NMS mit HTTP 200, `success: true` und `reasoningVerification`. Bei einem schon geladenen Profil wird der Worker weiterverwendet. Ohne `verifyReasoning: true` hat die Ladeantwort weiterhin die bisherige Form. Ein gültiger Nachweis ergibt sofort `state: "complete"` und `reused: true`. Die Prüfung verwendet dieselbe Berechtigung wie das reguläre Laden. Eine Instanz ohne verwalteten Worker antwortet auf `verifyReasoning: true` mit HTTP 501 und `reasoning_verification_unavailable`.
+
+`GET /v1/profiles/{id}/load-status` meldet `reasoningVerification` separat von `state` und `phase` des Modells. Die Antwort gilt für die aktuelle Profilidentität. Bei parallelen Aufrufen für dasselbe Profil kann der Client dieselbe `reasoningVerification.request_id` erhalten. Der Header `X-Request-ID` bleibt je HTTP-Anfrage eindeutig.
+
+| `reasoningVerification.state` | Bedeutung |
+| --- | --- |
+| `waiting` | Auftrag erfasst. Der GPU-Slot ist noch nicht frei oder eine laufende Anfrage hatte Vorrang. |
+| `checking` | NMS prüft die tatsächliche Modellausgabe. |
+| `complete` | `GET /v1/models/{id}` liefert das geprüfte Ergebnis mit `nmsReasoningSource: "runtime_probe"`. |
+| `failed` | `error.code`, `error.message` und `error.request_id` sind verfügbar. Die Nachprüfung hat ein Zeitlimit von 60 Sekunden. |
+
+Prüffehler verwenden `reasoning_verification_timeout`, `reasoning_verification_target_changed`, `reasoning_verification_inconclusive`, `reasoning_verification_unavailable`, `reasoning_verification_cache_protected` oder `reasoning_verification_failed`. Das Laden kann dabei bereits erfolgreich abgeschlossen sein. Ein gültiger Nachweis bleibt nach Entladen und Neustart erhalten, solange Modelldatei und Chatvorlage zusammenpassen.
+
+1.0.15-Clients können den normalen Ladeablauf weiter nutzen. Ein Client, der die gezielte Prüfung benötigt, sollte vorher `capabilities.reasoningVerification` prüfen. Früher aus der Chatvorlage geschätzte Stufen fehlen in der neuen Version bis zum ersten gültigen Nachweis.
+
+Ab 1.0.17 unterbrechen reine Statusabfragen auf `/props` und `/slots` mit `autoload=false` die Prüfung nicht mehr. Ein bereits bestätigtes `capabilities.reasoning: false` wird beim Laden sofort wiederverwendet. Eine eindeutige Negativmeldung der laufenden Backend-Konfiguration kann die Prüfung ohne Generierung abschließen. Fehlen eindeutige Angaben, prüft NMS die tatsächlich gerenderte Eingabe und Ausgabe oder meldet ein offenes Ergebnis. Hugging-Face-Angaben aus dem Modellkatalog fließen nicht in `capabilities.reasoning` ein.
+
+## Zugriff und Fehler
+
+- Bei aktivem Schlüsselmodus wird `Authorization: Bearer <Schlüssel>` erwartet. Reguläre Modellaufrufe und Verwaltungsberechtigungen bleiben getrennt. Profilverwaltung und temporäre Überschreibungen behalten ihre HTTPS- und Schlüsselprüfungen.
+- HTTP und HTTPS veröffentlichen denselben Modellkatalog. HTTPS nutzt weiterhin das NMS-Zertifikat. LAN-Erkennung und der Prompt-Cache-Header `X-NMS-Cache-Session` behalten ihr bisheriges Format.
+- Antworten enthalten `X-Request-ID`. Eine gültige UUID aus `X-Correlation-ID` ordnet zusammengehörige Anfragen zu. Fehler enthalten den stabilen `error.code` und `error.request_id`. Ein SSE-Fehler endet ohne erfolgreiches `[DONE]`. Ausführliche Anfragedetails sind in der Windows-App anhand der Anfrage-ID auffindbar.

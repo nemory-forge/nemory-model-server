@@ -1,0 +1,2 @@
+In der Übersicht startet die neue Schaltfläche „Neustart“ den laufenden Modellserver nach Bestätigung neu. Starten, Stoppen und Neustarten zeigen ihren jeweiligen Fortschritt.
+Die alten Netzwerk-Aliase der Profilverwaltung, des Modellkatalogs und der Serverinformationen wurden entfernt. Clients verwenden die dokumentierten /v1-Pfade.

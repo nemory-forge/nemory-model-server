@@ -82,7 +82,7 @@ pub(crate) async fn preview_bulk_models(server_root:String,model_root:String)->R
 }
 
 /// Replace a checked profile configuration once, keeping an explicit backup.
-fn commit_config(file:&Path,old:&[u8],updated:&[u8])->Result<(),String>{
+pub(crate) fn commit_config(file:&Path,old:&[u8],updated:&[u8])->Result<(),String>{
  if fs::read(file).map_err(|_|"Profilkonfiguration ist nicht lesbar.")?!=old{return Err("Die Profilkonfiguration wurde geändert. Bitte erneut prüfen.".into())}
  let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|"Sicherungsname konnte nicht erzeugt werden.")?;
  let suffix=random.iter().map(|b|format!("{b:02x}")).collect::<String>();
@@ -99,7 +99,7 @@ fn commit_config(file:&Path,old:&[u8],updated:&[u8])->Result<(),String>{
 #[tauri::command]
 pub(crate) async fn add_bulk_models(server_root:String,model_root:String,expected:BulkPreview)->Result<String,String>{
  let _guard=crate::OperationGuard::acquire()?;
- if crate::package::is_active()||hub::download_status().and_then(|j|j["status"].as_str().map(str::to_owned)).is_some_and(|s|matches!(s.as_str(),"downloading"|"verifying"|"registering"|"pausing"|"cancelling")){return Err("Bitte den laufenden Download zuerst abschließen oder pausieren.".into())}
+ if crate::tray::active_download(){return Err("Bitte den laufenden Download zuerst abschließen oder pausieren.".into())}
  let ownership=crate::ownership::check(server_root.clone()).await?;
  if let Some(conflict)=ownership.conflict {return Err(conflict)}
  let root=Path::new(&server_root);let models=Path::new(&model_root);
@@ -114,13 +114,20 @@ pub(crate) async fn add_bulk_models(server_root:String,model_root:String,expecte
  commit_config(&file,&old,updated.as_bytes())?;
  let count=current.plan.add.len();
  if !ownership.router{return Ok(format!("{count} Modelle hinzugefügt. Sie sind nach dem nächsten Serverstart verfügbar."))}
- let port=crate::network_control::read(&server_root)?.as_ref().map(|n|n.internal_port).unwrap_or(11111);
- let client=crate::client()?;let auth=crate::key(&server_root);
- let models=crate::get_json(&client,&format!("http://127.0.0.1:{port}/models?reload=1"),&auth).await
-   .map_err(|_|format!("{count} Profile wurden gespeichert, aber der Server konnte sie nicht neu einlesen. Bitte Serverstatus prüfen und gegebenenfalls neu starten."))?;
- let available=models.get("data").and_then(serde_json::Value::as_array).ok_or("Profile gespeichert, aber die aktualisierte Modellliste ist ungültig.")?;
- if current.plan.add.iter().any(|item|!available.iter().any(|v|v["id"].as_str()==Some(&item.id))){return Err("Profile gespeichert, aber nicht alle erscheinen in der aktualisierten Modellliste. Bitte Serverstatus prüfen.".into())}
+ let ids=current.plan.add.into_iter().map(|item|item.id).collect::<Vec<_>>();
+ reload_added_profiles(&server_root,&ids).await?;
  Ok(format!("{count} Modelle hinzugefügt und ohne Serverneustart verfügbar."))
+}
+
+pub(crate) async fn reload_added_profiles(server_root:&str,ids:&[String])->Result<(),String>{
+ let port=crate::network_control::read(server_root)?.as_ref().map(|n|n.internal_port).unwrap_or(11111);
+ let client=crate::client()?;let auth=crate::key(server_root);
+ let path=if crate::gpu_runtime::read(Path::new(server_root))?.managed(){"/v1/models?reload=1"}else{"/models?reload=1"};
+ let models=crate::get_json(&client,&format!("http://127.0.0.1:{port}{path}"),&auth).await
+   .map_err(|_|format!("{} Profile wurden gespeichert, aber der Server konnte sie nicht neu einlesen. Bitte Serverstatus prüfen und gegebenenfalls neu starten.",ids.len()))?;
+ let available=models.get("data").and_then(serde_json::Value::as_array).ok_or("Profile gespeichert, aber die aktualisierte Modellliste ist ungültig.")?;
+ if ids.iter().any(|id|!available.iter().any(|v|v["id"].as_str()==Some(id))){return Err("Profile gespeichert, aber nicht alle erscheinen in der aktualisierten Modellliste. Bitte Serverstatus prüfen.".into())}
+ Ok(())
 }
 #[cfg(test)] mod tests {
  use super::*;use std::fs;
@@ -128,19 +135,30 @@ pub(crate) async fn add_bulk_models(server_root:String,model_root:String,expecte
  fn bulk_add_reloads_isolated_router_without_interrupting_stream(){
   use std::{net::TcpListener,process::{Child,Stdio},time::Duration};
   struct Guard(Child);impl Drop for Guard{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
-  let source=Path::new(r"D:\AI\Models\Qwen\Qwen2.5-0.5B-Instruct-GGUF\qwen2.5-0.5b-instruct-q4_k_m.gguf");assert!(source.is_file());
+  let source=std::env::var_os("NMS_TEST_BULK_MODEL").map(PathBuf::from)
+   .unwrap_or_else(||PathBuf::from(r"D:\AI\Models\Qwen\Qwen2.5-0.5B-Instruct-GGUF\qwen2.5-0.5b-instruct-q4_k_m.gguf"));
+  assert!(source.is_file());
   let root=std::env::temp_dir().join(format!("nms-bulk-router-{}-{}",std::process::id(),getrandom::u64().unwrap()));
   fs::create_dir(&root).unwrap();for name in ["config","models","bin"]{fs::create_dir(root.join(name)).unwrap()}
-  let bin=Path::new(env!("CARGO_MANIFEST_DIR")).join("../installer/payload/bin");
-  for item in fs::read_dir(bin).unwrap(){let item=item.unwrap();if item.file_type().unwrap().is_file(){fs::hard_link(item.path(),root.join("bin").join(item.file_name())).unwrap()}}
-  let candidate=root.join("models/tiny.gguf");fs::copy(source,&candidate).unwrap();
+  let bin=std::env::var_os("NMS_TEST_BULK_RUNTIME").map(PathBuf::from)
+   .unwrap_or_else(||Path::new(env!("CARGO_MANIFEST_DIR")).join("../installer/payload/bin"));
+  for item in fs::read_dir(bin).unwrap(){
+   let item=item.unwrap();
+   if item.file_type().unwrap().is_file(){
+    let destination=root.join("bin").join(item.file_name());
+    if fs::hard_link(item.path(),&destination).is_err(){fs::copy(item.path(),destination).unwrap();}
+   }
+  }
+  let candidate=root.join("models/tiny-8k.gguf");fs::copy(&source,&candidate).unwrap();
   let socket=TcpListener::bind("127.0.0.1:0").unwrap();let port=socket.local_addr().unwrap().port();drop(socket);
   fs::write(root.join("launcher.ps1"),"# fixture").unwrap();
   fs::write(root.join("config/server-access.json"),br#"{"apiKeyEnabled":false}"#).unwrap();
   fs::write(root.join("config/api-network.json"),serde_json::json!({"localEnabled":false,"lanEnabled":false,"lanAddress":"192.168.1.1","httpPort":11111,"httpsPort":11112,"internalPort":port}).to_string()).unwrap();
   let config=root.join("config/models.ini");fs::write(&config,format!("version = 1\n[first]\nmodel = {}\nctx-size = 2048\nn-gpu-layers = 0\nload-on-startup = true\n",source.to_string_lossy().replace('\\',"/"))).unwrap();
   let executable=root.join("bin/llama-server.exe");let mut command=crate::background_command(&executable.to_string_lossy());
-  command.args(["--host","127.0.0.1","--port",&port.to_string(),"--models-preset"]).arg(&config).args(["--models-max","1","--no-webui"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+  command.current_dir(root.join("bin")).args(["--host","127.0.0.1","--port",&port.to_string(),"--models-preset"])
+   .arg(&config).args(["--models-max","1","--device","none","--no-webui"])
+   .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
   let mut child=Guard(command.spawn().unwrap());fs::write(root.join("config/router.pid"),child.0.id().to_string()).unwrap();
   let root_string=root.to_string_lossy().into_owned();let model_string=root.join("models").to_string_lossy().into_owned();
   tauri::async_runtime::block_on(async{
@@ -150,12 +168,24 @@ pub(crate) async fn add_bulk_models(server_root:String,model_root:String,expecte
    assert!(stream.status().is_success());assert!(stream.chunk().await.unwrap().is_some());
    let expected=preview(&root,Path::new(&model_string)).unwrap();assert_eq!(expected.plan.add.len(),1);
    let message=add_bulk_models(root_string.clone(),model_string.clone(),expected).await.unwrap();assert!(message.contains("ohne Serverneustart"));
-   let models=crate::get_json(&client,&format!("{base}/v1/models"),&None).await.unwrap();assert!(models["data"].as_array().unwrap().iter().any(|v|v["id"]=="tiny-8k"));
+   let models=crate::get_json(&client,&format!("{base}/v1/models"),&None).await.unwrap();
+   let rows=models["data"].as_array().unwrap();
+   assert!(rows.iter().any(|v|v["id"]=="tiny"));
+   assert!(!rows.iter().any(|v|v["id"]=="tiny-8k"));
    assert!(stream.chunk().await.unwrap().is_some());drop(stream);
   });
   assert!(child.0.try_wait().unwrap().is_none());drop(child);
   let actual=dunce::canonicalize(&root).unwrap();assert_eq!(actual.parent(),Some(dunce::canonicalize(std::env::temp_dir()).unwrap().as_path()));
-  assert!(actual.file_name().unwrap().to_string_lossy().starts_with("nms-bulk-router-"));fs::remove_dir_all(actual).unwrap();
+  assert!(actual.file_name().unwrap().to_string_lossy().starts_with("nms-bulk-router-"));
+  for attempt in 0..30 {
+   match fs::remove_dir_all(&actual) {
+    Ok(()) => break,
+    Err(error) if attempt<29 && (error.kind()==std::io::ErrorKind::PermissionDenied || error.raw_os_error()==Some(32)) => {
+     std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(error) => panic!("Could not remove the isolated router fixture: {error}"),
+   }
+  }
  } #[test] fn bulk_add_while_server_stopped_does_not_start_it_and_skips_repeats(){
   use std::net::TcpListener;
   let root=std::env::temp_dir().join(format!("nms-bulk-offline-{}-{}",std::process::id(),getrandom::u64().unwrap()));
@@ -167,7 +197,7 @@ pub(crate) async fn add_bulk_models(server_root:String,model_root:String,expecte
   let model=root.join("models/local.gguf");fs::write(&model,&fixture).unwrap();
   let expected=preview(&root,&root.join("models")).unwrap();assert_eq!(expected.plan.add.len(),1);
   let result=tauri::async_runtime::block_on(add_bulk_models(root.to_string_lossy().into_owned(),root.join("models").to_string_lossy().into_owned(),expected)).unwrap();
-  assert!(result.contains("nächsten Serverstart"));assert!(fs::read_to_string(&config).unwrap().contains("[local-8k]"));
+  assert!(result.contains("nächsten Serverstart"));assert!(fs::read_to_string(&config).unwrap().contains("[local]"));
   let repeated=preview(&root,&root.join("models")).unwrap();assert!(repeated.plan.add.is_empty());assert_eq!(fs::read(&model).unwrap(),fixture);
   let backup:Vec<_>=fs::read_dir(root.join("config")).unwrap().map(|v|v.unwrap().path()).filter(|p|p.file_name().unwrap().to_string_lossy().starts_with("models.ini.nms-backup-")).collect();assert_eq!(backup.len(),1);
   fs::remove_file(&backup[0]).unwrap();fs::remove_file(config).unwrap();fs::remove_file(root.join("config/api-network.json")).unwrap();fs::remove_file(model).unwrap();fs::remove_dir(root.join("config")).unwrap();fs::remove_dir(root.join("models")).unwrap();fs::remove_dir(root).unwrap();
@@ -191,8 +221,8 @@ pub(crate) async fn add_bulk_models(server_root:String,model_root:String,expecte
   fs::create_dir(&root).unwrap();let a=root.join("a");let b=root.join("b");fs::create_dir(&a).unwrap();fs::create_dir(&b).unwrap();
   let mut fixture=b"GGUF".to_vec();fixture.extend_from_slice(&3u32.to_le_bytes());fixture.extend_from_slice(&0u64.to_le_bytes());fixture.extend_from_slice(&0u64.to_le_bytes());
   let one=a.join("same.gguf");let two=b.join("same.gguf");let truncated=root.join("truncated.gguf");fs::write(&one,&fixture).unwrap();fs::write(&two,&fixture).unwrap();fs::write(&truncated,b"GGUF").unwrap();
-  let result=plan("[same-8k]\nmodel = C:/missing.gguf\n",&root).unwrap();
-  assert_eq!(result.add.iter().map(|v|v.id.as_str()).collect::<Vec<_>>(),["same-8k-2","same-8k-3"]);
+  let result=plan("[same]\nmodel = C:/missing.gguf\n",&root).unwrap();
+  assert_eq!(result.add.iter().map(|v|v.id.as_str()).collect::<Vec<_>>(),["same-2","same-3"]);
   assert!(result.skipped.iter().any(|v|v.path.ends_with("truncated.gguf")));
   fs::remove_file(one).unwrap();fs::remove_file(two).unwrap();fs::remove_file(truncated).unwrap();fs::remove_dir(a).unwrap();fs::remove_dir(b).unwrap();fs::remove_dir(root).unwrap();
  } #[test] fn plans_unique_models_and_preserves_existing_files(){
@@ -200,7 +230,7 @@ pub(crate) async fn add_bulk_models(server_root:String,model_root:String,expecte
   let a=root.join("alpha.gguf");let b=root.join("beta.gguf");let aux=root.join("mmproj.gguf");let bad=root.join("invalid.gguf");let split=root.join("split-00001-of-00002.gguf");
   let mut fixture=b"GGUF".to_vec();fixture.extend_from_slice(&3u32.to_le_bytes());fixture.extend_from_slice(&0u64.to_le_bytes());fixture.extend_from_slice(&0u64.to_le_bytes());for p in [&a,&b,&aux,&split]{fs::write(p,&fixture).unwrap()}fs::write(&bad,b"invalid").unwrap();
   let existing=format!("[alpha-existing]\nmodel = {}\n",a.to_string_lossy().replace('\\',"/"));
-  let plan=plan(&existing,&root).unwrap();assert_eq!(plan.add.len(),1);assert_eq!(plan.add[0].id,"beta-8k");assert!(plan.add[0].type_unknown);assert_eq!(plan.skipped.len(),4);
+  let plan=plan(&existing,&root).unwrap();assert_eq!(plan.add.len(),1);assert_eq!(plan.add[0].id,"beta");assert!(plan.add[0].type_unknown);assert_eq!(plan.skipped.len(),4);
   assert!(plan.skipped.iter().any(|s|s.reason.contains("Bereits")));assert!(plan.skipped.iter().any(|s|s.reason.contains("unvollständig")));
   assert_eq!(fs::read(&a).unwrap(),fixture);
   for p in [&a,&b,&aux,&bad,&split]{fs::remove_file(p).unwrap()}fs::remove_dir(root).unwrap();

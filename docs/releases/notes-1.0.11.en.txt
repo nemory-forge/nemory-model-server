@@ -1,0 +1,5 @@
+Run up to two model downloads at once. Each shows its own progress and can be paused or resumed separately.
+
+“My Models” shows saved profiles while the server is stopped. Changes take effect the next time it starts.
+
+If the GGUF file is already missing, use “Remove profile” to remove the orphaned entry. Other profiles and files are preserved.

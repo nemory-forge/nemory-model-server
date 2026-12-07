@@ -1,0 +1,2 @@
+Bestätigte Reasoning-Stufen bleiben nach einem Wechsel der llama.cpp-Version oder GPU verfügbar. Der Nachweis gilt für die geprüfte Modelldatei und Chatvorlage.
+Der Server übernimmt überprüfbare ältere Nachweise beim Start. „Automatisch“ ist auch in Profilen ohne bestätigte Stufen wieder auswählbar.

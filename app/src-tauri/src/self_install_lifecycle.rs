@@ -3,7 +3,7 @@
 //! reparse-point protections have been implemented and reviewed.
 use std::{collections::HashSet, fs, path::{Path, PathBuf}};
 use winreg::RegKey;
-use crate::{self_install::{install_transaction, remove_from_directory, InstallTransaction, PayloadFile}, self_install_registry::{register_with_language, unregister}};
+use crate::{self_install::{install_transaction, InstallTransaction, PayloadFile}, self_install_registry::{register_with_language, unregister}};
 
 pub(crate) fn prune_listed_directories(root: &crate::self_install_safe_fs::Directory, files: &[PayloadFile]) -> Vec<PathBuf> {
     let mut seen = HashSet::new(); let mut directories = Vec::new();
@@ -55,11 +55,19 @@ pub(crate) fn install_and_register_with(install: impl FnOnce() -> Result<Install
 }
 
 pub(crate) fn uninstall_and_unregister(target: &Path, parent: &RegKey, name: &str) -> Result<Vec<PathBuf>, String> {
+    uninstall_reporting(target, parent, name, |_| {})
+}
+
+pub(crate) fn uninstall_reporting(target: &Path, parent: &RegKey, name: &str, mut report: impl FnMut(crate::self_install_progress::SetupProgress)) -> Result<Vec<PathBuf>, String> {
+    use crate::self_install_progress::{SetupPhase, SetupProgress};
     // Check ownership before touching program files. The registration is
     // deliberately kept until the listed files were processed successfully.
     let root = crate::self_install_registry::check_ownership(parent, name, target)?;
     let files = crate::self_install_registry::registered_files(parent, name)?;
-    let mut retained = remove_from_directory(&root, &files)?;
+    let mut retained = crate::self_install::remove_from_directory_reporting(&root, &files, |done, total| {
+        report(SetupProgress::counted(SetupPhase::RemovingProgram, done, total));
+    })?;
+    report(SetupProgress::pending(SetupPhase::FinishingRemoval));
     retained.extend(prune_listed_directories(&root, &files));
     unregister(parent, name, target)?;
     if root.mark_delete().is_err() && retained.is_empty() { retained.push(PathBuf::from(".")); }

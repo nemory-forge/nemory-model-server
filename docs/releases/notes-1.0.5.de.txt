@@ -1,0 +1,4 @@
+1.0.5
+- Im Modellkatalog lassen sich Tool-Aufrufe und Reasoning einzeln oder kombiniert filtern. Die Filter berücksichtigen Hugging-Face-Tags und Modellkarten für die geladenen Ergebnisse.
+- Unter „Meine Modelle“ unterscheiden die Fähigkeitsanzeigen „Unterstützt“, „Nicht unterstützt“ und „Unbekannt“. Die Quelle steht im Tooltip. Bei entladenen Modellen kann auch die GGUF-Chat-Vorlage einen Hinweis liefern.
+- Beim Bearbeiten oder Löschen eines Profils aktualisiert der verwaltete Modellserver die betroffenen Profile im laufenden Betrieb. Andere Modelle bleiben verfügbar.

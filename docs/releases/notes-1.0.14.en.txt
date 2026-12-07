@@ -1,0 +1,2 @@
+Server information and profile management now use consistent /v1 paths. Existing URLs remain available as aliases.
+The model catalog shows client metadata. Local paths, startup arguments, and raw presets stay in the Windows app’s local interface. Individual models have a detail endpoint.

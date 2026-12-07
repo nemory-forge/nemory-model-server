@@ -2,6 +2,7 @@
 //! to the user interface until UAC handoff and uninstall cleanup are ready.
 use std::path::{Path, PathBuf};
 use winreg::{enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, KEY_WOW64_64KEY}, RegKey};
+use crate::self_install_progress::{SetupPhase, SetupProgress};
 
 pub(crate) use crate::localization::{INSTALL_REGISTRY_PARENT as UNINSTALL_PARENT, INSTALL_REGISTRY_NAME as UNINSTALL_NAME};
 
@@ -28,9 +29,13 @@ pub(crate) fn install(setup: &Path, target: &Path, version: &str) -> Result<(), 
     Ok(())
 }
 
-pub(crate) fn install_locked(package:&mut crate::self_install_embedded::LockedBundle,target:&Path,version:&str,language:Option<&str>)->Result<Vec<String>,String>{
+pub(crate) fn install_locked(package:&mut crate::self_install_embedded::LockedBundle,target:&Path,version:&str,language:Option<&str>,mut report:impl FnMut(SetupProgress))->Result<Vec<String>,String>{
     let parent=uninstall_parent()?;
-    crate::self_install_lifecycle::install_and_register_with(||package.transaction(target),target,&parent,UNINSTALL_NAME,version,language)?;
+    crate::self_install_lifecycle::install_and_register_with(|| {
+        let transaction = package.transaction_reporting(target, |done, total| report(SetupProgress::counted(SetupPhase::Extracting, done, total)))?;
+        report(SetupProgress::pending(SetupPhase::Registering));
+        Ok(transaction)
+    },target,&parent,UNINSTALL_NAME,version,language)?;
     Ok(if cfg!(feature="local-update-test"){Vec::new()}else{crate::self_install_shortcuts::install(&parent,UNINSTALL_NAME,target)})
 }
 
@@ -46,14 +51,14 @@ pub(crate) fn verify_installation(target:&Path)->Result<(),String>{
 /// Files that were changed or added after installation are left in place.
 /// This must run from a separately protected helper, not from an executable
 /// still locked inside the directory being removed.
-pub(crate) fn uninstall(target: &Path) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn uninstall(target: &Path, report: impl FnMut(SetupProgress)) -> Result<Vec<PathBuf>, String> {
     let parent = uninstall_parent()?;
     let _ownership=crate::self_install_registry::check_ownership(&parent,UNINSTALL_NAME,target)?;
     if parent.open_subkey(UNINSTALL_NAME).map_err(|_|"Installationseintrag fehlt.")?.get_raw_value(crate::self_install_registry::update_registry_recovery::PENDING).is_ok(){
         return Err("Eine Update-Wiederherstellung steht aus. Windows neu starten und als Administrator anmelden.".into());
     }
     let mut shortcuts=crate::self_install_shortcuts::remove(&parent,UNINSTALL_NAME);
-    shortcuts.extend(crate::self_install_lifecycle::uninstall_and_unregister(target, &parent, UNINSTALL_NAME)?);
+    shortcuts.extend(crate::self_install_lifecycle::uninstall_reporting(target, &parent, UNINSTALL_NAME, report)?);
     Ok(shortcuts)
 }
 
@@ -84,6 +89,13 @@ pub(crate) fn program_data() -> Result<PathBuf,String> {
 pub(crate) fn stage_machine_uninstaller(target:&Path)->Result<crate::self_install_helper::StagedHelper,String>{
     let parent=uninstall_parent()?;
     stage_checked(&parent,UNINSTALL_NAME,target,&program_data()?,true)
+}
+
+/// Stage the registered helper for an elevated standalone setup. Its identity
+/// and hash are checked against the installed package before it can run.
+pub(crate) fn stage_setup_update_helper(target:&Path)->Result<crate::self_install_helper::StagedHelper,String>{
+    let parent=uninstall_parent()?;
+    stage_checked(&parent,UNINSTALL_NAME,target,&program_data()?,false)
 }
 
 #[cfg(test)]

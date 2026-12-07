@@ -1,0 +1,5 @@
+1.0.4
+- Agenten können das Tokenbudget einer Chat-Anfrage samt Werkzeugen ermitteln. Die Prüfung verwendet ein geladenes Profil und lässt dessen Sitzungs-Cache erhalten.
+- Profilmetadaten können festes Reasoning und das geprüfte Ausgabefeld im Chat-Stream ausweisen.
+- Der Gateway erkennt den regulären Abschluss von Responses-Streams. Die Aktivitätsansicht zeigt bewusst unvollständige Modellantworten getrennt von Übertragungsfehlern.
+- Die Oberfläche zeigt Modellname und Quantisierung getrennt vom Kontext. Fähigkeitsangaben kennzeichnen Modellkarte und geprüftes Profil.

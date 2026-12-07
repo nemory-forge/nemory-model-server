@@ -1,0 +1,1 @@
+Neue API-Profil-IDs aus Katalogdownloads, Einzelimport und Sammelimport erhalten keinen Kontextzusatz wie -8k mehr. Modellname und Quantisierung bleiben erkennbar. Die tatsächliche Kontextgröße steht separat in den API-Profildaten. Mehrteilige GGUF-Dateien erhalten eine ID für das gesamte Modell.

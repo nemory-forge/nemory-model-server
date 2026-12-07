@@ -1,0 +1,3 @@
+The app opens at 1280 × 800 with a minimum width of 1100. The model catalog now has equal left and right outer margins.
+Use the switches below the search to filter for reasoning, tool calls, and vision. The link in the model details opens the selected Hugging Face repository in your default browser.
+The installer opens larger, and its buttons stay visible while scrolling. The German and English manuals explain the new controls.

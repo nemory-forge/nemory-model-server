@@ -1,0 +1,4 @@
+- Configure the prompt cache in RAM for each model profile, with presets up to 8 GiB and custom sizes.
+- Optional saving when switching models stores computed context next to the GGUF file. The app applies both per-profile and total disk limits.
+- Clear saved caches for the selected profile or all profiles from My Models.
+- Single-file and package downloads show the current transfer speed next to the downloaded size.

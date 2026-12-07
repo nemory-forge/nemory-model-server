@@ -1,0 +1,1 @@
+New API profile IDs from catalog downloads, individual imports, and bulk imports drop context suffixes such as -8k. Model names and quantization remain visible. The actual context size is reported separately in the API profile data. Split GGUF files receive one ID for the complete model.

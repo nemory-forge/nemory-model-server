@@ -1,0 +1,3 @@
+When a model is confirmed in Nemory Code, the server can load the profile immediately and then verify its reasoning options.
+Verified results remain available after unloading or restarting. The catalogue and app now omit estimates based on chat templates.
+The API reports whether verification is waiting, running, complete, or failed. Active chats keep their GPU slot.

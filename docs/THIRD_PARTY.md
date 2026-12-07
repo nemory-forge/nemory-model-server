@@ -1,10 +1,17 @@
 # Third-party components
 
-- [Tauri](https://github.com/tauri-apps/tauri) provides the desktop shell. The [MIT notice](../app/installer/licenses/Tauri-LICENSE-MIT.txt) is retained here.
-- [Node.js](https://nodejs.org/) runs the gateway. Installer builds include the Node.js distribution notice for the bundled executable.
-- [Microsoft Edge WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) renders the UI. The Microsoft prerequisite installer is supplied separately to the packaging script.
-- [llama.cpp](https://github.com/ggml-org/llama.cpp) is fetched separately by the runtime installer. See the [MIT notice](../app/installer/licenses/llama-cpp-LICENSE.txt).
-- The NVIDIA CUDA runtime is fetched separately for a NVIDIA-enabled llama.cpp build. See the [CUDA 12.4 terms](../app/installer/licenses/NVIDIA-CUDA-12.4-EULA.html) for that version.
-- GGUF files fetched through the Hugging Face catalog have their own licenses. Check the model card and publisher for the terms for each download.
+The [MIT license](../LICENSE) covers the Nemory Model Server source. The components below retain their own licenses.
 
-The npm and Cargo lockfiles record the versions of the other source dependencies. Third-party software remains subject to its own terms.
+## Windows installer
+
+- The installer includes the project's license as `LICENSE.txt`. The `runtime-payload/licenses` directory contains the license notices for the binary.
+- `Frontend-Licenses.txt` includes the notices for packages used in the bundled frontend, including React, Lucide, and the Tauri JavaScript packages. Their exact versions come from [package-lock.json](../app/package-lock.json).
+- `Rust-App-Licenses.html` and `Rust-Discovery-Licenses.html` contain the Rust license texts and links to the exact published source archives. Those links also provide the source for dependencies under the [Mozilla Public License 2.0](https://www.mozilla.org/en-US/MPL/2.0/). The reports use the [app](../app/src-tauri/Cargo.lock) and [discovery helper](../app/mdns/Cargo.lock) lockfiles.
+- The installer bundles the Windows [Node.js](https://nodejs.org/) binary for the gateway and the matching distribution's complete `Node-LICENSE.txt`.
+- The installer embeds Microsoft's unmodified x64 WebView2 Evergreen Standalone Installer. [Microsoft WebView2 distribution documentation](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution#the-evergreen-standalone-installer)
+
+## Downloads managed by the app
+
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) and the official CUDA and Vulkan builds are downloaded separately. See the [llama.cpp MIT notice](../app/installer/licenses/llama-cpp-LICENSE.txt) and the accompanying notices in the downloaded packages.
+- The NVIDIA CUDA libraries have separate terms. See the [CUDA 12.4 terms](../app/installer/licenses/NVIDIA-CUDA-12.4-EULA.html) for that version.
+- Models and companion files downloaded from Hugging Face have the licenses listed by their publishers. Check the license for each model and its files.

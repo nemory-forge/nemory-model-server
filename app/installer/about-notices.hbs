@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Nemory Model Server – Rust dependency notices</title>
+</head>
+<body>
+<h1>Nemory Model Server – Rust dependency notices</h1>
+<p>Each linked archive contains the corresponding dependency source at the packaged version.</p>
+{{#each licenses}}
+<section>
+  <h2>{{name}} ({{id}})</h2>
+  <ul>
+  {{#each used_by}}
+    <li><a href="https://crates.io/api/v1/crates/{{crate.name}}/{{crate.version}}/download">{{crate.name}} {{crate.version}}</a></li>
+  {{/each}}
+  </ul>
+  <pre>{{text}}</pre>
+</section>
+{{/each}}
+</body>
+</html>

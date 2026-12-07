@@ -1,0 +1,3 @@
+- Model activity displays “Active” during requests. An orange arc circles the indicator while the existing fill animation continues inside.
+- The orange activity light now sits beside the green status dot below “Local server.”
+- Added three English labels for deleting a cache, applying the GPU selection, and choosing a custom cache limit.

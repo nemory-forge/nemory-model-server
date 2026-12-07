@@ -1,0 +1,3 @@
+Setup und Deinstallation öffnen in einem festen Fenster mit 900 × 740 Pixeln Innenfläche bei 100 % Windows-Skalierung. Die regulären Ansichten einschließlich der optionalen Datenlöschung passen ohne Scrollleiste ins Fenster.
+
+Der Fortschrittsbalken zeigt den aktuellen Arbeitsschritt. Beim Prüfen und Entpacken zählt er verarbeitete Bytes, beim Entfernen bearbeitete Dateien. Schritte ohne messbare Gesamtmenge zeigen einen animierten Balken.

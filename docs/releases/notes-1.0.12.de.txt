@@ -1,0 +1,3 @@
+Der Modellkatalog erkennt Bildeingabe, Tool-Aufrufe, Reasoning, JSON-Schema und Audio-Ein- und -Ausgabe aus Hugging-Face-Metadaten, Modellkarten und veröffentlichten Chat-Vorlagen. „Meine Modelle“ nutzt diese Angaben ebenfalls und ergänzt lokale sowie bestätigte Serverdaten.
+
+Unbekannte Fähigkeiten werden in beiden Ansichten ausgeblendet. Die Quelle belegter Angaben steht im Tooltip.

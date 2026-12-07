@@ -1,0 +1,3 @@
+- Die Modellaktivität zeigt bei laufenden Anfragen „Aktiv“. Ein orangefarbener Lichtbogen läuft um den Kreis, während die Füllanimation im Inneren weiterläuft.
+- Die orange Aktivitätslampe sitzt jetzt in der Statuszeile neben dem grünen Punkt unter „Lokaler Server“.
+- Drei englische Beschriftungen für das Löschen des Caches, das Übernehmen der GPU-Auswahl und benutzerdefinierte Cache-Limits ergänzt.

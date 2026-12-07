@@ -1,7 +1,7 @@
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
 use sha2::{Digest,Sha256};
-use std::{fs,io::{Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex,OnceLock,atomic::{AtomicBool,Ordering}},time::Duration};
+use std::{fs,io::{Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex,OnceLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 
 pub(crate) fn client(token:Option<&str>)->Result<reqwest::Client,String>{
  let mut headers=reqwest::header::HeaderMap::new();if let Some(token)=token.map(str::trim).filter(|x|!x.is_empty()) {
@@ -49,46 +49,335 @@ pub(crate) fn model_tags(metadata: &Value) -> Vec<String> {
     tags
 }
 
+pub(crate) fn declared_base_model(metadata: &Value) -> Option<&str> {
+    let id = metadata.get("id")?.as_str()?;
+    let card = metadata.pointer("/cardData/base_model");
+    let card_base = match card {
+        Some(Value::String(base)) => Some(base.as_str()),
+        Some(Value::Array(bases)) if bases.len() == 1 => bases[0].as_str(),
+        Some(Value::Array(bases)) if bases.len() > 1 => return None,
+        _ => None,
+    };
+    let tag_bases = metadata.get("tags").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|tag| tag.strip_prefix("base_model:"))
+        .map(|tag| tag.rsplit(':').next().unwrap_or(tag));
+    let mut bases = card_base.into_iter().chain(tag_bases);
+    let base = bases.next()?;
+    if base.eq_ignore_ascii_case(id) || repository(base).is_err() || !bases.all(|other| other.eq_ignore_ascii_case(base)) {
+        return None;
+    }
+    Some(base)
+}
+
+#[test]
+fn base_badges_follow_only_one_declared_source() {
+    let record = |tags: &[&str]| json!({"id":"a/variant", "tags":tags});
+    assert_eq!(declared_base_model(&record(&["base_model:quantized:Qwen/source", "base_model:Qwen/source"])), Some("Qwen/source"));
+    assert_eq!(declared_base_model(&json!({"id":"a/variant", "cardData":{"base_model":"Qwen/source"}})), Some("Qwen/source"));
+    assert_eq!(declared_base_model(&json!({"id":"a/variant", "cardData":{"base_model":["Qwen/source"]}})), Some("Qwen/source"));
+    assert_eq!(declared_base_model(&record(&["base_model:quantized:a/variant"])), None);
+    assert_eq!(declared_base_model(&record(&["base_model:merge:a/one", "base_model:merge:b/two"])), None);
+    assert_eq!(declared_base_model(&json!({"id":"a/variant", "cardData":{"base_model":"Qwen/source"},"tags":["base_model:a/other"]})), None);
+}
+
 #[tauri::command]
 pub async fn hub_details(repo:String,hf_token:Option<String>)->Result<Value,String>{
  let c=client(hf_token.as_deref())?;let meta=response_json(&c,url(&repo,"metadata",None,None)?).await?;
  let revision=meta["sha"].as_str().ok_or("Repository-Revision fehlt.")?;
  if revision.len()!=40||!revision.chars().all(|x|x.is_ascii_hexdigit()){return Err("Ungültige Repository-Revision.".into())}
- let readme_url=url(&repo,"download",Some(revision),Some("README.md"))?;
- let read_card=async {match c.get(readme_url).send().await {Ok(mut r) if r.status().is_success()=>{let mut bytes=Vec::new();while let Ok(Some(chunk))=r.chunk().await{let remaining=262144usize.saturating_sub(bytes.len());bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);if remaining<=chunk.len(){break}}Some(String::from_utf8_lossy(&bytes).into_owned())},_=>None}};
- let (entries,readme)=tokio::join!(tree_files(&c,&repo,revision),read_card);let (entries,truncated)=entries?;
+ let public = client(None)?;
+ let (entries,readme,base_model,template)=tokio::join!(tree_files(&c,&repo,revision),read_card_text(&c,&repo,revision),read_base_model(&public,declared_base_model(&meta)),read_model_template(&c,&repo,revision,&meta));let (entries,truncated)=entries?;
  let list:Vec<_>=entries.iter().filter(|x|x["type"]=="file"&&x["path"].as_str().is_some_and(|p|p.to_ascii_lowercase().ends_with(".gguf"))).map(|x|json!({"path":x["path"],"size":x["size"],"sha256":x.pointer("/lfs/oid")})).collect();
- Ok(json!({"id":meta["id"],"revision":revision,"gated":meta["gated"],"pipeline":model_pipeline(&meta),"card":meta["cardData"],"tags":model_tags(&meta),"gguf":{"architecture":meta.pointer("/gguf/architecture"),"total":meta.pointer("/gguf/total"),"context_length":meta.pointer("/gguf/context_length")},"readme":readme,"downloads":meta["downloads"],"files":list,"limitReached":truncated}))
+ Ok(json!({"id":meta["id"],"revision":revision,"gated":meta["gated"],"pipeline":model_pipeline(&meta),"card":meta["cardData"],"tags":model_tags(&meta),"gguf":{"architecture":meta.pointer("/gguf/architecture"),"total":meta.pointer("/gguf/total"),"context_length":meta.pointer("/gguf/context_length")},"readme":readme,"hubTemplate":template,"baseModel":base_model,"downloads":meta["downloads"],"files":list,"limitReached":truncated}))
+}
+
+async fn read_card_text(client: &reqwest::Client, repo: &str, revision: &str) -> Option<String> {
+    read_repo_text(client,repo,revision,"README.md",262_144,true).await
+}
+
+async fn read_repo_text(client: &reqwest::Client, repo: &str, revision: &str, filename: &str, limit: usize, truncate: bool) -> Option<String> {
+    let url = url(repo, "download", Some(revision), Some(filename)).ok()?;
+    let mut response = client.get(url).timeout(Duration::from_secs(8)).send().await.ok()?.error_for_status().ok()?;
+    if !truncate && response.content_length().is_some_and(|length|length>limit as u64) {return None}
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        let remaining = limit.saturating_sub(bytes.len());
+        if !truncate && chunk.len()>remaining {return None}
+        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if truncate && remaining<=chunk.len() {break}
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) fn gguf_template_hints(metadata: &Value) -> Value {
+    metadata.pointer("/gguf/chat_template").and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty() && text.len() <= 262_144)
+        .map(crate::gguf_metadata::template_capabilities).unwrap_or_else(||json!({}))
+}
+
+async fn read_model_template(client: &reqwest::Client, repo: &str, revision: &str, metadata: &Value) -> Value {
+    if metadata.pointer("/gguf/chat_template").and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty()) {
+        return gguf_template_hints(metadata);
+    }
+    let contains = |filename| metadata["siblings"].as_array().is_some_and(|files|
+        files.iter().any(|entry| entry["rfilename"].as_str()==Some(filename)));
+    if contains("chat_template.jinja") {
+        if let Some(text)=read_repo_text(client,repo,revision,"chat_template.jinja",262_144,false).await {
+            return crate::gguf_metadata::template_capabilities(&text);
+        }
+    }
+    if contains("tokenizer_config.json") {
+        if let Some(config)=read_repo_text(client,repo,revision,"tokenizer_config.json",2_097_152,false)
+            .await.and_then(|text|serde_json::from_str::<Value>(&text).ok()) {
+            return tokenizer_template_hints(&config["chat_template"]);
+        }
+    }
+    json!({})
+}
+
+#[test]
+fn selects_only_known_tokenizer_templates_and_keeps_empty_hints() {
+    let list=json!([
+        {"name":"default","template":"{% if enable_thinking %}<think>{% endif %}"},
+        {"name":"tool_use","template":"{{ tools }}{{ message.tool_calls }}"},
+        {"name":"other","template":"{% if content.type == 'audio' %}<audio>{% endif %}"},
+    ]);
+    assert_eq!(tokenizer_template_hints(&list),json!({"reasoning":true,"tools":true}));
+    assert_eq!(gguf_template_hints(&json!({"gguf":{"chat_template":"{{ message.content }}"}})),json!({}));
+    assert_eq!(gguf_template_hints(&json!({})),json!({}));
+}
+
+fn tokenizer_template_hints(template: &Value) -> Value {
+    if let Some(text)=template.as_str().filter(|text|text.len()<=262_144) {
+        return crate::gguf_metadata::template_capabilities(text);
+    }
+    let mut hints = serde_json::Map::new();
+    for name in ["default","tool_use"] {
+        let named = template.get(name).and_then(Value::as_str).or_else(||
+            template.as_array()?.iter().find(|entry|entry["name"]==name)?["template"].as_str());
+        if let Some(text)=named.filter(|text|text.len()<=262_144) {
+            if let Value::Object(found)=crate::gguf_metadata::template_capabilities(text) { hints.extend(found); }
+        }
+    }
+    Value::Object(hints)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all="camelCase")]
+struct BaseModelCard {
+    repo: String,
+    pipeline: Option<String>,
+    readme: Option<String>,
+    hub_template: Value,
+    tags: Vec<String>,
+}
+
+async fn card_metadata(client: &reqwest::Client, repo: &str, revision: Option<&str>) -> Option<Value> {
+    tokio::time::timeout(Duration::from_secs(8), response_json(client, url(repo, "metadata", revision, None).ok()?)).await.ok()?.ok()
+}
+
+async fn read_base_model(client: &reqwest::Client, repo: Option<&str>) -> Option<BaseModelCard> {
+    let repo = repo?;
+    let metadata = card_metadata(client, repo, None).await?;
+    let revision = metadata.get("sha")?.as_str().filter(|sha| valid_card_revision(sha))?;
+    let (readme,hub_template)=tokio::join!(read_card_text(client,repo,revision),read_model_template(client,repo,revision,&metadata));
+    Some(BaseModelCard { repo: repo.to_owned(), pipeline: model_pipeline(&metadata).map(str::to_owned), readme, hub_template, tags: model_tags(&metadata) })
+}
+
+fn valid_card_revision(revision: &str) -> bool {
+    revision.len() == 40 && revision.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase")]
+pub struct CardRevision {
+    repo: String,
+    revision: String,
+    base_model_repo: Option<String>,
+    #[serde(default)]
+    indexed_template: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct CardEvidence {
+    readme: Option<String>,
+    base_model: Option<BaseModelCard>,
+    hub_template: Value,
+}
+
+#[tauri::command]
+pub async fn hub_capability_cards(models: Vec<CardRevision>) -> Result<Vec<Option<CardEvidence>>, String> {
+    if models.len() > 6 { return Err("Zu viele Modellkarten pro Abfrage.".into()); }
+    let client = client(None)?;
+    let count = models.len();
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, model) in models.into_iter().enumerate() {
+        if !valid_card_revision(&model.revision) || repository(&model.repo).is_err() { continue; }
+        let client = client.clone();
+        tasks.spawn(async move {
+            let metadata=async {
+                // The search result already supplies direct GGUF hints when indexed.
+                if model.indexed_template && model.base_model_repo.is_some() {return None}
+                card_metadata(&client,&model.repo,Some(&model.revision)).await
+                    .filter(|meta|meta["sha"].as_str()==Some(&model.revision))
+            };
+            let (readme,metadata)=tokio::join!(read_card_text(&client,&model.repo,&model.revision),metadata);
+            let base=metadata.as_ref().and_then(declared_base_model).or_else(|| if metadata.is_none() {
+                model.base_model_repo.as_deref().filter(|repo|!repo.eq_ignore_ascii_case(&model.repo))
+            } else {None});
+            let template=async {
+                match &metadata {
+                    Some(meta) if !model.indexed_template=>read_model_template(&client,&model.repo,&model.revision,meta).await,
+                    _=>json!({}),
+                }
+            };
+            let (base_model,hub_template)=tokio::join!(read_base_model(&client,base),template);
+            (index, CardEvidence {readme, base_model, hub_template})
+        });
+    }
+    let mut cards: Vec<_> = (0..count).map(|_| None).collect();
+    while let Some(result) = tasks.join_next().await {
+        if let Ok((index, content)) = result { cards[index] = Some(content); }
+    }
+    Ok(cards)
 }
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
-struct Job {id:String,repo:String,file:String,status:String,downloaded:u64,total:u64,message:String,target:String}
-struct Active {job:Job,stop:Arc<AtomicBool>,wake:Arc<tokio::sync::Notify>}
-static STARTING:AtomicBool=AtomicBool::new(false);
-pub(crate) struct StartGuard;
-impl StartGuard{pub(crate) fn acquire()->Result<Self,String>{STARTING.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).map_err(|_|"Ein Download wird bereits vorbereitet.".to_owned())?;Ok(Self)}}
-impl Drop for StartGuard{fn drop(&mut self){STARTING.store(false,Ordering::Release);}}
-static JOB:OnceLock<Mutex<Option<Active>>>=OnceLock::new();
-fn jobs()->&'static Mutex<Option<Active>>{JOB.get_or_init(||Mutex::new(None))}
-fn change(f:impl FnOnce(&mut Job)){if let Ok(mut lock)=jobs().lock(){if let Some(a)=lock.as_mut(){f(&mut a.job)}}}
+struct Job {id:String,repo:String,revision:String,file:String,status:String,downloaded:u64,total:u64,message:String,target:String,package_file:bool}
+struct TransferRate {
+    sample_started: Instant,
+    sample_bytes: u64,
+    last_progress: Instant,
+    bytes_per_second: Option<u64>,
+}
+impl TransferRate {
+    fn new(now: Instant, downloaded: u64) -> Self {
+        Self { sample_started: now, sample_bytes: downloaded, last_progress: now, bytes_per_second: None }
+    }
+
+    fn record(&mut self, now: Instant, downloaded: u64) {
+        let elapsed = now.duration_since(self.sample_started);
+        self.last_progress = now;
+        if elapsed >= Duration::from_secs(1) {
+            let bytes = downloaded.saturating_sub(self.sample_bytes);
+            self.bytes_per_second = Some((bytes as f64 / elapsed.as_secs_f64()).round() as u64);
+            self.sample_started = now;
+            self.sample_bytes = downloaded;
+        }
+    }
+
+    fn speed(&self, now: Instant) -> Option<u64> {
+        if now.duration_since(self.last_progress) >= Duration::from_secs(2) {
+            return Some(0);
+        }
+        self.bytes_per_second
+    }
+}
+struct Active {job:Job,stop:Arc<AtomicBool>,wake:Arc<tokio::sync::Notify>,rate:Option<TransferRate>,target_key:String,volume:String}
+const PARALLEL_DOWNLOADS: usize = 2;
+static DOWNLOAD_SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+fn download_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    DOWNLOAD_SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(PARALLEL_DOWNLOADS)))
+}
+pub(crate) fn reserve_slot() -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    download_slots().clone().try_acquire_owned().map_err(|_| "Es können höchstens zwei Downloads gleichzeitig laufen.".into())
+}
+pub(crate) fn is_active() -> bool { download_slots().available_permits() < PARALLEL_DOWNLOADS }
+pub(crate) fn active_status(status: &str) -> bool {
+    matches!(status, "preparing" | "downloading" | "verifying" | "registering" | "pausing" | "cancelling")
+}
+pub(crate) fn new_job_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed).to_string()
+}
+
+static JOBS: Mutex<Vec<Active>> = Mutex::new(Vec::new());
+fn jobs() -> &'static Mutex<Vec<Active>> { &JOBS }
+fn change(id: &str, f: impl FnOnce(&mut Job)) {
+    if let Ok(mut lock) = jobs().lock() {
+        if let Some(active) = lock.iter_mut().find(|item| item.job.id == id) { f(&mut active.job); }
+    }
+}
+fn record_progress(id: &str, downloaded: u64) {
+    let Ok(mut lock) = jobs().lock() else { return };
+    let Some(active) = lock.iter_mut().find(|item| item.job.id == id) else { return };
+    active.job.downloaded = downloaded;
+    let now = Instant::now();
+    active.rate.get_or_insert_with(|| TransferRate::new(now, downloaded)).record(now, downloaded);
+}
+
+fn status(active: &Active) -> Value {
+    let mut value = serde_json::to_value(&active.job).expect("serializable download");
+    if active.job.status == "downloading" {
+        if let Some(speed) = active.rate.as_ref().and_then(|rate| rate.speed(Instant::now())) {
+            value["bytesPerSecond"] = json!(speed);
+        }
+    }
+    value
+}
 #[tauri::command]
-pub fn download_status()->Option<Value>{let g=jobs().lock().ok()?;g.as_ref().map(|a|serde_json::to_value(&a.job).unwrap_or(Value::Null))}
+pub fn download_status() -> Vec<Value> {
+    jobs().lock().map(|lock| lock.iter().map(status).collect()).unwrap_or_default()
+}
+pub(crate) fn target_in_progress(path: &Path) -> bool {
+    let key=path.to_string_lossy().replace('/',"\\").to_lowercase();
+    jobs().lock().is_ok_and(|items|items.iter().any(|item|item.target_key==key&&active_status(&item.job.status)))
+}
+pub(crate) fn file_status(id: &str) -> Option<Value> {
+    jobs().lock().ok()?.iter().find(|item| item.job.id == id).map(status)
+}
+pub(crate) fn forget_package_file(id: &str) {
+    if let Ok(mut lock) = jobs().lock() {
+        lock.retain(|item| item.job.id != id || !item.job.package_file || active_status(&item.job.status));
+    }
+}
 #[tauri::command]
-pub fn pause_download()->Result<(),String>{interrupt_download(false)}
+pub fn pause_download(id: String) -> Result<(), String> { interrupt_download(&id, false) }
 #[tauri::command]
-pub fn cancel_download()->Result<(),String>{interrupt_download(true)}
-fn interrupt_download(cancel:bool)->Result<(),String>{let mut lock=jobs().lock().map_err(|_|"Downloadstatus nicht verfügbar.")?;let a=lock.as_mut().ok_or("Kein Download aktiv.")?;if a.job.status!="downloading"{return Err("Kein Download aktiv.".into())}a.job.status=if cancel{"cancelling"}else{"pausing"}.into();a.stop.store(true,Ordering::Release);a.wake.notify_one();Ok(())}
-fn interrupted(){change(|j|{j.status=if j.status=="cancelling"{"cancelled"}else{"paused"}.into();j.message="Die Teildatei bleibt zum späteren Fortsetzen erhalten.".into();});}
-pub fn completed_file()->Result<String,String>{let lock=jobs().lock().map_err(|_|"Downloadstatus nicht verfügbar.")?;let job=lock.as_ref().ok_or("Kein geprüfter Download vorhanden.")?;if job.job.status!="complete"{return Err("Der Download ist noch nicht erfolgreich geprüft.".into())}Ok(job.job.target.clone())}
+pub fn cancel_download(id: String) -> Result<(), String> { interrupt_download(&id, true) }
+pub(crate) fn interrupt_download(id: &str, cancel: bool) -> Result<(), String> {
+    let mut lock = jobs().lock().map_err(|_| "Downloadstatus nicht verfügbar.")?;
+    let item = lock.iter_mut().find(|item| item.job.id == id && item.job.status == "downloading")
+        .ok_or("Kein Download aktiv.")?;
+    item.job.status = if cancel { "cancelling" } else { "pausing" }.into();
+    item.stop.store(true, Ordering::Release);
+    item.wake.notify_one();
+    Ok(())
+}
+fn interrupted(id: &str) {
+    change(id, |job| {
+        job.status = if job.status == "cancelling" { "cancelled" } else { "paused" }.into();
+        job.message = "Die Teildatei bleibt zum späteren Fortsetzen erhalten.".into();
+    });
+}
+pub fn completed_file() -> Result<String, String> {
+    jobs().lock().map_err(|_| "Downloadstatus nicht verfügbar.")?.iter().rev()
+        .find(|item| !item.job.package_file && item.job.status == "complete")
+        .map(|item| item.job.target.clone()).ok_or_else(|| "Kein geprüfter Download vorhanden.".into())
+}
 #[tauri::command]
-pub fn discard_download()->Result<String,String>{
- let mut guard=jobs().lock().map_err(|_|"Downloadstatus nicht verfügbar.")?;let a=guard.as_ref().ok_or("Kein Download vorhanden.")?;
- if !matches!(a.job.status.as_str(),"paused"|"cancelled"|"error"){return Err("Nur pausierte, abgebrochene oder fehlgeschlagene Downloads können verworfen werden.".into())}
- let target=Path::new(&a.job.target);let name=target.file_name().and_then(|v|v.to_str()).ok_or("Ungültiger Dateiname.")?;
- let partial=target.with_file_name(format!("{name}.nms-part"));let metadata=target.with_file_name(format!("{name}.nms-part.json"));
- let saved:Manifest=serde_json::from_slice(&fs::read(&metadata).map_err(|_|"Downloadmetadaten fehlen; keine Datei wurde gelöscht.")?).map_err(|_|"Downloadmetadaten ungültig; keine Datei wurde gelöscht.")?;
- if saved.repo!=a.job.repo||saved.file!=a.job.file{return Err("Downloadmetadaten stimmen nicht; keine Datei wurde gelöscht.".into())}
- if partial.exists(){fs::remove_file(partial).map_err(|_|"Teildatei konnte nicht entfernt werden.")?;}fs::remove_file(metadata).map_err(|_|"Downloadmetadaten konnten nicht entfernt werden.")?;*guard=None;Ok("Unvollständiger Download wurde verworfen.".into())
+pub fn discard_download(id: String) -> Result<String, String> {
+    let mut guard = jobs().lock().map_err(|_| "Downloadstatus nicht verfügbar.")?;
+    let index = guard.iter().position(|item| item.job.id == id).ok_or("Kein Download vorhanden.")?;
+    let job = &guard[index].job;
+    if job.package_file || !matches!(job.status.as_str(), "paused" | "cancelled" | "error") {
+        return Err("Nur pausierte, abgebrochene oder fehlgeschlagene Downloads können verworfen werden.".into());
+    }
+    let target = Path::new(&job.target);
+    let name = target.file_name().and_then(|value| value.to_str()).ok_or("Ungültiger Dateiname.")?;
+    let partial = target.with_file_name(format!("{name}.nms-part"));
+    let metadata = target.with_file_name(format!("{name}.nms-part.json"));
+    let saved: Manifest = serde_json::from_slice(&fs::read(&metadata).map_err(|_| "Downloadmetadaten fehlen; keine Datei wurde gelöscht.")?)
+        .map_err(|_| "Downloadmetadaten ungültig; keine Datei wurde gelöscht.")?;
+    if saved.repo != job.repo || saved.file != job.file || saved.revision != job.revision {
+        return Err("Downloadmetadaten stimmen nicht; keine Datei wurde gelöscht.".into());
+    }
+    if partial.exists() { fs::remove_file(partial).map_err(|_| "Teildatei konnte nicht entfernt werden.")?; }
+    fs::remove_file(metadata).map_err(|_| "Downloadmetadaten konnten nicht entfernt werden.")?;
+    guard.remove(index);
+    Ok("Unvollständiger Download wurde verworfen.".into())
 }
 #[tauri::command]
 pub fn scan_model_files(model_root:String)->Result<Vec<Value>,String>{
@@ -107,7 +396,7 @@ pub fn pending_downloads(model_root:String)->Result<Vec<Value>,String>{
   let parts=safe_path(&manifest.file)?;let mut expected=root.clone();for p in manifest.repo.split('/').chain(parts[..parts.len()-1].iter().copied()){expected.push(p)}
   let resolved=match dunce::canonicalize(expected){Ok(p)=>p,Err(_)=>continue};if resolved!=dir||name!=format!("{}.nms-part.json",parts.last().unwrap()){continue}
   let partial=dir.join(format!("{}.nms-part",parts.last().unwrap()));let downloaded=match fs::metadata(partial){Ok(m) if m.is_file()&&m.len()<=manifest.size=>m.len(),_=>continue};
-  found.push(json!({"repo":manifest.repo,"revision":manifest.revision,"file":manifest.file,"downloaded":downloaded,"total":manifest.size}));
+  found.push(json!({"repo":manifest.repo,"revision":manifest.revision,"file":manifest.file,"target":dir.join(parts.last().unwrap()),"downloaded":downloaded,"total":manifest.size}));
  }}
  Ok(found)
 }
@@ -138,10 +427,10 @@ pub(crate) fn check_manual_chat(file:&Path)->Result<(),String>{
  Ok(())
 }
 #[tauri::command]
-pub async fn start_download(repo:String,revision:String,file:String,model_root:String,hf_token:Option<String>,server_root:Option<String>)->Result<String,String>{start_download_internal(repo,revision,file,model_root,hf_token,server_root,false).await}
-pub(crate) async fn start_download_internal(repo:String,revision:String,file:String,model_root:String,hf_token:Option<String>,server_root:Option<String>,from_package:bool)->Result<String,String>{
- let _start=StartGuard::acquire()?;if !from_package&&crate::package::is_active(){return Err("Ein Modellpaket wird bereits heruntergeladen.".into())}if !from_package{crate::package::clear_inactive();}
- {let lock=jobs().lock().map_err(|_|"Downloadstatus nicht verfügbar.")?;if lock.as_ref().is_some_and(|j|matches!(j.job.status.as_str(),"downloading"|"verifying"|"pausing"|"cancelling"|"registering")){return Err("Es läuft bereits ein Download.".into())}}
+pub async fn start_download(repo:String,revision:String,file:String,model_root:String,hf_token:Option<String>,server_root:Option<String>)->Result<String,String>{
+ start_download_internal(repo,revision,file,model_root,hf_token,server_root,Some(reserve_slot()?)).await
+}
+pub(crate) async fn start_download_internal(repo:String,revision:String,file:String,model_root:String,hf_token:Option<String>,server_root:Option<String>,slot:Option<tokio::sync::OwnedSemaphorePermit>)->Result<String,String>{
  repository(&repo)?;safe_path(&repo)?;let parts=safe_path(&file)?;if !file.to_ascii_lowercase().ends_with(".gguf"){return Err("Nur GGUF-Dateien werden unterstützt.".into())}
  if revision.len()!=40||!revision.chars().all(|x|x.is_ascii_hexdigit()){return Err("Ungültige Revision.".into())}
  let c=client(hf_token.as_deref())?;let metadata=response_json(&c,url(&repo,"metadata",Some(&revision),None)?).await?;
@@ -151,37 +440,74 @@ pub(crate) async fn start_download_internal(repo:String,revision:String,file:Str
  let size=entry["size"].as_u64().ok_or("Dateigröße unbekannt.")?;let sha=entry.pointer("/lfs/oid").and_then(Value::as_str).ok_or("Keine vertrauenswürdige SHA-256-Prüfsumme verfügbar.")?.to_owned();
  if sha.len()!=64||!sha.chars().all(|x|x.is_ascii_hexdigit()){return Err("Ungültige SHA-256-Prüfsumme.".into())}
  let root=Path::new(&model_root);if !root.is_dir(){return Err("Modellverzeichnis existiert nicht.".into())}let canonical=dunce::canonicalize(root).map_err(|_|"Modellverzeichnis nicht lesbar.")?;
- let mut dir=canonical.clone();for part in repo.split('/').chain(parts[..parts.len()-1].iter().copied()){dir.push(part);if dir.exists(){if fs::symlink_metadata(&dir).map_err(|_|"Ziel nicht lesbar.")?.file_type().is_symlink(){return Err("Verknüpfungen im Zielpfad werden nicht unterstützt.".into())}}else{fs::create_dir(&dir).map_err(|_|"Zielordner konnte nicht erstellt werden.")?;}let resolved=dunce::canonicalize(&dir).map_err(|_|"Zielordner nicht lesbar.")?;if !resolved.starts_with(&canonical){return Err("Zielordner liegt außerhalb des Modellverzeichnisses.".into())}dir=resolved;}
- let target=dir.join(parts.last().ok_or("Datei fehlt.")?);if target.exists(){return Err("Die Zieldatei existiert bereits und wird nicht überschrieben.".into())}
+ let mut dir=canonical.clone();
+ for part in repo.split('/').chain(parts[..parts.len()-1].iter().copied()) {
+     dir.push(part);
+     if let Err(error)=fs::create_dir(&dir) {
+         if error.kind()!=std::io::ErrorKind::AlreadyExists{return Err("Zielordner konnte nicht erstellt werden.".into())}
+     }
+     if fs::symlink_metadata(&dir).map_err(|_|"Ziel nicht lesbar.")?.file_type().is_symlink(){
+         return Err("Verknüpfungen im Zielpfad werden nicht unterstützt.".into());
+     }
+     let resolved=dunce::canonicalize(&dir).map_err(|_|"Zielordner nicht lesbar.")?;
+     if !resolved.starts_with(&canonical){return Err("Zielordner liegt außerhalb des Modellverzeichnisses.".into())}
+     dir=resolved;
+ }
+ let source=url(&repo,"download",Some(&revision),Some(&file))?;
+ let target=dir.join(parts.last().ok_or("Datei fehlt.")?);
+ let target_key=target.to_string_lossy().replace('/',"\\").to_lowercase();
+ let target_volume=crate::storage::volume_path(&dir)?;
+ let mut lock=jobs().lock().map_err(|_|"Downloadstatus nicht verfügbar.")?;
+ if lock.iter().any(|item|item.target_key==target_key&&active_status(&item.job.status)){
+     return Err("Für diese Datei läuft bereits ein Download.".into());
+ }
+ if target.exists(){return Err("Die Zieldatei existiert bereits und wird nicht überschrieben.".into())}
  let partial=dir.join(format!("{}.nms-part",parts.last().unwrap()));let manifest_path=dir.join(format!("{}.nms-part.json",parts.last().unwrap()));
  let manifest=Manifest{repo:repo.clone(),revision:revision.clone(),file:file.clone(),size,sha256:sha.clone()};
- if partial.exists()||manifest_path.exists(){let saved:Manifest=serde_json::from_slice(&fs::read(&manifest_path).map_err(|_|"Unvollständiger Download ohne passende Metadaten; Datei bleibt erhalten.")?).map_err(|_|"Ungültige Downloadmetadaten.")?;if saved!=manifest||!partial.is_file(){return Err("Vorhandener unvollständiger Download gehört zu einer anderen Datei und bleibt erhalten.".into())}}
- else{let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|_|"Temporäre Datei konnte nicht erstellt werden.")?;f.flush().map_err(|_|"Temporäre Datei konnte nicht geschrieben werden.")?;fs::write(&manifest_path,serde_json::to_vec(&manifest).map_err(|_|"Metadatenfehler.")?).map_err(|_|"Downloadmetadaten konnten nicht gespeichert werden.")?;}
- let offset=fs::metadata(&partial).map_err(|_|"Unvollständige Datei nicht lesbar.")?.len();if offset>size{return Err("Unvollständige Datei ist größer als erwartet und bleibt erhalten.".into())}
- let stop=Arc::new(AtomicBool::new(false));let wake=Arc::new(tokio::sync::Notify::new());{let mut lock=jobs().lock().map_err(|_|"Downloadstatus nicht verfügbar.")?;if lock.as_ref().is_some_and(|j|matches!(j.job.status.as_str(),"downloading"|"verifying"|"pausing"|"cancelling"|"registering")){return Err("Es läuft bereits ein Download.".into())}*lock=Some(Active{job:Job{id:format!("{}:{}",repo,file),repo:repo.clone(),file:file.clone(),status:"downloading".into(),downloaded:offset,total:size,message:String::new(),target:target.to_string_lossy().into_owned()},stop:stop.clone(),wake:wake.clone()});}
- let target_for_auto=target.clone();let info=ModelInfo{manifest:manifest.clone(),pipeline:pipeline.clone(),tags:model_tags(&metadata)};let auto_manifest=if server_root.is_some() && auto_chat_task(pipeline.as_deref()) && crate::profiles::auto_candidate(&target.to_string_lossy())?.is_some(){Some(manifest.clone())}else{None};let should_register=auto_manifest.is_some();
+ let offset=if partial.exists()||manifest_path.exists(){let saved:Manifest=serde_json::from_slice(&fs::read(&manifest_path).map_err(|_|"Unvollständiger Download ohne passende Metadaten; Datei bleibt erhalten.")?).map_err(|_|"Ungültige Downloadmetadaten.")?;if saved!=manifest||!partial.is_file(){return Err("Vorhandener unvollständiger Download gehört zu einer anderen Datei und bleibt erhalten.".into())}fs::metadata(&partial).map_err(|_|"Unvollständige Datei nicht lesbar.")?.len()}else{0};
+ if offset>size{return Err("Unvollständige Datei ist größer als erwartet und bleibt erhalten.".into())}
+ let reserved=lock.iter().filter(|item|item.volume==target_volume&&active_status(&item.job.status)).fold(0u64,|sum,item|sum.saturating_add(item.job.total.saturating_sub(item.job.downloaded)));
+ if size-offset>crate::storage::free_space(&dir)?.0.saturating_sub(reserved){return Err("Nicht genug freier Speicherplatz für diesen und die laufenden Downloads.".into())}
+ if !partial.exists(){let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|_|"Temporäre Datei konnte nicht erstellt werden.")?;f.flush().map_err(|_|"Temporäre Datei konnte nicht geschrieben werden.")?;fs::write(&manifest_path,serde_json::to_vec(&manifest).map_err(|_|"Metadatenfehler.")?).map_err(|_|"Downloadmetadaten konnten nicht gespeichert werden.")?;}
+ let target_for_auto=target.clone();
+ let info=ModelInfo{manifest:manifest.clone(),pipeline:pipeline.clone(),tags:model_tags(&metadata)};
+ let auto_manifest=if server_root.is_some() && auto_chat_task(pipeline.as_deref()) && crate::profiles::auto_candidate(&target.to_string_lossy())?.is_some(){Some(manifest.clone())}else{None};
+ let id=new_job_id();
+ let stop=Arc::new(AtomicBool::new(false));
+ let wake=Arc::new(tokio::sync::Notify::new());
+ lock.retain(|item|item.target_key!=target_key||item.job.package_file);
+ lock.push(Active{
+     job:Job{id:id.clone(),repo:repo.clone(),revision:revision.clone(),file:file.clone(),status:"downloading".into(),downloaded:offset,total:size,message:String::new(),target:target.to_string_lossy().into_owned(),package_file:slot.is_none()},
+     stop:stop.clone(),wake:wake.clone(),rate:None,target_key,volume:target_volume,
+ });
+ drop(lock);
+ let task_id=id.clone();
  tauri::async_runtime::spawn(async move {
-  let result=download(c,repo,revision,file,partial.clone(),manifest_path.clone(),target,size,sha,offset,stop,wake,auto_manifest,info).await;
-  if let Err(e)=result {change(|j|{j.status="error".into();j.message=e;});return}
-  let finished=jobs().lock().ok().and_then(|j|j.as_ref().map(|a|matches!(a.job.status.as_str(),"complete"|"registering"))).unwrap_or(false);
-  if finished && should_register {if let Some(server)=server_root {
-   change(|j|{j.status="registering".into();j.message="Datei geprüft; Modell wird automatisch hinzugefügt.".into();});
+  let _slot=slot;
+  match download(&task_id,c,source,partial,manifest_path,target,size,sha,offset,stop,wake,auto_manifest.clone(),info).await {
+   Ok(true)=>{},
+   Ok(false)=>{interrupted(&task_id);return},
+   Err(error)=>{change(&task_id,|job|{job.status="error".into();job.message=error});return},
+  }
+  let (status,message)=if let Some(server)=server_root.filter(|_|auto_manifest.is_some()){
+   change(&task_id,|job|{job.status="registering".into();job.message="Datei geprüft; Modell wird automatisch hinzugefügt.".into();});
    match register_file(server,model_root,target_for_auto,false).await {
-    Ok(crate::profiles::AutoOutcome::Ready(id))=>change(|j|{j.status="complete".into();j.message=format!("SHA-256 geprüft. Modell automatisch hinzugefügt: {id}");}),
-    Ok(crate::profiles::AutoOutcome::Auxiliary)=>change(|j|{j.status="complete".into();j.message="Zusatzdatei geprüft; kein eigenständiges Chatmodell.".into();}),
-    Ok(crate::profiles::AutoOutcome::AwaitingParts)=>change(|j|{j.status="complete".into();j.message="Teil geprüft; das Modell wird hinzugefügt, sobald alle Teile vorhanden sind.".into();}),
-    Err(e)=>change(|j|{j.status="registration_pending".into();j.message=format!("Datei geprüft; automatisches Hinzufügen ausstehend: {e}");}),
+    Ok(crate::profiles::AutoOutcome::Ready(id))=>("complete",format!("SHA-256 geprüft. Modell automatisch hinzugefügt: {id}")),
+    Ok(crate::profiles::AutoOutcome::Auxiliary)=>("complete","Zusatzdatei geprüft; kein eigenständiges Chatmodell.".into()),
+    Ok(crate::profiles::AutoOutcome::AwaitingParts)=>("complete","Teil geprüft; das Modell wird hinzugefügt, sobald alle Teile vorhanden sind.".into()),
+    Err(e)=>("registration_pending",format!("Datei geprüft; automatisches Hinzufügen ausstehend: {e}")),
    }
-  }} else if finished {change(|j|{j.message=if crate::profiles::auto_candidate(&j.target).ok().flatten().is_none(){"SHA-256 geprüft. Zusatzdatei gespeichert; kein eigenständiges Chatmodell.".into()}else if pipeline.is_none(){"SHA-256 geprüft. Modelltyp unbekannt; bitte vor dem manuellen Hinzufügen prüfen.".into()}else if pipeline.as_deref()==Some("image-text-to-text"){"SHA-256 geprüft. Vision-Modell bitte mit passender Zusatzdatei manuell hinzufügen.".into()}else if !auto_chat_task(pipeline.as_deref()){format!("SHA-256 geprüft. Modelltyp {} wird nicht automatisch als Chat eingerichtet.",pipeline.as_deref().unwrap_or("unbekannt"))}else{"SHA-256 geprüft. Datei gespeichert.".into()};});}
- });Ok("Download gestartet.".into())
+  } else {
+   ("complete",if crate::profiles::auto_candidate(&target_for_auto.to_string_lossy()).ok().flatten().is_none(){"SHA-256 geprüft. Zusatzdatei gespeichert; kein eigenständiges Chatmodell.".into()}else if pipeline.is_none(){"SHA-256 geprüft. Modelltyp unbekannt; bitte vor dem manuellen Hinzufügen prüfen.".into()}else if pipeline.as_deref()==Some("image-text-to-text"){"SHA-256 geprüft. Vision-Modell bitte mit passender Zusatzdatei manuell hinzufügen.".into()}else if !auto_chat_task(pipeline.as_deref()){format!("SHA-256 geprüft. Modelltyp {} wird nicht automatisch als Chat eingerichtet.",pipeline.as_deref().unwrap_or("unbekannt"))}else{"SHA-256 geprüft. Datei gespeichert.".into()})
+  };
+  change(&task_id, |job| {job.status=status.into();job.message=message;});
+ });
+ Ok(id)
 }
 fn marker_path(file:&Path)->Result<PathBuf,String>{let name=file.file_name().and_then(|s|s.to_str()).ok_or("Dateiname ungültig.")?;Ok(file.with_file_name(format!("{name}.nms-auto.json")))}
-static AUTO_WORKING:AtomicBool=AtomicBool::new(false);
-struct AutoGuard;
-impl AutoGuard{fn acquire()->Result<Self,String>{AUTO_WORKING.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).map_err(|_|"Ein Modell wird bereits hinzugefügt.".to_owned())?;Ok(Self)}}
-impl Drop for AutoGuard{fn drop(&mut self){AUTO_WORKING.store(false,Ordering::Release);}}
+pub(crate) static PROFILE_REGISTRATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn register_file(server_root:String,model_root:String,file:PathBuf,reverify:bool)->Result<crate::profiles::AutoOutcome,String>{
- let _guard=AutoGuard::acquire()?;
+ let _guard=PROFILE_REGISTRATION.lock().await;
  let Some(candidate)=crate::profiles::auto_candidate(&file.to_string_lossy())? else{return Ok(crate::profiles::AutoOutcome::Auxiliary)};
  let candidate=PathBuf::from(candidate);if !candidate.is_file(){return Ok(crate::profiles::AutoOutcome::AwaitingParts)}
  if let Err(e)=crate::profiles::validate_shards(&candidate.to_string_lossy()){if e.contains("unvollständig"){return Ok(crate::profiles::AutoOutcome::AwaitingParts)}return Err(e)}
@@ -208,13 +534,13 @@ async fn register_file(server_root:String,model_root:String,file:PathBuf,reverif
 }
 #[tauri::command]
 pub async fn reconcile_auto_models(server_root:String,model_root:String)->Result<Vec<String>,String>{
- if jobs().lock().map_err(|_|"Downloadstatus nicht verfügbar.")?.as_ref().is_some_and(|j|matches!(j.job.status.as_str(),"downloading"|"verifying"|"registering"|"pausing"|"cancelling")){return Ok(Vec::new())}
+ if is_active(){return Ok(Vec::new())}
  let files=scan_model_files(model_root.clone())?;let mut messages=Vec::new();
  for f in files {let Some(path)=f["path"].as_str() else{continue};let path=PathBuf::from(path);if !marker_path(&path)?.is_file(){continue}
   match register_file(server_root.clone(),model_root.clone(),path.clone(),true).await {
-   Ok(crate::profiles::AutoOutcome::Ready(id))=>{let message=format!("Modell automatisch hinzugefügt: {id}");change(|j|{if j.target.eq_ignore_ascii_case(&path.to_string_lossy()){j.status="complete".into();j.message=message.clone();}});messages.push(message)},
+   Ok(crate::profiles::AutoOutcome::Ready(id))=>{let message=format!("Modell automatisch hinzugefügt: {id}");if let Ok(mut jobs)=jobs().lock(){for item in jobs.iter_mut().filter(|item|item.job.status=="registration_pending"&&item.job.target.eq_ignore_ascii_case(&path.to_string_lossy())){item.job.status="complete".into();item.job.message=message.clone();}}messages.push(message)},
    Ok(crate::profiles::AutoOutcome::AwaitingParts|crate::profiles::AutoOutcome::Auxiliary)=>{},
-   Err(e)=>{if e!="Ein Modell wird bereits hinzugefügt." {messages.push(format!("Modell wartet auf automatische Einrichtung: {e}"));}},
+   Err(e)=>messages.push(format!("Modell wartet auf automatische Einrichtung: {e}")),
   }
  }
  Ok(messages)
@@ -229,28 +555,124 @@ fn move_no_replace(source:&Path,target:&Path)->std::io::Result<()>{
 #[cfg(not(windows))]
 fn move_no_replace(source:&Path,target:&Path)->std::io::Result<()>{fs::hard_link(source,target)?;fs::remove_file(source)}
 pub(crate) fn verify_checksum(partial:&Path,sha:&str)->Result<(),String>{let mut f=fs::File::open(partial).map_err(|_|"Teildatei nicht lesbar.")?;let mut hash=Sha256::new();let mut b=vec![0u8;1024*1024];loop{let n=f.read(&mut b).map_err(|_|"Dateiprüfung fehlgeschlagen.")?;if n==0{break}hash.update(&b[..n]);}let actual=hash.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>();if !actual.eq_ignore_ascii_case(sha){return Err("SHA-256 stimmt nicht; Datei bleibt als unvollständig erhalten.".into())}Ok(())}
-async fn download(c:reqwest::Client,repo:String,revision:String,file:String,partial:PathBuf,manifest:PathBuf,target:PathBuf,size:u64,sha:String,offset:u64,stop:Arc<AtomicBool>,wake:Arc<tokio::sync::Notify>,auto_manifest:Option<Manifest>,info:ModelInfo)->Result<(),String>{
+async fn download(id:&str,c:reqwest::Client,source:reqwest::Url,partial:PathBuf,manifest:PathBuf,target:PathBuf,size:u64,sha:String,offset:u64,stop:Arc<AtomicBool>,wake:Arc<tokio::sync::Notify>,auto_manifest:Option<Manifest>,info:ModelInfo)->Result<bool,String>{
  if offset<size {
-  let mut request=c.get(url(&repo,"download",Some(&revision),Some(&file))?);if offset>0{request=request.header(reqwest::header::RANGE,format!("bytes={offset}-"));}
-  let mut r=tokio::select!{r=request.send()=>r.map_err(|_|"Downloadverbindung fehlgeschlagen; Fortsetzen ist möglich.".to_owned())?,_=wake.notified()=>{interrupted();return Ok(())}};
+  let mut request=c.get(source);if offset>0{request=request.header(reqwest::header::RANGE,format!("bytes={offset}-"));}
+  let mut r=tokio::select!{r=request.send()=>r.map_err(|_|"Downloadverbindung fehlgeschlagen; Fortsetzen ist möglich.".to_owned())?,_=wake.notified()=>{return Ok(false)}};
   if offset>0 { if r.status()!=reqwest::StatusCode::PARTIAL_CONTENT{return Err("Fortsetzen vom Server nicht unterstützt; vorhandene Teildatei bleibt erhalten.".into())} let expected=format!("bytes {offset}-"); if !r.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v|v.to_str().ok()).is_some_and(|v|v.starts_with(&expected)&&v.ends_with(&format!("/{size}"))) {return Err("Ungültiger Fortsetzungsbereich; Teildatei bleibt erhalten.".into())} }
   if offset==0&&!r.status().is_success(){return Err(format!("Download abgelehnt: HTTP {}.",r.status()))}
   let mut out=fs::OpenOptions::new().append(true).open(&partial).map_err(|_|"Teildatei nicht beschreibbar.")?;let mut count=offset;
-  loop {let next=tokio::select!{v=r.chunk()=>v.map_err(|_|"Verbindung unterbrochen; Fortsetzen ist möglich.")?,_=wake.notified()=>{out.flush().ok();interrupted();return Ok(())}};let Some(chunk)=next else {break};if stop.load(Ordering::Acquire){out.flush().ok();interrupted();return Ok(())}count=count.checked_add(chunk.len() as u64).ok_or("Dateigröße zu groß.")?;if count>size{return Err("Server lieferte mehr Daten als erwartet; Teildatei bleibt erhalten.".into())}out.write_all(&chunk).map_err(|_|"Schreiben fehlgeschlagen; Speicherplatz prüfen.")?;change(|j|j.downloaded=count);}
+  loop {let next=tokio::select!{v=r.chunk()=>v.map_err(|_|"Verbindung unterbrochen; Fortsetzen ist möglich.")?,_=wake.notified()=>{out.flush().ok();return Ok(false)}};let Some(chunk)=next else {break};if stop.load(Ordering::Acquire){out.flush().ok();return Ok(false)}count=count.checked_add(chunk.len() as u64).ok_or("Dateigröße zu groß.")?;if count>size{return Err("Server lieferte mehr Daten als erwartet; Teildatei bleibt erhalten.".into())}out.write_all(&chunk).map_err(|_|"Schreiben fehlgeschlagen; Speicherplatz prüfen.")?;record_progress(id,count);}
  }
- if stop.load(Ordering::Acquire){interrupted();return Ok(())}
+ if stop.load(Ordering::Acquire){return Ok(false)}
  if fs::metadata(&partial).map_err(|_|"Teildatei fehlt.")?.len()!=size{return Err("Download unvollständig; Fortsetzen ist möglich.".into())}
- change(|j|j.status="verifying".into());let path_for_hash=partial.clone();let expected_hash=sha.clone();tauri::async_runtime::spawn_blocking(move||verify_checksum(&path_for_hash,&expected_hash)).await.map_err(|_|"Dateiprüfung konnte nicht abgeschlossen werden.")??;
-  let needs_auto=auto_manifest.is_some();let mut marker_created=false;let marker=marker_path(&target)?;
+ {let mut lock=jobs().lock().map_err(|_|"Downloadstatus nicht verfügbar.")?;if stop.load(Ordering::Acquire){return Ok(false)}if let Some(item)=lock.iter_mut().find(|item|item.job.id==id){item.job.status="verifying".into();}}let path_for_hash=partial.clone();let expected_hash=sha.clone();tauri::async_runtime::spawn_blocking(move||verify_checksum(&path_for_hash,&expected_hash)).await.map_err(|_|"Dateiprüfung konnte nicht abgeschlossen werden.")??;
+  let mut marker_created=false;let marker=marker_path(&target)?;
  if let Some(m)=auto_manifest {let encoded=serde_json::to_vec(&m).map_err(|_|"Modellregistrierung konnte nicht vorbereitet werden.")?;match fs::OpenOptions::new().write(true).create_new(true).open(&marker){Ok(mut f)=>{marker_created=true;f.write_all(&encoded).and_then(|_|f.sync_all()).map_err(|_|"Modellregistrierung konnte nicht vorbereitet werden.")?},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{let saved:Manifest=serde_json::from_slice(&fs::read(&marker).map_err(|_|"Vorhandene Modellregistrierung ist nicht lesbar.")?).map_err(|_|"Vorhandene Modellregistrierung ist ungültig.")?;if saved!=m{return Err("Vorhandene Modellregistrierung gehört zu einer anderen Datei.".into())}},Err(_)=>return Err("Modellregistrierung konnte nicht vorbereitet werden.".into())}}
  let info_file=info_path(&target)?;let mut info_created=false;let encoded=serde_json::to_vec(&info).map_err(|_|"Modellinformationen konnten nicht vorbereitet werden.")?;
  match fs::OpenOptions::new().write(true).create_new(true).open(&info_file){Ok(mut f)=>{info_created=true;f.write_all(&encoded).and_then(|_|f.sync_all()).map_err(|_|"Modellinformationen konnten nicht gespeichert werden.")?},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{let saved:ModelInfo=serde_json::from_slice(&fs::read(&info_file).map_err(|_|"Vorhandene Modellinformationen sind nicht lesbar.")?).map_err(|_|"Vorhandene Modellinformationen sind ungültig.")?;if saved!=info{return Err("Vorhandene Modellinformationen gehören zu einer anderen Datei.".into())}},Err(_)=>return Err("Modellinformationen konnten nicht gespeichert werden.".into())}
- if move_no_replace(&partial,&target).is_err(){if marker_created{let _=fs::remove_file(&marker);}if info_created{let _=fs::remove_file(&info_file);}return Err("Zieldatei konnte nicht angelegt werden oder existiert bereits; Teildatei bleibt erhalten.".into())}fs::remove_file(&manifest).ok();change(|j|{j.status=if needs_auto{"registering"}else{"complete"}.into();j.message="SHA-256 geprüft.".into();});Ok(())
+ if move_no_replace(&partial,&target).is_err(){if marker_created{let _=fs::remove_file(&marker);}if info_created{let _=fs::remove_file(&info_file);}return Err("Zieldatei konnte nicht angelegt werden oder existiert bereits; Teildatei bleibt erhalten.".into())}fs::remove_file(&manifest).ok();Ok(true)
 }
 #[cfg(test)]
 mod tests {
  use super::*;
  static TEST_AUTO_LOCK:Mutex<()>=Mutex::new(());
+ fn fixture_job(id:&str,path:&Path)->Active {
+     Active{
+         job:Job{id:id.into(),repo:"a/b".into(),revision:"r".into(),file:"a.gguf".into(),status:"downloading".into(),downloaded:4,total:10,message:String::new(),target:path.to_string_lossy().into_owned(),package_file:false},
+         stop:Arc::new(AtomicBool::new(false)),wake:Arc::new(tokio::sync::Notify::new()),rate:None,
+         target_key:path.to_string_lossy().to_lowercase(),volume:"fixture".into(),
+     }
+ }
+ #[test]
+ fn permits_two_top_level_downloads_and_frees_a_slot() {
+     let first=reserve_slot().unwrap();
+     let second=reserve_slot().unwrap();
+     assert!(reserve_slot().is_err());
+     drop(first);
+     assert!(reserve_slot().is_ok());
+     drop(second);
+ }
+
+
+ #[test]
+ fn runs_two_file_transfers_and_pauses_only_one() {
+     use std::{net::TcpListener, sync::mpsc};
+     let root=std::env::temp_dir().join(format!("nms-parallel-download-{}",getrandom::u64().unwrap()));
+     fs::create_dir(&root).unwrap();
+     struct Cleanup(PathBuf);
+     impl Drop for Cleanup { fn drop(&mut self){let _=fs::remove_dir_all(&self.0);} }
+     let _cleanup=Cleanup(root.clone());
+     let body=b"GGUF fixture";
+     let mut transfers=Vec::new();
+     for id in ["parallel-first","parallel-second"] {
+         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+         let source=reqwest::Url::parse(&format!("http://{}/model",listener.local_addr().unwrap())).unwrap();
+         let (finish,release)=mpsc::channel();
+         let server=std::thread::spawn(move||{
+             let (mut stream,_)=listener.accept().unwrap();
+             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+             let mut request=[0;512];
+             assert!(stream.read(&mut request).unwrap()>0);
+             write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+             stream.write_all(&body[..4]).unwrap();
+             if release.recv_timeout(Duration::from_secs(10)).is_ok(){let _=stream.write_all(&body[4..]);}
+         });
+         let target=root.join(format!("{id}.gguf"));
+         let partial=target.with_extension("part");
+         let manifest=target.with_extension("json");
+         fs::write(&partial,b"").unwrap();
+         fs::write(&manifest,b"").unwrap();
+         let mut active=fixture_job(id,&target);
+         active.job.downloaded=0;
+         active.job.total=body.len() as u64;
+         let stop=active.stop.clone();
+         let wake=active.wake.clone();
+         jobs().lock().unwrap().push(active);
+         let hash=Sha256::digest(body).iter().map(|byte|format!("{byte:02x}")).collect::<String>();
+         let info=ModelInfo{manifest:Manifest{repo:"a/b".into(),revision:"r".into(),file:format!("{id}.gguf"),size:body.len() as u64,sha256:hash.clone()},pipeline:None,tags:Vec::new()};
+         let written=target.clone();
+         let partial_for_task=partial.clone();
+         let task=tauri::async_runtime::spawn(async move {
+             download(id,reqwest::Client::builder().no_proxy().build().unwrap(),source,partial_for_task,manifest,target,body.len() as u64,hash,0,stop,wake,None,info).await
+         });
+         transfers.push((id,written,partial,finish,server,task));
+     }
+     let mut transfers=transfers.into_iter();
+     let (a,a_target,a_part,a_finish,a_server,a_task)=transfers.next().unwrap();
+     let (b,b_target,b_part,b_finish,b_server,b_task)=transfers.next().unwrap();
+     tauri::async_runtime::block_on(async {
+         tokio::time::timeout(Duration::from_secs(8),async{
+             while file_status(a).unwrap()["downloaded"]!=4 || file_status(b).unwrap()["downloaded"]!=4 {
+                 tokio::time::sleep(Duration::from_millis(10)).await;
+             }
+         }).await.expect("both downloads should advance before either finishes");
+         pause_download(a.into()).unwrap();
+         assert!(!a_task.await.unwrap().unwrap());
+         b_finish.send(()).unwrap();
+         assert!(b_task.await.unwrap().unwrap());
+     });
+     drop(a_finish);
+     a_server.join().unwrap();
+     b_server.join().unwrap();
+     assert_eq!(fs::read(a_part).unwrap(),b"GGUF");
+     assert!(!a_target.exists());
+     assert!(!b_part.exists());
+     assert_eq!(fs::read(b_target).unwrap(),body);
+     jobs().lock().unwrap().retain(|item|item.job.id!=a&&item.job.id!=b);
+ }
+
+ #[test]
+ fn measures_new_bytes_and_reports_a_stalled_transfer() {
+     let start = Instant::now();
+     let offset = 4 * 1024 * 1024 * 1024;
+     let mut rate = TransferRate::new(start, offset);
+     rate.record(start + Duration::from_millis(500), offset + 1024);
+     assert_eq!(rate.speed(start + Duration::from_millis(500)), None);
+     rate.record(start + Duration::from_millis(1250), offset + 5120);
+     assert_eq!(rate.speed(start + Duration::from_millis(1250)), Some(4096));
+     assert_eq!(rate.speed(start + Duration::from_millis(3250)), Some(0));
+ }
 
  #[test]
  fn merges_hub_and_model_card_metadata_and_reads_older_sidecars() {
@@ -277,8 +699,29 @@ mod tests {
   struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(dir.clone());
   let target=dir.join("a.gguf");let partial=dir.join("a.gguf.nms-part");let manifest=dir.join("a.gguf.nms-part.json");let sentinel=dir.join("untouched.txt");fs::write(&partial,b"part").unwrap();fs::write(&sentinel,b"safe").unwrap();
   fs::write(&manifest,serde_json::to_vec(&Manifest{repo:"a/b".into(),revision:"r".into(),file:"a.gguf".into(),size:10,sha256:"s".into()}).unwrap()).unwrap();
-  let stop=Arc::new(AtomicBool::new(false));*jobs().lock().unwrap()=Some(Active{job:Job{id:"test".into(),repo:"a/b".into(),file:"a.gguf".into(),status:"downloading".into(),downloaded:4,total:10,message:String::new(),target:target.to_string_lossy().into_owned()},stop:stop.clone(),wake:Arc::new(tokio::sync::Notify::new())});
-  pause_download().unwrap();assert!(stop.load(Ordering::Acquire));interrupted();assert_eq!(download_status().unwrap()["status"],"paused");{let mut g=jobs().lock().unwrap();g.as_mut().unwrap().job.status="downloading".into();stop.store(false,Ordering::Release);}cancel_download().unwrap();assert!(stop.load(Ordering::Acquire));interrupted();assert_eq!(download_status().unwrap()["status"],"cancelled");discard_download().unwrap();assert!(!partial.exists());assert!(!manifest.exists());assert_eq!(fs::read(sentinel).unwrap(),b"safe");
+  let first = fixture_job("test", &target);
+  let stop = first.stop.clone();
+  let second = fixture_job("other", &dir.join("other.gguf"));
+  let other_stop = second.stop.clone();
+  jobs().lock().unwrap().extend([first,second]);
+  pause_download("test".into()).unwrap();
+  assert!(stop.load(Ordering::Acquire));
+  assert!(!other_stop.load(Ordering::Acquire));
+  record_progress("other",7);
+  interrupted("test");
+  assert_eq!(file_status("test").unwrap()["status"],"paused");
+  assert_eq!(file_status("other").unwrap()["downloaded"],7);
+  change("test",|job|job.status="downloading".into());
+  stop.store(false,Ordering::Release);
+  cancel_download("test".into()).unwrap();
+  interrupted("test");
+  assert_eq!(file_status("test").unwrap()["status"],"cancelled");
+  discard_download("test".into()).unwrap();
+  assert!(!partial.exists());
+  assert!(!manifest.exists());
+  assert_eq!(file_status("other").unwrap()["status"],"downloading");
+  jobs().lock().unwrap().retain(|item|item.job.id!="other");
+  assert_eq!(fs::read(sentinel).unwrap(),b"safe");
  }
  #[test] fn detects_wrong_sha_without_deleting_the_partial(){let p=Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("hash-test-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));fs::write(&p,b"test").unwrap();assert!(verify_checksum(&p,&"0".repeat(64)).is_err());assert!(p.exists());fs::remove_file(p).unwrap();}
  #[test] fn finalize_never_replaces_existing_destination(){let dir=Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("finalize-test-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir_all(&dir).unwrap();let source=dir.join("a.part");let target=dir.join("a.gguf");fs::write(&source,b"new").unwrap();fs::write(&target,b"existing").unwrap();assert!(move_no_replace(&source,&target).is_err());assert_eq!(fs::read(&source).unwrap(),b"new");assert_eq!(fs::read(&target).unwrap(),b"existing");fs::remove_file(&source).unwrap();fs::remove_file(&target).unwrap();fs::remove_dir(dir).unwrap();}
@@ -322,7 +765,7 @@ mod tests {
   let result=std::panic::catch_unwind(||tauri::async_runtime::block_on(async{
    let d=hub_details("ggml-org/models".into(),None).await.unwrap();let revision=d["revision"].as_str().unwrap().to_owned();
    start_download("ggml-org/models".into(),revision,"tinyllamas/stories260K.gguf".into(),temp.to_string_lossy().into_owned(),None,None).await.unwrap();
-   let mut ok=false;for _ in 0..600{let j=download_status().unwrap();if j["status"]=="complete"{ok=true;break}if j["status"]=="error"{panic!("{}",j["message"])}tokio::time::sleep(Duration::from_millis(100)).await;}assert!(ok);
+   let mut ok=false;for _ in 0..600{let j=download_status().pop().unwrap();if j["status"]=="complete"{ok=true;break}if j["status"]=="error"{panic!("{}",j["message"])}tokio::time::sleep(Duration::from_millis(100)).await;}assert!(ok);
    crate::profiles::create_download_profile(root.into(),"nms-temp-fixture-512".into(),512).await.unwrap();
       let snap=crate::server_snapshot(root.into()).await.unwrap();assert!(snap["profiles"].as_array().unwrap().iter().any(|v|v["id"]=="nms-temp-fixture-512"));
    let mut ready=false;for _ in 0..100{let snap=crate::server_snapshot(root.into()).await.unwrap();if snap["profiles"].as_array().unwrap().iter().any(|v|v["id"]=="qwen3.8-27b-8k"&&v["state"]=="loaded"){ready=true;break}tokio::time::sleep(Duration::from_millis(300)).await;}assert!(ready,"startup model did not load");
@@ -339,10 +782,10 @@ mod tests {
   let restore=Restore{root:root.into(),path:config.clone(),bytes:original.clone()};
   let result=std::panic::catch_unwind(||tauri::async_runtime::block_on(async{
    let d=hub_details("ggml-org/models".into(),None).await.unwrap();let rev=d["revision"].as_str().unwrap().to_owned();
-   for n in 1..=3 {let file=format!("tinyllamas/split/stories15M-q8_0-{n:05}-of-00003.gguf");start_download("ggml-org/models".into(),rev.clone(),file,temp.to_string_lossy().into_owned(),None,Some(root.into())).await.unwrap();let mut complete=false;for _ in 0..1200 {let j=download_status().unwrap();if j["status"]=="complete"{complete=true;break}if j["status"]=="error"{panic!("{}",j["message"])}tokio::time::sleep(Duration::from_millis(100)).await;}assert!(complete);}
+   for n in 1..=3 {let file=format!("tinyllamas/split/stories15M-q8_0-{n:05}-of-00003.gguf");start_download("ggml-org/models".into(),rev.clone(),file,temp.to_string_lossy().into_owned(),None,Some(root.into())).await.unwrap();let mut complete=false;for _ in 0..1200 {let j=download_status().pop().unwrap();if j["status"]=="complete"{complete=true;break}if j["status"]=="error"{panic!("{}",j["message"])}tokio::time::sleep(Duration::from_millis(100)).await;}assert!(complete);}
    let first=temp.join("ggml-org/models/tinyllamas/split/stories15M-q8_0-00001-of-00003.gguf");assert!(first.is_file());assert!(!marker_path(&first).unwrap().exists(),"Unbekannter Modelltyp darf nicht automatisch eingerichtet werden");
    let message=crate::profiles::add_local_model(root.into(),temp.to_string_lossy().into_owned(),first.to_string_lossy().into_owned(),None).await.unwrap();assert!(message.contains("API-Modell-ID"));
-   let profile_id="stories15m-q8_0-00001-of-00003-8k";
+   let profile_id="stories15m-q8_0";
    let mut ready=false;for _ in 0..100{let s=crate::server_snapshot(root.into()).await.unwrap();if s["profiles"].as_array().unwrap().iter().any(|v|v["id"]=="qwen3.8-27b-8k"&&v["state"]=="loaded"){ready=true;break}tokio::time::sleep(Duration::from_millis(300)).await;}assert!(ready);
    let mut idle=false;for _ in 0..120{let slots=crate::get_json(&crate::client().unwrap(),"http://127.0.0.1:11113/slots?model=qwen3.8-27b-8k&autoload=false",&None).await.unwrap();if slots.as_array().unwrap().iter().all(|s|s["is_processing"]==false){idle=true;break}tokio::time::sleep(Duration::from_millis(500)).await;}assert!(idle,"startup model did not become idle");
    crate::model_action(root.into(),profile_id.into(),"load".into()).await.unwrap();
@@ -358,7 +801,7 @@ mod tests {
    println!("Starte Testdownload ({} Bytes)",details["files"].as_array().unwrap().iter().find(|v|v["path"]==file).unwrap()["size"]);
    start_download(repo.into(),revision,file.into(),model_root.clone(),None,Some(root.clone())).await.unwrap();
    let mut last=String::new();let mut done=false;
-   for n in 0..3600 {let j=download_status().unwrap();let state=j["status"].as_str().unwrap_or("");if state!=last {println!("Teststatus: {}",state);last=state.to_owned();}
+   for n in 0..3600 {let j=download_status().pop().unwrap();let state=j["status"].as_str().unwrap_or("");if state!=last {println!("Teststatus: {}",state);last=state.to_owned();}
     if state=="complete" {assert!(j["message"].as_str().unwrap_or("").contains("automatisch hinzugefügt"),"{}",j["message"]);done=true;break}
     if state=="error" {panic!("Downloadfehler: {}",j["message"])}
     if state=="registration_pending" && n%50==0 {let _=reconcile_auto_models(root.clone(),model_root.clone()).await;}
@@ -393,16 +836,16 @@ mod tests {
    let details=hub_details("ggml-org/models".into(),None).await.unwrap();let revision=details["revision"].as_str().unwrap().to_string();let file="tinyllamas/stories260K.gguf";
    assert!(details["files"].as_array().unwrap().iter().any(|v|v["path"]==file));
    start_download("ggml-org/models".into(),revision.clone(),file.into(),temp.to_string_lossy().into_owned(),None,Some("server-not-present".into())).await.unwrap();
-   let mut complete=false;for _ in 0..600{let state=download_status().unwrap();if state["status"]=="complete"{assert!(state["message"].as_str().unwrap().contains("unbekannt"));complete=true;break}if state["status"]=="error"{panic!("download failed: {}",state["message"])}tokio::time::sleep(Duration::from_millis(100)).await;}assert!(complete);
+   let mut complete=false;for _ in 0..600{let state=download_status().pop().unwrap();if state["status"]=="complete"{assert!(state["message"].as_str().unwrap().contains("unbekannt"));complete=true;break}if state["status"]=="error"{panic!("download failed: {}",state["message"])}tokio::time::sleep(Duration::from_millis(100)).await;}assert!(complete);
    let target=temp.join("ggml-org/models/tinyllamas/stories260K.gguf");assert_eq!(fs::metadata(&target).unwrap().len(),1185376);
    assert!(start_download("ggml-org/models".into(),revision.clone(),file.into(),temp.to_string_lossy().into_owned(),None,None).await.is_err());
    let data=fs::read(&target).unwrap();let part=target.with_file_name("stories260K.gguf.nms-part");let manifest=target.with_file_name("stories260K.gguf.nms-part.json");
    fs::remove_file(&target).unwrap();fs::write(&part,&data[..data.len()/2]).unwrap();fs::write(&manifest,serde_json::to_vec(&Manifest{repo:"ggml-org/models".into(),revision:revision.clone(),file:file.into(),size:data.len() as u64,sha256:"270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d".into()}).unwrap()).unwrap();
    let pending=pending_downloads(temp.to_string_lossy().into_owned()).unwrap();assert_eq!(pending.len(),1);assert_eq!(pending[0]["file"],file);assert_eq!(pending[0]["downloaded"],data.len()/2);
    start_download("ggml-org/models".into(),revision.clone(),file.into(),temp.to_string_lossy().into_owned(),None,None).await.unwrap();
-   pause_download().unwrap();let mut paused=false;for _ in 0..100{let state=download_status().unwrap();if state["status"]=="paused"{paused=true;break}tokio::time::sleep(Duration::from_millis(50)).await;}assert!(paused,"download did not pause promptly");
+   pause_download(download_status().pop().unwrap()["id"].as_str().unwrap().into()).unwrap();let mut paused=false;for _ in 0..100{let state=download_status().pop().unwrap();if state["status"]=="paused"{paused=true;break}tokio::time::sleep(Duration::from_millis(50)).await;}assert!(paused,"download did not pause promptly");
    start_download("ggml-org/models".into(),revision,file.into(),temp.to_string_lossy().into_owned(),None,None).await.unwrap();
-   let mut resumed=false;for _ in 0..600{let state=download_status().unwrap();if state["status"]=="complete"{resumed=true;break}if state["status"]=="error"{panic!("resume failed: {}",state["message"])}tokio::time::sleep(Duration::from_millis(100)).await;}assert!(resumed);assert_eq!(fs::read(&target).unwrap(),data);
+   let mut resumed=false;for _ in 0..600{let state=download_status().pop().unwrap();if state["status"]=="complete"{resumed=true;break}if state["status"]=="error"{panic!("resume failed: {}",state["message"])}tokio::time::sleep(Duration::from_millis(100)).await;}assert!(resumed);assert_eq!(fs::read(&target).unwrap(),data);
   });
  }
  #[test] #[ignore = "downloads a 105 MB chat model and temporarily restarts the live model server"]
@@ -415,7 +858,7 @@ mod tests {
   let result=std::panic::catch_unwind(||tauri::async_runtime::block_on(async{
    let repo="bartowski/SmolLM2-135M-Instruct-GGUF";let file="SmolLM2-135M-Instruct-Q4_K_M.gguf";let d=hub_details(repo.into(),None).await.unwrap();assert_eq!(d["pipeline"],"text-generation");let rev=d["revision"].as_str().unwrap().to_owned();
    start_download(repo.into(),rev,file.into(),temp.to_string_lossy().into_owned(),None,Some(root.into())).await.unwrap();
-   let mut profile=None;for _ in 0..3600 {let job=download_status().unwrap();match job["status"].as_str().unwrap_or(""){"complete"=>{profile=job["message"].as_str().and_then(|s|s.split("hinzugefügt: ").nth(1)).map(str::to_owned);break},"error"|"registration_pending"=>panic!("{}",job["message"]),_=>tokio::time::sleep(Duration::from_millis(100)).await}}
+   let mut profile=None;for _ in 0..3600 {let job=download_status().pop().unwrap();match job["status"].as_str().unwrap_or(""){"complete"=>{profile=job["message"].as_str().and_then(|s|s.split("hinzugefügt: ").nth(1)).map(str::to_owned);break},"error"|"registration_pending"=>panic!("{}",job["message"]),_=>tokio::time::sleep(Duration::from_millis(100)).await}}
    let id=profile.expect("automatische Profilanlage nicht bestätigt");let target=temp.join(repo).join(file);assert!(target.is_file());assert!(info_path(&target).unwrap().is_file());assert!(!marker_path(&target).unwrap().exists());
    for _ in 0..100 {let s=crate::server_snapshot(root.into()).await.unwrap();if s["profiles"].as_array().unwrap().iter().any(|p|p["id"]==id){break}tokio::time::sleep(Duration::from_millis(300)).await;}
    let mut loaded=false;for _ in 0..120{match crate::model_action(root.into(),id.clone(),"load".into()).await{Ok(_)=>{loaded=true;break},Err(e) if e.contains("bearbeitet gerade")||e.contains("noch nicht abgeschlossen")=>tokio::time::sleep(Duration::from_secs(1)).await,Err(e)=>panic!("Laden: {e}")}}assert!(loaded,"Modell nicht geladen");
@@ -432,7 +875,7 @@ mod tests {
   let result=std::panic::catch_unwind(||tauri::async_runtime::block_on(async{
    let repo="ggml-org/SmolVLM2-256M-Video-Instruct-GGUF";let model="SmolVLM2-256M-Video-Instruct-Q4_K_M.gguf";let projector="mmproj-SmolVLM2-256M-Video-Instruct-Q8_0.gguf";
    let d=hub_details(repo.into(),None).await.unwrap();assert_eq!(d["pipeline"],"image-text-to-text");let rev=d["revision"].as_str().unwrap().to_owned();
-   for file in [model,projector] {start_download(repo.into(),rev.clone(),file.into(),temp.to_string_lossy().into_owned(),None,Some(root.into())).await.unwrap();let mut done=false;for _ in 0..3600 {let j=download_status().unwrap();match j["status"].as_str().unwrap_or(""){"complete"=>{done=true;break},"error"|"registration_pending"=>panic!("{}",j["message"]),_=>tokio::time::sleep(Duration::from_millis(100)).await}}assert!(done);}
+   for file in [model,projector] {start_download(repo.into(),rev.clone(),file.into(),temp.to_string_lossy().into_owned(),None,Some(root.into())).await.unwrap();let mut done=false;for _ in 0..3600 {let j=download_status().pop().unwrap();match j["status"].as_str().unwrap_or(""){"complete"=>{done=true;break},"error"|"registration_pending"=>panic!("{}",j["message"]),_=>tokio::time::sleep(Duration::from_millis(100)).await}}assert!(done);}
    let model_path=temp.join(repo).join(model);let projector_path=temp.join(repo).join(projector);assert!(!marker_path(&model_path).unwrap().exists());assert!(!marker_path(&projector_path).unwrap().exists());
    let added=crate::profiles::add_local_model(root.into(),temp.to_string_lossy().into_owned(),model_path.to_string_lossy().into_owned(),None).await.unwrap();let id=added.split("API-Modell-ID: ").nth(1).unwrap().to_owned();let before=crate::profiles::get_profile_settings(root.into(),id.clone()).unwrap();let mut after=before.clone();after.projector=Some(projector_path.to_string_lossy().into_owned());crate::profiles::set_profile_settings(root.into(),id.clone(),temp.to_string_lossy().into_owned(),before,after).await.unwrap();
    let mut loaded=false;for _ in 0..120 {match crate::model_action(root.into(),id.clone(),"load".into()).await {Ok(_)=>{loaded=true;break},Err(e) if e.contains("bearbeitet gerade")||e.contains("noch nicht abgeschlossen")=>tokio::time::sleep(Duration::from_secs(1)).await,Err(e)=>panic!("{e}")}}assert!(loaded);

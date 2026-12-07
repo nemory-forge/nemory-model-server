@@ -1,0 +1,3 @@
+- When switching models in dual-GPU mode, the server unloads the idle model on the same GPU before measuring available RAM. It keeps 1.5 GiB reserved for Windows.
+- Active chats can finish streaming. When RAM is insufficient, the API reports the required memory, free RAM, reserve, and shortfall as separate fields.
+- The German and English manuals explain the Windows Defender warning that llama.cpp may trigger. If the model loads and chat works, no Defender exception is needed.

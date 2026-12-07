@@ -1,0 +1,3 @@
+Beim Bestätigen eines Modells in Nemory Code kann der Modellserver das Profil sofort laden und anschließend seine Reasoning-Optionen prüfen.
+Bestätigte Ergebnisse bleiben nach Entladen und Neustart verfügbar. Schätzungen aus der Chatvorlage entfallen im Katalog und in der App.
+Der API-Prüfstatus zeigt, ob die Prüfung wartet, läuft, abgeschlossen ist oder fehlgeschlagen ist. Laufende Chats behalten ihren GPU-Platz.

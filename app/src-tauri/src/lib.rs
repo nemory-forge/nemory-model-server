@@ -36,11 +36,16 @@ mod self_install_update_stage;
 pub mod installer_wizard;
 #[cfg(feature = "self-installer")]
 pub mod self_installer_wizard;
+#[cfg(any(test, feature = "self-installer"))]
+mod self_install_progress;
+#[cfg(feature = "self-installer")]
+mod setup_update;
 mod ownership;
 mod provisioning;
 mod runtime_updates;
 mod gpu_runtime;
 mod gpu_monitor;
+mod system_monitor;
 mod app_updates;
 #[cfg(feature="local-update-test")]
 pub fn test_app_update(version:String)->Result<(),String>{app_updates::test_install(version)}
@@ -52,6 +57,9 @@ mod model_lifecycle;
 mod gguf_metadata;
 mod package;
 mod profiles;
+mod profile_presets;
+mod runtime_profile;
+mod prompt_cache;
 mod bulk_planner;
 mod storage;
 mod removal;
@@ -60,7 +68,7 @@ mod tray;
 mod hub;
 mod network_control;
 use serde_json::{json, Value};
-use std::{fs, io::{Read,Seek,SeekFrom,Write}, path::Path, process::{Command, Stdio}, time::Duration, sync::atomic::{AtomicBool,Ordering}};
+use std::{fs, io::{BufRead,BufReader,Read,Seek,SeekFrom,Write}, path::Path, process::{Command, Stdio}, time::Duration, sync::atomic::{AtomicBool,Ordering}};
 
 pub struct InstanceGuard(windows_sys::Win32::Foundation::HANDLE);
 impl Drop for InstanceGuard{fn drop(&mut self){unsafe{windows_sys::Win32::Foundation::CloseHandle(self.0);}}}
@@ -127,6 +135,19 @@ async fn get_json(c: &reqwest::Client, url: &str, token: &Option<String>) -> Res
     if !status.is_success() { return Err(format!("HTTP {status}")); }
     response.json().await.map_err(|e| e.to_string())
 }
+#[tauri::command]
+async fn local_model_activity(server_root: String) -> Option<bool> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    let network = network_control::read(&server_root).ok()??;
+    let client = CLIENT.get_or_init(|| reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(700))
+        .build().ok()).as_ref()?;
+    let endpoint = format!("http://127.0.0.1:{}/nms/model-activity", network.internal_port);
+    get_json(client, &endpoint, &None).await.ok()?.get("working")?.as_bool()
+}
+
 fn reported_capabilities(props: &Value) -> Value {
     let get = |path: &str| props.pointer(path).and_then(Value::as_bool);
     let tools = match (
@@ -145,6 +166,81 @@ fn reported_capabilities(props: &Value) -> Value {
     })
 }
 
+fn configured_profiles(root: &Path, state: &str) -> Result<Vec<Value>, String> {
+    let path = root.join("config/models.ini");
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err("Profilkonfiguration ist nicht lesbar.".into()),
+    };
+    let mut profiles = Vec::new();
+    let gpu = gpu_runtime::read(root)?;
+    let active_slots = gpu.active_slots();
+    for (name, section) in removal::sections(&text)? {
+        let Some(id) = name.filter(|id| id != "*") else { continue };
+        let Some(path) = removal::section_model(&section)? else { continue };
+        let option = |key| section.lines().filter_map(|line| line.split_once('='))
+            .find_map(|(name, value)| name.trim().eq_ignore_ascii_case(key).then_some(value.trim()));
+        let size = fs::metadata(&path).ok().filter(|stat| stat.is_file()).map(|stat| stat.len());
+        let missing = fs::symlink_metadata(&path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        let assigned = option("# nms-gpu-slot").and_then(|value|value.parse::<u32>().ok());
+        profiles.push(json!({
+            "id": id, "path": path, "state": state, "size": size, "fileMissing": missing,
+            "displayName": option("# nms-display-name"),
+            "reasoningDefault": option("# nms-reasoning-default").and_then(|value|serde_json::from_str::<Value>(value).ok()),
+            "configuredContext": option("ctx-size").and_then(|value| value.parse::<u64>().ok()),
+            "gpuSlot": assigned,
+            "gpuAssignmentMissing": gpu.mode()==gpu_runtime::Mode::Separate && assigned.is_some_and(|slot|!active_slots.contains(&slot)),
+            "configuredProjector": option("mmproj"),
+            "loadedContext": null, "modelContext": null, "meta": null,
+        }));
+    }
+    Ok(profiles)
+}
+
+fn confirmed_profile_capabilities(model: &Value) -> Value {
+    let mut capabilities=model.get("capabilities").and_then(Value::as_object).cloned().unwrap_or_default();
+    if model["nmsReasoningSource"].as_str()!=Some("runtime_probe") {
+        capabilities.remove("reasoning");
+    }
+    for (direction,modality,key) in [
+        ("input","image","vision"), ("input","audio","audioInput"), ("output","audio","audioOutput"),
+    ] {
+        if model["modalities"][direction].as_array().is_some_and(|values|values.iter().any(|value|value==modality)) {
+            capabilities.insert(key.into(),json!(true));
+        }
+    }
+    Value::Object(capabilities)
+}
+
+async fn local_profile_snapshot(root: &Path, state: &str) -> Result<Vec<Value>, String> {
+    let mut profiles = configured_profiles(root,state)?;
+    let script = root.join("profile-metadata.cjs");
+    if profiles.is_empty() || !script.is_file() { return Ok(profiles); }
+    let node = network_control::node_path(&root.to_string_lossy());
+    let preset = root.join("config/models.ini");
+    let capabilities = tauri::async_runtime::spawn_blocking(move || {
+        let output = background_command(&node.to_string_lossy())
+            .arg(script).arg("--local-catalogue").arg(preset).stdin(Stdio::null()).output().ok()?;
+        if !output.status.success() { return None; }
+        serde_json::from_slice::<Value>(&output.stdout).ok()
+    }).await.ok().flatten();
+    if let Some(capabilities) = capabilities {
+        for profile in &mut profiles {
+            if let Some(entries) = profile["id"].as_str().and_then(|id|capabilities.get(id.to_lowercase())) {
+                let mut entries=entries.as_object().cloned().unwrap_or_default();
+                if entries.remove("reasoningSource").and_then(|value|value.as_str().map(str::to_owned)).as_deref()!=Some("runtime_probe") {
+                    entries.remove("reasoning");
+                }
+                entries.remove("reasoningHint");
+                entries.remove("reasoningSupport");
+                profile["confirmedCapabilities"] = Value::Object(entries);
+            }
+        }
+    }
+    Ok(profiles)
+}
+
 #[tauri::command]
 async fn server_snapshot(server_root: String) -> Result<Value, String> {
     let root = Path::new(&server_root);
@@ -153,7 +249,7 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|x| x.get("apiKeyEnabled").and_then(Value::as_bool));
     let ownership=ownership::check(server_root.clone()).await?;
-    if !ownership.router||ownership.conflict.is_some(){return Ok(json!({"http":false,"https":false,"routerAvailable":false,"runtimeMissing":gpu_runtime::runtime_missing(root)?,"apiKeyEnabled":access,"apiAvailable":false,"keyExists":root.join("security/api-key.txt").is_file(),"info":null,"profiles":[],"portConflict":ownership.conflict}))}
+    if !ownership.router||ownership.conflict.is_some(){return Ok(json!({"http":false,"https":false,"routerAvailable":false,"runtimeMissing":gpu_runtime::runtime_missing(root)?,"apiKeyEnabled":access,"apiAvailable":false,"keyExists":root.join("security/api-key.txt").is_file(),"info":null,"profiles":local_profile_snapshot(root, if ownership.router {"unknown"} else {"unloaded"}).await?,"portConflict":ownership.conflict}))}
     let auth = key(&server_root);
     let c = client()?;
     let net=network_control::read(&server_root)?;
@@ -162,8 +258,23 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
     let router_health=get_json(&c,&format!("{control}/health"),&auth).await.is_ok();
     let external=net.as_ref().and_then(|n| if n.local_enabled {Some(("127.0.0.1".to_owned(),n.http_port,n.https_port))} else if n.lan_enabled {Some((n.lan_address.clone(),n.http_port,n.https_port))} else {None}).or_else(||if net.is_none(){Some(("127.0.0.1".to_owned(),11111,11112))}else{None});
     let health=if net.is_none()||ownership.gateway {if let Some((host,port,_))=&external {get_json(&c,&format!("http://{host}:{port}/health"),&auth).await.is_ok()}else{false}}else{false};
-    let models = get_json(&c,&format!("{control}/v1/models"), &auth).await.ok();
-    let info = get_json(&c,&format!("{control}/server-info.json"), &auth).await.ok();
+    let profile_token=fs::read_to_string(root.join("security/local-profile-control.token")).ok()
+        .map(|value|value.trim().to_owned())
+        .filter(|value|value.len()==64 && value.bytes().all(|byte|byte.is_ascii_hexdigit()));
+    let has_gateway=ownership.gateway||gpu_runtime::read(root)?.managed();
+    let mut models=None;
+    if has_gateway && profile_token.is_some()
+        && let Ok(local)=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(4)).build() {
+        models=get_json(&local,&format!("{control}/nms/local/model-catalogue"),&profile_token).await.ok();
+    }
+    if models.is_none() {
+        // A running gateway from before the app update can still serve the old catalogue.
+        models=get_json(&c,&format!("{control}/v1/models"),&auth).await.ok();
+    }
+    let info = if has_gateway {
+        get_json(&c,&format!("{control}/v1/server"),&auth).await.ok()
+    } else { None };
     let mut profiles = Vec::new();
     if let Some(items) = models.as_ref().and_then(|x| x.get("data")).and_then(Value::as_array) {
         for m in items {
@@ -173,7 +284,12 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
                 a.windows(2).find(|w| w[0].as_str()==Some(name)).and_then(|w| w[1].as_str()).map(str::to_owned)
             };
             let model_path = get_arg("--model");
+            let embedded_template = !args.is_some_and(|args| args.iter().any(|arg| {
+                arg.as_str().is_some_and(|arg| matches!(arg.split('=').next(), Some("--chat-template" | "--chat-template-file" | "--no-jinja")))
+            }));
             let bytes = model_path.as_ref().and_then(|p| fs::metadata(p).ok()).map(|m|m.len());
+            let file_missing = model_path.as_ref().is_some_and(|path|
+                fs::symlink_metadata(path).is_err_and(|error| error.kind()==std::io::ErrorKind::NotFound));
             let id = m.get("id").and_then(Value::as_str).unwrap_or("");
             let state = m.pointer("/status/value").and_then(Value::as_str).unwrap_or("unknown");
             let props = if matches!(state,"loaded"|"sleeping") {
@@ -199,16 +315,23 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
                     })
                 }
             } else {None};
-            profiles.push(json!({"id": id, "state":state,"path":model_path,"size":bytes,"gpuSlot":m.get("nmsGpuSlot"),
+            profiles.push(json!({"id": id, "state":state,"path":model_path,"size":bytes,"fileMissing":file_missing,"gpuSlot":m.get("nmsGpuSlot"),
+               "gpuAssignmentMissing":m["nmsGpuAssignmentMissing"].as_bool().unwrap_or(false),
+               "displayName":m.get("displayName"),"quantization":m.get("quantization"),
               "configuredContext":get_arg("--ctx-size").and_then(|n|n.parse::<u64>().ok()),"gpuLayers":get_arg("--n-gpu-layers"),"configuredTemperature":get_arg("--temp").or_else(||get_arg("--temperature")),"configuredMaxTokens":get_arg("--n-predict").or_else(||get_arg("--predict")),"configuredReasoning":get_arg("--reasoning"),"configuredFlash":get_arg("--flash-attn"),"configuredProjector":get_arg("--mmproj"),
               "configuredOptions": {
                 "topP": get_arg("--top-p"), "topK": get_arg("--top-k"), "minP": get_arg("--min-p"),
                 "repeatPenalty": get_arg("--repeat-penalty"), "seed": get_arg("--seed"),
                 "cacheTypeK": get_arg("--cache-type-k"), "cacheTypeV": get_arg("--cache-type-v"),
+                "promptCacheMib": get_arg("--cache-ram"),
                 "fitTargetMib": get_arg("--fit-target"), "loadMode": get_arg("--load-mode")
               },
-              "loadedContext":context,"modelContext":m.get("context_length"),"meta":m.get("meta"),"reported":reported,"slotBusy":slot_busy}));
+               "loadedContext":context,"modelContext":m.get("context_length"),"meta":m.get("meta"),"reported":reported,
+               "confirmedCapabilities":confirmed_profile_capabilities(m),"reasoningDefault":m.pointer("/generationDefaults/reasoning"),
+               "embeddedTemplate":embedded_template,"slotBusy":slot_busy}));
         }
+    } else {
+        profiles = local_profile_snapshot(root, "unknown").await?;
     }
     let https = if net.is_some()&&!ownership.gateway {false}else{match fs::read(root.join("security/server-cert.pem")) {
         Ok(pem) => match reqwest::Certificate::from_pem(&pem) {
@@ -219,22 +342,41 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
             Err(_) => false,
         }, Err(_) => false,
     }};
-    Ok(json!({"http":health,"https":https,"routerAvailable":router_health,"apiKeyEnabled":access,"apiAvailable":models.is_some(),"keyExists":root.join("security/api-key.txt").is_file(),"info":info,"profiles":profiles}))
+    Ok(json!({"http":health,"https":https,"routerAvailable":router_health,"apiKeyEnabled":access,"apiAvailable":models.as_ref().and_then(|value| value.get("data")).is_some_and(Value::is_array),"keyExists":root.join("security/api-key.txt").is_file(),"info":info,"profiles":profiles}))
 }
 #[tauri::command]
 async fn server_action(server_root: String, action: String) -> Result<String, String> {
     let _guard=OperationGuard::acquire()?;
-    if action != "start" && action != "stop" { return Err("Ungültige Aktion".into()); }
+    if !matches!(action.as_str(),"start"|"stop"|"restart") { return Err("Ungültige Aktion".into()); }
     let identity=ownership::check(server_root.clone()).await?;if let Some(conflict)=identity.conflict{return Err(conflict)}
-    let r=server_root.clone();let a=action.clone();
-    tauri::async_runtime::spawn_blocking(move || launcher(&r,&a)).await.map_err(|e|e.to_string())??;
+    if action=="restart" {
+        if identity.router || identity.gateway { run_server_phase(&server_root,"stop").await?; }
+        run_server_phase(&server_root,"start").await?;
+        return Ok("Server wurde neu gestartet.".into());
+    }
+    run_server_phase(&server_root,if action=="start" {"start"} else {"stop"}).await?;
+    Ok(if action=="start" {"Server und Modell-API sind erreichbar."} else {"Server wurde beendet."}.into())
+}
+
+async fn run_server_phase(server_root: &str, action: &'static str) -> Result<(), String> {
+    let root=server_root.to_owned();
+    tauri::async_runtime::spawn_blocking(move || launcher(&root,action)).await.map_err(|e|e.to_string())??;
     for _ in 0..15 {
-        let s=server_snapshot(server_root.clone()).await?;
-        if action=="start" && s["routerAvailable"]==true && s["apiAvailable"]==true && (network_control::read(&server_root)?.as_ref().is_some_and(|n|!n.local_enabled && !n.lan_enabled) || (s["http"]==true && s["https"]==true)) {return Ok("Server und Modell-API sind erreichbar.".into());}
-        if action=="stop" && s["routerAvailable"]==false && s["http"]==false && s["https"]==false {return Ok("Server wurde beendet.".into());}
+        let s=server_snapshot(server_root.to_owned()).await?;
+        if action=="start" && s["routerAvailable"]==true && s["apiAvailable"]==true && (network_control::read(server_root)?.as_ref().is_some_and(|n|!n.local_enabled && !n.lan_enabled) || (s["http"]==true && s["https"]==true)) {return Ok(());}
+        if action=="stop" && s["routerAvailable"]==false && s["http"]==false && s["https"]==false {return Ok(());}
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     Err(if action=="start" {"Starter beendet, aber HTTP, HTTPS oder Modell-API sind nicht vollständig erreichbar. Bitte Serverlogs und Zugang prüfen."} else {"Der Starter wurde ausgeführt, aber mindestens ein Endpunkt antwortet noch. Bitte Portbelegung prüfen."}.into())
+}
+
+fn profile_action_request(client:&reqwest::Client,base:&str,model:&str,action:&str,managed:bool)->Result<reqwest::RequestBuilder,String> {
+    if !managed {
+        return Ok(client.post(format!("{base}/models/{action}")).json(&json!({"model":model})));
+    }
+    let mut url=reqwest::Url::parse(base).map_err(|_|"Ungültige Serveradresse.")?;
+    url.path_segments_mut().map_err(|_|"Ungültige Serveradresse.")?.pop_if_empty().extend(["v1","profiles",model,action]);
+    Ok(client.post(url))
 }
 fn memory_admission_message(error: &Value) -> Option<&str> {
     if error.pointer("/error/type")?.as_str()? != "memory_admission" { return None; }
@@ -248,8 +390,8 @@ async fn model_action(server_root: String, model: String, action: String) -> Res
     ownership::require_router(&server_root).await?;
     let c=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(120)).build().map_err(|e|e.to_string())?;let token=key(&server_root);
     let port=network_control::read(&server_root)?.as_ref().map(|n|n.internal_port).unwrap_or(11111);let base=format!("http://127.0.0.1:{port}");
-    let dual_gpu = gpu_runtime::read(Path::new(&server_root))?.dual();
-    if action=="load" {
+    let gpus=gpu_runtime::read(Path::new(&server_root))?;
+    if action=="load" && !gpus.managed() {
       let mut ready=false;
       for _ in 0..120 {
         let models=get_json(&c,&format!("{base}/v1/models"),&token).await?;
@@ -276,8 +418,7 @@ async fn model_action(server_root: String, model: String, action: String) -> Res
           let slots=match get_json(&c,slots_url.as_str(),&token).await {Ok(v)=>v,Err(_)=>{tokio::time::sleep(Duration::from_millis(500)).await;continue;}};
           let slots=slots.as_array().ok_or("Der Belegungsstatus des aktuellen Modells ist unbekannt.")?;
           if slots.iter().any(|s|s.get("is_processing").and_then(Value::as_bool)!=Some(false)){return Err("Das aktuelle Modell bearbeitet gerade eine Anfrage. Bitte nach deren Abschluss erneut wechseln.".into());}
-          if dual_gpu {ready=true;break;}
-          let mut unload=c.post(format!("{base}/models/unload")).json(&json!({"model":current_id}));if let Some(k)=&token{unload=unload.bearer_auth(k)}
+          let mut unload=profile_action_request(&c,&base,current_id,"unload",gpus.managed())?;if let Some(k)=&token{unload=unload.bearer_auth(k)}
           let response=unload.send().await.map_err(|e|e.to_string())?;if !response.status().is_success(){return Err(format!("Aktuelles Profil konnte nicht entladen werden (HTTP {}).",response.status()))}
           tokio::time::sleep(Duration::from_millis(300)).await;continue;
         }
@@ -286,7 +427,7 @@ async fn model_action(server_root: String, model: String, action: String) -> Res
       if !ready{return Err("Der vorherige Modellwechsel ist noch nicht abgeschlossen. Bitte erneut versuchen.".into());}
     }
     if action=="load" { network_control::check_model_memory(&server_root, &model).await?; }
-    let mut request=c.post(format!("{base}/models/{action}")).json(&json!({"model":model}));if let Some(k)=token{request=request.bearer_auth(k)}
+    let mut request=profile_action_request(&c,&base,&model,&action,gpus.managed())?;if let Some(k)=token{request=request.bearer_auth(k)}
     let result=request.send().await.map_err(|e|e.to_string())?;
     if !result.status().is_success(){
       let status=result.status();
@@ -343,6 +484,24 @@ fn update_secret(root: &str, rotate: bool) -> Result<String,String> {
     }
     Ok(if rotate {"API-Schlüssel wurde erneuert."}else{"API-Schlüssel wurde erstellt."}.into())
 }
+fn copy_to_clipboard(bytes: &[u8]) -> Result<(), String> {
+    let mut child = background_command("clip.exe").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().map_err(|_| "Zwischenablage nicht verfügbar.".to_owned())?;
+    child.stdin.take().ok_or("Zwischenablage nicht verfügbar.")?.write_all(bytes)
+        .map_err(|_| "Kopieren fehlgeschlagen.")?;
+    if !child.wait().map_err(|_| "Kopieren fehlgeschlagen.")?.success() {
+        return Err("Kopieren fehlgeschlagen.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn copy_request_id(request_id: String) -> Result<(), String> {
+    if !is_diagnostic_uuid(&request_id) { return Err("Ungültige Anfrage-ID.".into()); }
+    tauri::async_runtime::spawn_blocking(move || copy_to_clipboard(request_id.as_bytes()))
+        .await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn access_action(server_root: String, action: String) -> Result<String,String> {
     let _guard=OperationGuard::acquire()?;
@@ -351,9 +510,7 @@ async fn access_action(server_root: String, action: String) -> Result<String,Str
         "generate"=>update_secret(&server_root,false), "rotate"=>update_secret(&server_root,true),
         "copy"=>{
             let secret=fs::read(key_path(&server_root)).map_err(|_|"Es ist kein lesbarer API-Schlüssel vorhanden.".to_owned())?;
-            let mut child=background_command("clip.exe").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|_|"Zwischenablage nicht verfügbar.".to_owned())?;
-            child.stdin.take().ok_or("Zwischenablage nicht verfügbar.")?.write_all(&secret).map_err(|_|"Kopieren fehlgeschlagen.")?;
-            if !child.wait().map_err(|_|"Kopieren fehlgeschlagen.")?.success(){return Err("Kopieren fehlgeschlagen.".into());}
+            copy_to_clipboard(&secret)?;
             Ok("API-Schlüssel wurde in die Zwischenablage kopiert.".into())
         },
         _=>Err("Ungültige Aktion.".into()),
@@ -374,7 +531,7 @@ fn server_activity(server_root: String) -> Result<Vec<String>, String> {
     let gpu = gpu_runtime::read(Path::new(&server_root))?;
     if gpu.managed() {
         let mut events = Vec::new();
-        for slot in 1..=if gpu.dual() { 2 } else { 1 } {
+        for slot in gpu.active_slots() {
             for stream in ["error", "out"] {
                 let Ok(mut file)=fs::File::open(logs.join(format!("router-gpu-{slot}-{stream}.log"))) else {continue};
                 let length=file.metadata().map_err(|e|e.to_string())?.len();
@@ -440,22 +597,191 @@ fn model_log_event(line:&str)->Option<String>{
         if value.is_finite()&&(0.0..=1_000_000.0).contains(&value){return Some(format!("Modellgeschwindigkeit: {value:.1} Token/s"))}
     }None
 }
-#[tauri::command]
-fn api_activity(server_root:String)->Result<Vec<Value>,String>{
-    let path=Path::new(&server_root).join("logs/https-out.log");let mut f=match fs::File::open(path){Ok(f)=>f,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(vec![]),Err(e)=>return Err(e.to_string())};
-    let len=f.metadata().map_err(|e|e.to_string())?.len();f.seek(SeekFrom::Start(len.saturating_sub(131072))).map_err(|e|e.to_string())?;let mut b=Vec::new();f.read_to_end(&mut b).map_err(|e|e.to_string())?;
-    let mut result=Vec::new();for line in String::from_utf8_lossy(&b).lines(){
-        let Some(json)=line.strip_prefix("NMS_API ") else{continue};let Ok(v)=serde_json::from_str::<Value>(json) else{continue};
-        let (Some(time),Some(endpoint),Some(state),Some(protocol),Some(status),Some(duration))=(v["time"].as_str(),v["endpoint"].as_str(),v["state"].as_str(),v["protocol"].as_str(),v["status"].as_u64(),v["durationMs"].as_u64()) else{continue};
-        if time.len()!=24||!time.ends_with('Z')||!time.is_ascii()||!matches!(endpoint,"/v1/chat/completions"|"/v1/completions"|"/completion"|"/v1/embeddings")||!matches!(state,"started"|"finished"|"aborted")||!matches!(protocol,"HTTP"|"HTTPS")||!(100..=599).contains(&status){continue}
-        let model=v["model"].as_str().filter(|s|!s.is_empty()&&s.len()<=160&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._/-".contains(&b)));
-        let input=v["inputTokens"].as_u64();let output=v["outputTokens"].as_u64();
-        let gpu_slot=v["gpuSlot"].as_u64().filter(|s| matches!(s,1|2));
-        let gpu_device=v["gpuDevice"].as_str().filter(|s| s.len()<=32 && crate::gpu_runtime::device_id_is_valid(s));
-        result.push(json!({"time":time,"endpoint":endpoint,"state":state,"protocol":protocol,"status":status,"durationMs":duration,"model":model,"inputTokens":input,"outputTokens":output,"gpuSlot":gpu_slot,"gpuDevice":gpu_device}));
-    }
-    if result.len()>50{result.drain(..result.len()-50);}Ok(result)
+fn is_diagnostic_uuid(value: &str) -> bool {
+    value.len() == 36 && value.bytes().enumerate().all(|(index, ch)| {
+        if matches!(index, 8 | 13 | 18 | 23) { ch == b'-' } else { ch.is_ascii_hexdigit() }
+    })
 }
+
+fn diagnostic_uuid(value: &Value) -> Option<&str> {
+    value.as_str().filter(|value| is_diagnostic_uuid(value))
+}
+
+fn diagnostic_time(value: &Value) -> Option<&str> {
+    let value = value.as_str()?;
+    (value.len() == 24 && value.ends_with('Z')
+        && time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).is_ok())
+        .then_some(value)
+}
+
+fn diagnostic_status(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|status| (100..=599).contains(status))
+}
+
+fn diagnostic_error_code(value: &Value) -> Option<&str> {
+    let code = value.as_str()?;
+    matches!(code,
+        "upstream_response_parse_error" | "upstream_chat_template_error" | "upstream_http_error" |
+        "context_length_exceeded" |
+        "upstream_transport_error" | "invalid_api_key" | "model_not_found" | "model_required" |
+        "model_required_for_memory_check" | "invalid_model_request" | "request_too_large" |
+        "model_routing_requires_json" | "gpu_backend_unavailable" | "model_load_failed" |
+        "model_switch_busy" | "model_switch_idle_unknown" | "model_switch_unload_timeout" |
+        "insufficient_shared_ram" | "shared_ram_load_failed" | "memory_check_unavailable" |
+        "model_budget_requires_json" | "request_too_large_for_memory_check" | "invalid_memory_budget" |
+        "ram_budget_exceeded" | "host_estimate_unavailable" | "model_switch_unload_failed" |
+        "shared_ram_state_unknown" | "shared_ram_busy" | "memory_estimate_unavailable" |
+        "insufficient_available_ram" | "invalid_request" | "forbidden" | "not_found" | "request_failed" |
+        "upstream_stream_incomplete" | "upstream_stream_error" | "client_disconnected" | "request_timeout" | "context_not_supported" | "context_invalid" |
+        "model_not_loaded" | "token_preflight_invalid" | "token_preflight_failed" | "method_not_allowed" |
+        "context_profile_unavailable" | "context_changed" | "context_above_model_limit" | "context_load_failed" |
+        "profile_management_unavailable" | "profile_setting_invalid" |
+        "profile_unavailable" | "profile_changed" | "profile_exists" | "profile_busy" | "profile_apply_failed" |
+        "profile_restore_failed" | "cache_session_required" | "cache_operation_failed" |
+        "context_restore_failed" | "context_management_forbidden" | "profile_management_requires_https" |
+        "profile_management_forbidden").then_some(code)
+}
+
+fn api_activity_entry(line: &str) -> Option<Value> {
+        let raw = line.strip_prefix("NMS_API ")?;
+        let value = serde_json::from_str::<Value>(raw).ok()?;
+        let (Some(timestamp), Some(endpoint), Some(state), Some(protocol), Some(duration)) = (
+            diagnostic_time(&value["time"]), value["endpoint"].as_str(), value["state"].as_str(),
+            value["protocol"].as_str(), value["durationMs"].as_u64(),
+        ) else { return None };
+        let status = diagnostic_status(&value["status"]);
+        if !matches!(endpoint,
+            "/v1/chat/completions" | "/chat/completions" | "/v1/completions" | "/completions" |
+            "/v1/responses" | "/responses" | "/nms/models/token-preflight" | "/apply-template" | "/tokenize" |
+            "/v1/chat/completions/input_tokens" | "/chat/completions/input_tokens" |
+            "/v1/responses/input_tokens" | "/responses/input_tokens" | "/v1/messages/count_tokens" |
+            "/completion" | "/v1/embeddings" | "/embeddings" | "/v1/rerank" | "/rerank" |
+            "/reranking" | "/models/load" | "/models/unload" | "/" | "/other" | "/health" |
+            "/server-info.json" | "/v1/models" | "/models" | "/props" | "/slots" | "/metrics" | "/nms/profiles/context" |
+            "/nms/profiles/manage" | "/nms/profiles/duplicate" | "/nms/models/preflight" | "/nms/models/load-status" | "/nms/cache")
+            || !matches!(state, "started" | "finished" | "aborted")
+            || !matches!(protocol, "HTTP" | "HTTPS")
+            || (status.is_none() && state == "finished") { return None; }
+        let model = value["model"].as_str().filter(|model| !model.is_empty() && model.len() <= 160
+            && model.bytes().all(|ch| ch.is_ascii_alphanumeric() || b"._/-".contains(&ch)));
+        let roles: Vec<&str> = value["roles"].as_array().into_iter().flatten().take(48)
+            .filter_map(Value::as_str)
+            .filter(|role| matches!(*role, "system" | "developer" | "user" | "assistant" | "tool" | "function" | "other"))
+            .collect();
+        let backend_build = value["backendBuild"].as_str().filter(|build| {
+            build.len() <= 26 && build.bytes().any(|ch| ch.is_ascii_digit())
+                && build.bytes().all(|ch| ch.is_ascii_hexdigit() || b"() ".contains(&ch))
+        });
+        Some(json!({
+            "time":timestamp, "endpoint":endpoint, "state":state, "protocol":protocol,
+            "method":value["method"].as_str().filter(|method|
+                matches!(*method, "GET" | "HEAD" | "POST" | "OPTIONS" | "PUT" | "PATCH" | "DELETE" | "OTHER")),
+            "status":status, "durationMs":duration, "model":model,
+            "inputTokens":value["inputTokens"].as_u64(), "outputTokens":value["outputTokens"].as_u64(),
+            "gpuSlot":value["gpuSlot"].as_u64().filter(|slot| *slot>0&&*slot<=u32::MAX.into()),
+            "gpuDevice":value["gpuDevice"].as_str().filter(|device| crate::gpu_runtime::device_id_is_valid(device)),
+            "requestId":diagnostic_uuid(&value["requestId"]),
+            "correlationId":diagnostic_uuid(&value["correlationId"]),
+            "startedAt":diagnostic_time(&value["startedAt"]),
+            "upstreamStatus":diagnostic_status(&value["upstreamStatus"]),
+            "workerWaitMs":value["workerWaitMs"].as_u64(),
+            "modelLoadMs":value["modelLoadMs"].as_u64(),
+            "upstreamHeadersAtMs":value["upstreamHeadersAtMs"].as_u64(),
+            "firstSseAtMs":value["firstSseAtMs"].as_u64(),
+            "errorOrigin":value["errorOrigin"].as_str().filter(|origin| matches!(*origin, "gateway" | "upstream")),
+            "errorCode":diagnostic_error_code(&value["errorCode"]),
+            "backendBuild":backend_build,
+            "requestedReasoning":value["requestedReasoning"].as_str().filter(|mode|
+                matches!(*mode, "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "auto")),
+            "responseFormat":value["responseFormat"].as_str().filter(|format|
+                matches!(*format, "text" | "json_object" | "json_schema")),
+            "streaming":value["streaming"].as_bool(), "streamDone":value["streamDone"].as_bool(),
+            "streamOutcome":value["streamOutcome"].as_str().filter(|outcome|
+                matches!(*outcome, "completed" | "incomplete" | "failed" | "aborted")),
+            "finishReason":value["finishReason"].as_str().filter(|reason|
+                matches!(*reason, "stop" | "length" | "tool_calls" | "function_call" | "content_filter")),
+            "messageCount":value["messageCount"].as_u64(), "roles":roles,
+            "toolCalls":value["toolCalls"].as_u64(), "toolResults":value["toolResults"].as_u64(),
+            "unmatchedToolResults":value["unmatchedToolResults"].as_u64(),
+        }))
+}
+
+fn find_api_activity(path: &Path, request_id: &str) -> std::io::Result<Vec<Value>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error),
+    };
+    let mut reader = BufReader::new(file);
+    let mut raw = Vec::new();
+    let mut result = Vec::new();
+    while reader.read_until(b'\n', &mut raw)? != 0 {
+        if let Ok(line) = std::str::from_utf8(&raw) {
+            // Generated request IDs use lowercase hex. Parse only candidate lines.
+            if line.contains(request_id) {
+                if let Some(entry) = api_activity_entry(line) {
+                    if diagnostic_uuid(&entry["requestId"]).is_some_and(|id| id.eq_ignore_ascii_case(request_id)) {
+                        if entry["state"] != "started" { return Ok(vec![entry]); }
+                        result = vec![entry];
+                    }
+                }
+            }
+        }
+        raw.clear();
+    }
+    Ok(result)
+}
+
+fn read_api_activity(server_root: &Path, request_id: Option<&str>) -> std::io::Result<Vec<Value>> {
+    let logs = server_root.join("logs");
+    let current = logs.join("https-out.log");
+    if let Some(request_id) = request_id {
+        let request_id = request_id.to_ascii_lowercase();
+        let current_entries = find_api_activity(&current, &request_id)?;
+        if !current_entries.is_empty() { return Ok(current_entries); }
+        let archive = match fs::read_dir(logs.join("archive")) {
+            Ok(archive) => archive,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(error) => return Err(error),
+        };
+        let mut directories = archive.filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        directories.sort_unstable_by(|a,b| b.cmp(a));
+        for directory in directories {
+            let entries = find_api_activity(&directory.join("https-out.log"), &request_id)?;
+            if !entries.is_empty() { return Ok(entries); }
+        }
+        return Ok(vec![]);
+    }
+
+    let mut file = match fs::File::open(current) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error),
+    };
+    let offset = file.metadata()?.len().saturating_sub(131072);
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.take(131072).read_to_end(&mut bytes)?;
+    let mut result = String::from_utf8_lossy(&bytes).lines().filter_map(api_activity_entry)
+        // Routine polling is available by request ID and stays out of the default list.
+        .filter(|entry| entry["method"].is_null() || entry["method"] == "POST"
+            || entry["errorCode"].is_string() || entry["state"] == "aborted")
+        .collect::<Vec<_>>();
+    if result.len() > 50 { result.drain(..result.len()-50); }
+    Ok(result)
+}
+
+#[tauri::command]
+async fn api_activity(server_root: String, request_id: Option<String>) -> Result<Vec<Value>, String> {
+    if request_id.as_deref().is_some_and(|id| !is_diagnostic_uuid(id)) { return Ok(vec![]); }
+    tauri::async_runtime::spawn_blocking(move ||
+        read_api_activity(Path::new(&server_root), request_id.as_deref()).map_err(|e| e.to_string())
+    ).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn gpu_activity()->Result<Value,String>{
     tauri::async_runtime::spawn_blocking(||{
@@ -474,13 +800,78 @@ async fn gpu_activity()->Result<Value,String>{
     #[test] fn filters_gateway_log_and_excludes_unapproved_fields(){
         use std::{fs,path::Path,time::{SystemTime,UNIX_EPOCH}};
         let base=Path::new(env!("CARGO_MANIFEST_DIR")).join("target");let root=base.join(format!("activity-test-{}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir_all(root.join("logs")).unwrap();
-        let line=r#"NMS_API {"time":"2026-11-18T12:00:00.000Z","endpoint":"/v1/chat/completions","state":"finished","protocol":"HTTPS","status":200,"durationMs":1500,"content":"private-prompt","authorization":"secret"}"#;
+        let line=r#"NMS_API {"time":"2026-11-18T12:00:00.000Z","startedAt":"2026-11-18T11:59:58.500Z","endpoint":"/v1/chat/completions","state":"finished","protocol":"HTTPS","status":500,"upstreamStatus":500,"durationMs":1500,"requestId":"36cb15f4-4612-44e4-b1ed-0c1eaa9b814f","correlationId":"invalid-private-id","errorOrigin":"upstream","errorCode":"upstream_response_parse_error","roles":["assistant","private-prompt","tool"],"toolCalls":1,"toolResults":1,"content":"private-prompt","authorization":"secret"}"#;
         fs::write(root.join("logs/https-out.log"),format!("{line}\nNMS_API {{\"state\":\"bad\"}}\n")).unwrap();
-        let events=super::api_activity(root.to_string_lossy().into_owned()).unwrap();assert_eq!(events.len(),1);let text=events[0].to_string();assert!(!text.contains("private-prompt")&&!text.contains("secret"));assert_eq!(events[0]["durationMs"],1500);
+        let events=super::read_api_activity(&root,None).unwrap();assert_eq!(events.len(),1);let text=events[0].to_string();assert!(!text.contains("private-prompt")&&!text.contains("secret"));assert_eq!(events[0]["durationMs"],1500);
+        assert_eq!(events[0]["upstreamStatus"],500);
+        assert_eq!(events[0]["errorCode"],"upstream_response_parse_error");
+        assert_eq!(events[0]["roles"],serde_json::json!(["assistant","tool"]));
+        assert!(events[0]["correlationId"].is_null());
+        assert!(events[0]["requestId"].is_string());
         fs::remove_file(root.join("logs/https-out.log")).unwrap();fs::remove_dir(root.join("logs")).unwrap();fs::remove_dir(root).unwrap();
     }
+    #[test]
+    fn finds_current_and_archived_requests_by_id_with_their_own_stream_outcomes() {
+        use std::{fs, path::Path};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target")
+            .join(format!("activity-search-{}", getrandom::u64().unwrap()));
+        let current = root.join("logs/https-out.log");
+        let archive = root.join("logs/archive/20261201-115627-000-fixture");
+        fs::create_dir_all(&archive).unwrap();
+        let http_500 = "6a27beb1-57a6-48e4-b526-de63b4603d1a";
+        let stream_failed = "8d295b9b-0f65-4150-88ef-27b47e7fa247";
+        let ok = "34ed53bf-c0f3-4848-bdae-5258fafb5440";
+        let related = "2e075590-758f-476a-bdd0-61a7ba6efc58";
+        let correlation = "86cdec91-7f6d-4c7a-b291-94ebbe2a7923";
+        let line = |id, status, code, outcome| format!("NMS_API {}\n", serde_json::json!({
+            "time":"2026-12-01T10:56:24.393Z", "endpoint":"/v1/chat/completions",
+            "method":"POST", "state":"finished", "protocol":"HTTPS", "status":status, "durationMs":349,
+            "requestId":id, "correlationId":correlation, "errorCode":code, "streamOutcome":outcome,
+            "private":"secret-content",
+        }));
+        let poll = format!("NMS_API {}\n", serde_json::json!({
+            "time":"2026-12-01T10:57:24.393Z", "endpoint":"/health", "method":"GET",
+            "state":"finished", "protocol":"HTTPS", "status":200, "durationMs":5,
+        }));
+        fs::write(&current, format!("{}{}{}{}", line(ok,200,None,Some("completed")), poll.repeat(1000),
+            line(related,200,None,Some("completed")), line(stream_failed,200,Some("upstream_response_parse_error"),Some("failed")))).unwrap();
+        fs::write(archive.join("https-out.log"), line(http_500,500,Some("upstream_response_parse_error"),None)).unwrap();
+        let latest = super::read_api_activity(&root,None).unwrap();
+        assert_eq!(latest.len(),2);
+        for (id,status,outcome) in [(ok,200,Some("completed")), (related,200,Some("completed")),
+                                   (stream_failed,200,Some("failed")), (http_500,500,None)] {
+            let entries = super::read_api_activity(&root,Some(&id.to_uppercase())).unwrap();
+            assert_eq!(entries.len(),1);
+            let entry = &entries[0];
+            assert_eq!(entry["requestId"],id);
+            assert_eq!(entry["correlationId"],correlation);
+            assert_eq!(entry["status"],status);
+            assert_eq!(entry["streamOutcome"].as_str(),outcome);
+            assert!(entry.get("private").is_none());
+        }
+        assert!(super::read_api_activity(&root,Some("e1ddc2b9-7c51-4819-95b5-a8a32e14ef68")).unwrap().is_empty());
+        fs::remove_file(current).unwrap();
+        fs::remove_file(archive.join("https-out.log")).unwrap();
+        fs::remove_dir(&archive).unwrap();
+        fs::remove_dir(root.join("logs/archive")).unwrap();
+        fs::remove_dir(root.join("logs")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    #[ignore="reads an explicitly selected isolated gateway acceptance log"]
+    fn finds_catalog_acceptance_stream_by_returned_request_id() {
+        let root = std::env::var("NMS_CATALOG_ACCEPTANCE_ROOT").unwrap();
+        let id = std::env::var("NMS_CATALOG_ACCEPTANCE_REQUEST").unwrap();
+        assert!(super::is_diagnostic_uuid(&id));
+        let result = super::read_api_activity(std::path::Path::new(&root), Some(&id)).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0]["requestId"], id);
+        assert_eq!(result[0]["status"], 200);
+        assert_eq!(result[0]["streamOutcome"], "completed");
+        assert!(result[0]["model"].is_string());
+    }
     #[test] #[ignore="queries the local NVIDIA GPU"] fn live_gpu_activity_is_available(){tauri::async_runtime::block_on(async{let v=super::gpu_activity().await.unwrap();assert!(v["gpuPercent"].as_u64().unwrap()<=100);assert!(v["vramTotalMiB"].as_u64().unwrap()>0)})}
-    #[test] #[ignore="reads the local gateway activity log"] fn live_api_activity_is_parsed(){let events=super::api_activity(r"D:\AI\Server".into()).unwrap();assert!(events.iter().any(|e|e["state"]=="finished"&&e["protocol"]=="HTTPS"&&e["status"]==200));}
+    #[test] #[ignore="reads the local gateway activity log"] fn live_api_activity_is_parsed(){let events=super::read_api_activity(std::path::Path::new(r"D:\AI\Server"),None).unwrap();assert!(events.iter().any(|e|e["state"]=="finished"&&e["protocol"]=="HTTPS"&&e["status"]==200));}
     #[test] #[ignore="reads the running server and its loaded model slot without changing it"] fn live_loaded_slot_reports_busy_state(){tauri::async_runtime::block_on(async{let s=super::server_snapshot(r"D:\AI\Server".into()).await.unwrap();let loaded=s["profiles"].as_array().unwrap().iter().find(|p|p["state"]=="loaded").expect("no loaded model");assert!(loaded["slotBusy"].is_boolean());})}
 }
 #[tauri::command]
@@ -489,7 +880,10 @@ async fn search_huggingface(query: String, task: Option<String>, author: Option<
     let sort=sort.as_deref().unwrap_or("downloads");
     if !["downloads","likes","lastModified","createdAt"].contains(&sort){return Err("Unbekannte Sortierung.".into());}
     let mut url=reqwest::Url::parse("https://huggingface.co/api/models").map_err(|e|e.to_string())?;
-    url.query_pairs_mut().append_pair("search",query.trim()).append_pair("filter","gguf").append_pair("limit","30").append_pair("full","true").append_pair("sort",sort).append_pair("direction","-1");
+    url.query_pairs_mut().append_pair("search",query.trim()).append_pair("filter","gguf").append_pair("limit","30").append_pair("sort",sort).append_pair("direction","-1");
+    for field in ["sha","downloads","likes","tags","pipeline_tag","cardData","gguf"] {
+        url.query_pairs_mut().append_pair("expand",field);
+    }
     if let Some(cursor)=cursor.as_deref().filter(|s|!s.is_empty()){if cursor.len()>4096{return Err("Ungültiger Suchcursor.".into())}url.query_pairs_mut().append_pair("cursor",cursor);}
     if let Some(author)=author.as_deref().map(str::trim).filter(|s|!s.is_empty()) {if author.len()>96 || !author.chars().all(|c|c.is_ascii_alphanumeric()||"-_.".contains(c)){return Err("Bitte einen gültigen Hugging-Face-Herausgeber eingeben.".into())}url.query_pairs_mut().append_pair("author",author);}
     if let Some(task)=task.as_deref().filter(|s|!s.is_empty()) {if !["text-generation","image-text-to-text","feature-extraction","sentence-similarity","automatic-speech-recognition","text-to-audio","text-to-image"].contains(&task){return Err("Unbekannter Modellfilter.".into())}url.query_pairs_mut().append_pair("pipeline_tag",task);}
@@ -497,7 +891,19 @@ async fn search_huggingface(query: String, task: Option<String>, author: Option<
     let r=c.get(url).header("User-Agent","Nemory-Model-Server/0.1").send().await.map_err(|e|format!("Hugging Face nicht erreichbar: {e}"))?;
     if !r.status().is_success(){return Err(format!("Hugging Face meldet HTTP {}",r.status()));}
     let next=r.headers().get(reqwest::header::LINK).and_then(|v|v.to_str().ok()).and_then(|links|links.split(',').find(|part|part.contains("rel=\"next\""))).and_then(|part|part.split('<').nth(1)).and_then(|part|part.split('>').next()).and_then(|link|reqwest::Url::parse(link).ok()).filter(|u|u.scheme()=="https"&&u.host_str()==Some("huggingface.co")&&u.path()=="/api/models").and_then(|u|u.query_pairs().find(|(k,_)|k=="cursor").map(|(_,v)|v.into_owned()));
-    let models:Value=r.json().await.map_err(|e|e.to_string())?;
+    let mut models:Vec<Value>=r.json().await.map_err(|e|e.to_string())?;
+    for model in &mut models {
+        if let Some(base) = hub::declared_base_model(model).map(str::to_owned) {
+            model["baseModelRepo"] = json!(base);
+        }
+        model["hubTemplate"] = hub::gguf_template_hints(model);
+        model["tags"] = json!(hub::model_tags(model));
+        if let Some(task) = hub::model_pipeline(model).map(str::to_owned) {model["pipeline_tag"]=json!(task); }
+        if let Some(fields)=model.as_object_mut() {
+            fields.remove("gguf");
+            fields.remove("cardData");
+        }
+    }
     Ok(json!({"models":models,"nextCursor":next}))
 }
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -514,12 +920,14 @@ pub fn run() {
         let config=window.clone();window.create=false;(config,id)
     });
     tauri::Builder::default()
+      .plugin(tauri_plugin_opener::init())
       .manage(app_updates::RestartApproval::default())
+      .manage(system_monitor::SystemMonitor::default())
       .setup(move|app|{if let Some((config,id))=&isolation{use tauri::Manager;let data=app.path().local_data_dir()?.join(&config.label).join("Nemory Model Server").join("Installations").join(id);let window=tauri::WebviewWindowBuilder::from_config(app.handle(),config)?.data_directory(data);
         #[cfg(feature = "local-update-test")]
         let window=if let Some(args)=localization::test_browser_args(){window.additional_browser_args(&args)}else{window};
         window.build()?;}tray::setup(app)}).on_window_event(tray::on_window_event)
-      .invoke_handler(tauri::generate_handler![folder_picker::select_folder,provisioning::setup_options,provisioning::setup_new_instance,provisioning::record_install_locations,runtime_updates::check_runtime_update,runtime_updates::install_runtime_update,runtime_updates::install_vulkan_runtime,gpu_runtime::get_gpu_configuration,gpu_runtime::set_gpu_configuration,app_updates::check_app_update,app_updates::install_app_update,app_updates::confirm_app_update_restart,certificate::certificate_fingerprint,certificate::export_certificate,keys::list_api_keys,keys::change_api_key,model_lifecycle::get_model_lifecycle,model_lifecycle::set_model_lifecycle,startup_model::get_startup_model,startup_model::set_startup_model,server_snapshot,server_action,model_action,access_action,network_diagnostics,server_activity,api_activity,gpu_activity,gpu_monitor::gpu_adapters_activity,search_huggingface,storage::model_storage,removal::prepare_model_removal,removal::remove_model,preferences::get_startup_preferences,preferences::set_startup_preferences,preferences::get_hf_token,preferences::save_hf_token,preferences::remove_hf_token,tray::set_tray_root,tray::set_tray_language,tray::take_tray_error,tray::take_tray_stop,tray::get_launch_context,network_control::get_network_settings,network_control::set_network_settings,network_control::renew_network_certificate,network_control::ensure_firewall_rules,gguf_metadata::model_metadata,hub::hub_details,hub::start_download,package::start_package_download,package::package_status,package::pause_package,package::dismiss_package,hub::download_status,hub::pause_download,hub::cancel_download,hub::discard_download,hub::pending_downloads,hub::reconcile_auto_models,hub::scan_model_files,bulk_planner::preview_bulk_models,bulk_planner::add_bulk_models,profiles::create_download_profile,profiles::create_local_profile,profiles::add_local_model,profiles::get_profile_settings,profiles::set_profile_settings])
+      .invoke_handler(tauri::generate_handler![folder_picker::select_folder,provisioning::setup_options,provisioning::setup_new_instance,provisioning::record_install_locations,runtime_updates::check_runtime_update,runtime_updates::install_runtime_update,runtime_updates::install_vulkan_runtime,gpu_runtime::get_gpu_configuration,gpu_runtime::set_gpu_configuration,app_updates::check_app_update,app_updates::install_app_update,app_updates::confirm_app_update_restart,certificate::certificate_fingerprint,certificate::export_certificate,keys::list_api_keys,keys::change_api_key,model_lifecycle::get_model_lifecycle,model_lifecycle::set_model_lifecycle,startup_model::get_startup_model,startup_model::set_startup_model,server_snapshot,local_model_activity,server_action,model_action,access_action,network_diagnostics,server_activity,api_activity,copy_request_id,gpu_activity,gpu_monitor::gpu_adapters_activity,system_monitor::system_activity,search_huggingface,storage::model_storage,removal::prepare_model_removal,removal::remove_model,preferences::get_startup_preferences,preferences::set_startup_preferences,preferences::get_hf_token,preferences::save_hf_token,preferences::remove_hf_token,tray::set_tray_root,tray::set_tray_language,tray::take_tray_error,tray::take_tray_stop,tray::get_launch_context,network_control::get_network_settings,network_control::set_network_settings,network_control::renew_network_certificate,network_control::ensure_firewall_rules,gguf_metadata::model_metadata,hub::hub_details,hub::hub_capability_cards,hub::start_download,package::start_package_download,package::package_status,package::pause_package,package::dismiss_package,hub::download_status,hub::pause_download,hub::cancel_download,hub::discard_download,hub::pending_downloads,hub::reconcile_auto_models,hub::scan_model_files,bulk_planner::preview_bulk_models,bulk_planner::add_bulk_models,profiles::create_download_profile,profiles::create_local_profile,profiles::add_local_model,profiles::get_profile_settings,profile_presets::suggest_profile_presets,profiles::set_profile_settings,runtime_profile::get_profile_runtime_options,runtime_profile::get_ram_reserve,runtime_profile::set_ram_reserve,prompt_cache::prompt_cache_action])
       .run(context).expect("error while running tauri application");
 }
 #[cfg(test)]
@@ -557,6 +965,41 @@ mod integration_tests {
         assert!(found.windows(2).all(|pair|pair[0]["likes"].as_u64().unwrap_or(0)>=pair[1]["likes"].as_u64().unwrap_or(0)));
     });}
     #[test]
+    #[ignore="reads public model catalog metadata without downloading model files"]
+    fn public_catalog_parses_templates_across_model_families() {
+        tauri::async_runtime::block_on(async {
+            let cases = [
+                ("unsloth","Qwen3.8-27B-GGUF", &["vision","tools","reasoning"][..]),
+                ("unsloth","gemma-4-26B-A4B-it-GGUF", &["vision","tools","reasoning"][..]),
+                ("ggml-org","gpt-oss-20b-GGUF", &["tools","reasoning"][..]),
+                ("unsloth","Ministral-3-3B-Instruct-2512-GGUF", &["tools"][..]),
+                ("bartowski","Meta-Llama-3.1-8B-Instruct-GGUF", &["tools"][..]),
+                ("bartowski","DeepSeek-R1-Distill-Qwen-7B-GGUF", &["reasoning"][..]),
+                ("HuggingFaceTB","SmolLM2-360M-Instruct-GGUF", &[][..]),
+            ];
+            for (author,repo,capabilities) in cases {
+                let id=format!("{author}/{repo}");
+                let result=super::search_huggingface(repo.into(),None,Some(author.into()),None,None).await.unwrap();
+                let model=result["models"].as_array().unwrap().iter().find(|item|item["id"]==id).unwrap_or_else(||panic!("{id} missing"));
+                assert!(model.get("gguf").is_none(),"raw templates should not be sent to the frontend");
+                for key in capabilities { assert_eq!(model["hubTemplate"][key],true,"{id} {key}"); }
+                if capabilities.is_empty() { assert_eq!(model["hubTemplate"],json!({}),"{id}"); }
+                println!("{id}: {}",model["hubTemplate"]);
+            }
+            let tts=super::search_huggingface("OuteTTS-0.2-500M-GGUF".into(),None,Some("OuteAI".into()),None,None).await.unwrap();
+            assert!(tts["models"].as_array().unwrap().iter().any(|entry|entry["pipeline_tag"]=="text-to-speech"));
+            let details=hub::hub_details("OuteAI/OuteTTS-0.2-500M-GGUF".into(),None).await.unwrap();
+            assert_eq!(details["pipeline"],"text-to-speech");
+        });
+    }
+
+    #[test]
+    fn confirmed_modalities_do_not_turn_missing_values_into_negative_claims() {
+        let model=json!({"capabilities":{"toolCalls":false},"modalities":{"input":["text","image"],"output":["audio"]}});
+        assert_eq!(confirmed_profile_capabilities(&model),json!({"vision":true,"audioOutput":true,"toolCalls":false}));
+    }
+
+    #[test]
     fn live_catalog_can_load_the_next_page(){tauri::async_runtime::block_on(async{
         let first=super::search_huggingface("qwen".into(),None,None,Some("downloads".into()),None).await.unwrap();
         let cursor=first["nextCursor"].as_str().expect("first page should have a next cursor");
@@ -570,6 +1013,44 @@ mod integration_tests {
     struct TempDir(std::path::PathBuf);
     impl Drop for TempDir {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     fn test_network(root:&Path){let sockets:Vec<_>=(0..3).map(|_|std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect();let p:Vec<_>=sockets.iter().map(|s|s.local_addr().unwrap().port()).collect();fs::write(root.join("config/api-network.json"),json!({"localEnabled":true,"lanEnabled":false,"lanAddress":"192.168.1.1","httpPort":p[0],"httpsPort":p[1],"internalPort":p[2]}).to_string()).unwrap();}
+    #[test]
+    fn stopped_server_lists_edits_and_removes_only_missing_test_profiles() {
+        let root=std::env::temp_dir().join(format!("nms-offline-{}",getrandom::u64().unwrap()));
+        fs::create_dir_all(root.join("config")).unwrap();
+        let _cleanup=TempDir(root.clone());
+        test_network(&root);
+        fs::write(root.join("launcher.ps1"),"throw 'must not start or stop this server'").unwrap();
+        let existing=root.join("present.gguf");
+        fs::write(&existing,b"GGUF").unwrap();
+        let missing=root.join("missing.gguf");
+        let text=format!("version = 1\n[present]\nmodel = {}\nctx-size = 8192\nn-gpu-layers = 99\n[missing]\nmodel = {}\nctx-size = 4096\nn-gpu-layers = 99\n",existing.display(),missing.display());
+        let file=root.join("config/models.ini");
+        fs::write(&file,&text).unwrap();
+        let root_path=root.to_string_lossy().into_owned();
+        tauri::async_runtime::block_on(async {
+            let before=server_snapshot(root_path.clone()).await.unwrap();
+            assert_eq!(before["apiAvailable"],false);
+            assert_eq!(before["routerAvailable"],false);
+            assert_eq!(before["profiles"][0]["id"],"present");
+            assert_eq!(before["profiles"][0]["size"],4);
+            assert_eq!(before["profiles"][0]["state"],"unloaded");
+            assert_eq!(before["profiles"][0]["configuredContext"],8192);
+            assert_eq!(before["profiles"][1]["fileMissing"],true);
+            let original=profiles::get_profile_settings(root_path.clone(),"present".into()).unwrap();
+            let mut changed=serde_json::to_value(&original).unwrap();
+            changed["context"]=json!(16384);
+            profiles::set_profile_settings(root_path.clone(),"present".into(),root_path.clone(),original,serde_json::from_value(changed).unwrap()).await.unwrap();
+            let plan=removal::prepare_model_removal(root_path.clone(),root_path.clone(),"missing".into()).unwrap();
+            removal::remove_model(root_path.clone(),root_path.clone(),"missing".into(),plan).await.unwrap();
+            let after=server_snapshot(root_path.clone()).await.unwrap();
+            assert_eq!(after["profiles"].as_array().unwrap().len(),1);
+            assert_eq!(after["profiles"][0]["configuredContext"],16384);
+            assert_eq!(after["apiAvailable"],false);
+            assert_eq!(fs::read(&existing).unwrap(),b"GGUF");
+            assert!(fs::read_dir(root.join("config")).unwrap().filter_map(Result::ok)
+                .any(|entry|entry.file_name().to_string_lossy().starts_with("models.ini.nms-backup-")&&fs::read_to_string(entry.path()).unwrap()==text));
+        });
+    }
     #[test]
     fn secret_lifecycle_keeps_existing_secret_and_supports_rotation() {
         let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("access-test-{}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
@@ -784,7 +1265,7 @@ pub fn self_installer_entry() {
         if args.get(1).is_some_and(|a|a=="--nms-local-test-install"){
             let target=PathBuf::from(args.get(2).ok_or("Testordner fehlt.")?);
             let mut bundle=self_install_embedded::LockedBundle::open(&executable)?;
-            self_install_machine::install_locked(&mut bundle,&target,app_updates::build_version(),None)?;
+            self_install_machine::install_locked(&mut bundle,&target,app_updates::build_version(),None, |_| {})?;
             return Ok(());
         }
         if args.get(1).is_some_and(|a|a=="--nms-update"||a=="--nms-update-apply"||a=="--nms-update-recover"){return update_worker::entry(&executable,&args)}
@@ -810,7 +1291,7 @@ pub fn self_installer_entry() {
         }
         // This digest pins the verified Microsoft offline runtime in this build.
         const WEBVIEW_SHA256: [u8;32] = [0xd3,0xcb,0xe8,0xfe,0xdb,0x10,0x42,0x82,0xd7,0x45,0xff,0xf1,0x06,0x99,0x3e,0xfe,0xad,0x51,0xae,0x94,0xf5,0x59,0x5a,0x4e,0x75,0x80,0x44,0x46,0xa9,0x74,0xf9,0xc3];
-        let mut locked=self_install_embedded::LockedBundle::open(&executable)?;
+        let mut locked=self_install_embedded::LockedBundle::open_for_setup(&executable)?;
         self_install_prerequisites::ensure_locked_offline_webview2(&mut locked,&self_install_machine::program_data()?,&WEBVIEW_SHA256)?;
         let package=std::sync::Arc::new(std::sync::Mutex::new(locked));
         self_installer_wizard::run(executable,None,Some(package));

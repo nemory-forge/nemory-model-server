@@ -48,7 +48,8 @@ function Get-Status {
  $gateway=Get-OwnedHttps
  if (-not $p -and -not ($gateway -and $gateway.CommandLine -like '*--gpu-supervisor*')) { return 'GESTOPPT oder FEHLER - siehe Logs' }
  try {
-  $r=Invoke-RestMethod -Uri "$uri/models" -Headers (Get-ApiHeaders) -TimeoutSec 2
+  $modelsPath=if ($p) { '/models' } else { '/v1/models' }
+  $r=Invoke-RestMethod -Uri "$uri$modelsPath" -Headers (Get-ApiHeaders) -TimeoutSec 2
   $entry=@($r.data | Where-Object {$_.status.value -eq 'loaded'}) | Select-Object -First 1
   if ($entry) { return "BEREIT - $($entry.id)" }
   $entry=@($r.data | Where-Object {$_.status.value -eq 'loading'}) | Select-Object -First 1

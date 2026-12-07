@@ -13,27 +13,82 @@ Chat, streaming, tool calls, reasoning, and structured output depend on the sele
 ## Getting started
 
 1. Install the Windows x64 app and select separate folders for server data and models in the first-run wizard.
-2. In **Settings → Runtimes & updates**, download the matching NVIDIA (CUDA) or AMD Radeon (Vulkan) runtime. Use **Graphics devices for the model server** to select one device or two. In two-device mode, each model profile uses its assigned GPU and clients use the same API address.
+2. In **Settings → Runtimes & updates**, download CUDA or Vulkan as appropriate. Under **Graphics devices for the model server**, configure up to five GPUs. In **Overview**, select one GPU, run one model per GPU, or split one model across GPUs supported by a common runtime. All modes use the same client API address.
 3. Under **My models**, add a local GGUF file or download one from the catalog. Start the server and select its profile.
 4. Copy the base URL ending in `/v1` from **API & access** into the client. For HTTPS, import the exported public certificate into that client. If API keys are enabled, configure a bearer key in the client.
 
 The app and installer support English and German. The app includes the manual, also available in [English](app/ANLEITUNG.en.html) and [German](app/ANLEITUNG.html).
 
+## Connecting Nemory
+
+Discover LAN endpoints via `_nemory-nms._tcp.local.`, then request `GET /v1/server` and `GET /v1/models` on the selected HTTP or HTTPS origin. Use the configured certificate trust and bearer key as applicable. Server information includes GPU assignments and `capabilities.schemaVersion`. In schema version 1, `capabilities.promptCache` advertises the `X-NMS-Cache-Session` header with chat scope when supported. Each entry in `/v1/models` can include `nmsPromptCacheEnabled` to indicate whether disk saving is configured for that profile. Missing fields on an older server mean the feature is unreported.
+
+For each saved chat, generate a random UUID and send that same header value with every chat request. Generate a fresh value for a new chat. Keep sending the conversation history as usual. NMS can reuse a compatible saved prompt prefix when the model is loaded again.
+
+## Model profile metadata
+
+`GET /v1/models` lists profile IDs and their load states. The catalog reads the effective profile preset, the bounded GGUF header, and any matching download manifest. `limits.contextTokens` is the configured context. `limits.maxOutputTokens` is a separate configured output limit. The saved source revision and GGUF quantization are optional.
+
+Confirmed profile capabilities can be recorded in `config/model-api-metadata.json`. A record applies to one effective profile, its local model files and template, and one llama.cpp build/backend. Catalog requests use that record while the model is unloaded. Unknown capabilities are omitted.
+
+The file is local to the server installation. With a profile independently verified, use the bundled Node runtime from that server directory to obtain its fingerprint. Replace the ID, backend build, and GPU backend with the verified values.
+
+```powershell
+.\runtime\node.exe .\profile-metadata.cjs --fingerprint .\config\models-gpu-1.ini verified-profile b12894 cuda
+```
+
+Record only values you have verified. This example represents a profile that accepts a Boolean reasoning switch and enables it by default.
+
+```json
+{
+  "schemaVersion": 1,
+  "profiles": {
+    "verified-profile": {
+      "fingerprint": "<64-character fingerprint returned above>",
+      "type": "llm",
+      "modalities": { "input": ["text"], "output": ["text"] },
+      "capabilities": {
+        "streaming": true,
+        "reasoning": {
+          "parameter": "chat_template_kwargs.enable_thinking",
+          "options": [false, true],
+          "default": true
+        }
+      }
+    }
+  }
+}
+```
+
+Use the profile ID in lowercase as the key. `reasoning_effort` takes the confirmed string options and their default. Use `reasoning: false` only when lack of support has been verified. Reverify a changed profile before issuing a new fingerprint.
+
+See the [profile and context API](docs/PROFILE-CONTEXT-API.md) for context limits, delegated profile editing, load overrides, memory preflight, and prompt cache controls.
+
+## Request diagnostics
+
+Each HTTP response has a server-generated UUID in `X-Request-ID`. Send an optional UUID in `X-Correlation-ID` to link related requests in Activity. Use a separate value for `X-NMS-Cache-Session`. The app can search active and archived logs by full request ID.
+
+`GET /v1/server` reports the running NMS gateway's SemVer as `version` and the associated Windows app build as `appVersion` when available. `software` and `build` identify the llama.cpp backend. Use `capabilities.apiDiagnostics.requestIdHeader`, `correlationIdHeader`, and `errorRequestIdPath` to discover the diagnostic contract. Older servers may omit these values.
+
+A JSON error contains the stable `error.code` and the same UUID in `error.request_id`. If an SSE response has already started, a backend error is sent as `event: error` with that JSON error in its `data` field, when the connection is still open. A failed stream omits the successful `[DONE]` marker. The desktop activity details show the HTTP status separately from the stream outcome.
+
 ## GPU and memory
 
-In two-device mode, each GPU can run its own model profile. The API routes requests by model ID. Loading checks use the shared system RAM available at that moment, including memory used by an integrated AMD GPU, and keep a 1.5 GiB reserve for Windows. VRAM headroom applies when llama.cpp chooses the GPU offload automatically. The optional `mmap` setting reads weights from their existing GGUF file. The context and compute buffers still need RAM or VRAM.
+The API routes requests by model ID. Loading checks include the RAM used by integrated GPUs and leave the configured reserve for Windows. Hardware recommendations use the selected devices and model profile. The optional `mmap` setting reads weights from their existing GGUF file. The context and compute buffers still need RAM or VRAM.
 
 The tested hardware combination is one NVIDIA card and an AMD integrated GPU. Testing on pairs of dedicated cards is welcome. See the [hardware checks](CONTRIBUTING.md#gpu-testing--gpu-tests).
 
-## Version 0.1.19
+## Releases
 
-See the release notes in [English](docs/releases/notes-0.1.19.en.txt) and [German](docs/releases/notes-0.1.19.de.txt).
+See the [release notes](docs/releases/) in English and German.
 
 ## Development
 
 The UI uses React, TypeScript, and Vite. Tauri 2 and Rust handle the Windows desktop integration. A Node.js gateway serves the local and LAN API and forwards requests to llama.cpp. The standalone Rust helper announces LAN endpoints via mDNS.
 
 See [Windows development and packaging](docs/BUILD.md) for prerequisites, tests, and how to build the installer.
+
+See the [API paths and model fields](docs/API.md) for the network interface.
 
 ## Contributing
 

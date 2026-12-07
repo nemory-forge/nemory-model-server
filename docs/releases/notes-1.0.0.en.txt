@@ -1,0 +1,3 @@
+- Nemory can discover the running model server version and its diagnostic capabilities through the API.
+- Every API response includes a request ID. Copy it in Activity and use it to find a request in current or archived logs.
+- Stream failures are recorded separately from HTTP 200. The API reports a redacted error code and the matching request ID.

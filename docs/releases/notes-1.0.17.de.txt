@@ -1,0 +1,2 @@
+Reasoning-Filter und Badge sind im Modellkatalog wieder verfügbar. Sie kennzeichnen veröffentlichte Angaben von Hugging Face oder zum Basismodell.
+Statusabfragen unterbrechen die Reasoning-Prüfung nicht mehr. Bestätigte Profile ohne Reasoning sind nach dem Laden sofort nutzbar. Neue Prüfungen verwenden kürzere Testausgaben.

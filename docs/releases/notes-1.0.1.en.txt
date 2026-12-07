@@ -1,0 +1,3 @@
+- Nemory can discover context choices, related model profiles and the active context size.
+- Authorized API keys can save a custom context or use it for a single model load over HTTPS.
+- The model catalog reports more profile metadata and verified capabilities. Configured values are shown separately from the active context.

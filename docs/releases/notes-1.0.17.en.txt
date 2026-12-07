@@ -1,0 +1,2 @@
+The Reasoning filter and badge are back in the model catalog. They identify published information from Hugging Face or the base model.
+Status polling no longer interrupts reasoning verification. Profiles with confirmed lack of reasoning are ready as soon as they load. New verification runs use shorter test outputs.
