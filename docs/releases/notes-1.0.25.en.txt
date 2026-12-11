@@ -1,0 +1,3 @@
+The model catalog and local import share the same validation for numbered GGUF model shards.
+ISTA-DASLab Qwen4 35B GSQ-RCO packages are assembled with the shared n-gram file and verified with SHA-256.
+Local import lets you choose the matching n-gram file. Original files are preserved.

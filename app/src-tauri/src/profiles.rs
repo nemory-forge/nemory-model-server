@@ -1,5 +1,5 @@
 use crate::{hub,server_snapshot,OperationGuard};
-use std::{fs,path::Path,time::Duration};
+use std::{fs,path::{Path,PathBuf},time::Duration};
 #[cfg(test)]
 use std::time::{SystemTime,UNIX_EPOCH};
 use serde::{Deserialize,Serialize};
@@ -323,12 +323,18 @@ pub(crate) fn appended(original:&str,id:&str,context:u32,file:&str,projector:Opt
 }
 pub(crate) fn validate_gguf(file:&str)->Result<(),String>{use std::io::Read;let mut magic=[0u8;4];fs::File::open(file).and_then(|mut f|f.read_exact(&mut magic)).map_err(|_|"GGUF-Datei nicht lesbar.")?;if &magic!=b"GGUF"{return Err("Zusatzdatei ist keine unterstützte GGUF-Datei.".into())}Ok(())}
 pub(crate) fn validate_shards(file:&str)->Result<(),String>{
+ if crate::model_package_recipe::model(file).is_some() {
+     return crate::model_package_recipe::check(Path::new(file));
+ }
  let path=Path::new(file);let name=path.file_name().and_then(|n|n.to_str()).ok_or("Ungültiger Dateiname.")?;
- let (left,right)=match name.rsplit_once("-of-"){Some(v)=>v,None=>return Ok(())};let count_str=right.strip_suffix(".gguf").or_else(||right.strip_suffix(".GGUF")).ok_or("Ungültiger Name der Teildatei.")?;
- let (prefix,index)=left.rsplit_once('-').ok_or("Ungültiger Name der Teildatei.")?;if index.len()!=5||count_str.len()!=5{return Err("Ungültiger Name der Teildatei.".into())}
- let index:u32=index.parse().map_err(|_|"Ungültige Teilnummer.")?;let count:u32=count_str.parse().map_err(|_|"Ungültige Teilanzahl.")?;
- if index!=1||count<2||count>256{return Err("Bitte den ersten Teil eines vollständigen Modells auswählen.".into())}
- let parent=path.parent().ok_or("Modellordner fehlt.")?;let ext=if right.ends_with(".GGUF"){".GGUF"}else{".gguf"};for n in 1..=count{let shard=parent.join(format!("{prefix}-{n:05}-of-{count:05}{ext}"));if !shard.is_file(){return Err(format!("Modell ist unvollständig: Teil {n} von {count} fehlt."))}validate_gguf(shard.to_str().ok_or("Dateiname nicht lesbar.")?)?;}Ok(())
+ let Some(parts) = crate::model_package_recipe::split_parts(name)? else {return Ok(())};
+ let parent = path.parent().ok_or("Modellordner fehlt.")?;
+ for part in parts {
+     let file = parent.join(&part);
+     if !file.is_file() {return Err(format!("Modell ist unvollständig: {part} fehlt."))}
+     validate_gguf(file.to_str().ok_or("Dateiname nicht lesbar.")?)?;
+ }
+ Ok(())
 }
 #[derive(Debug,PartialEq)]
 pub(crate) enum AutoOutcome {Auxiliary,AwaitingParts,Ready(String)}
@@ -339,7 +345,7 @@ pub(crate) fn requires_external_weights(path: &str) -> bool {
 
 pub(crate) fn external_weight_file(path: &str) -> bool {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
-    !requires_external_weights(&name) && name.split(['-', '_', '.']).any(|part| matches!(part,"ple"|"engram"))
+    !requires_external_weights(&name) && name.split(['-', '_', '.']).any(|part| matches!(part,"ple"|"engram"|"ngram"))
 }
 
 pub(crate) fn external_gguf_file(path: &str) -> bool {
@@ -381,12 +387,19 @@ pub(crate) fn profile_base(file: &str) -> String {
     }
 }
 pub(crate) async fn auto_register(server_root:String,model_root:String,file:String,projector:Option<String>)->Result<AutoOutcome,String>{
- auto_register_package(server_root,model_root,file,projector,None).await
+ auto_register_package(server_root,model_root,file,projector,None,None).await
 }
-pub(crate) async fn auto_register_package(server_root:String,model_root:String,file:String,projector:Option<String>,shards:Option<String>)->Result<AutoOutcome,String>{
+pub(crate) async fn auto_register_package(server_root:String,model_root:String,file:String,projector:Option<String>,shards:Option<String>,table:Option<String>)->Result<AutoOutcome,String>{
  let Some(candidate)=auto_candidate(&file)? else{return Ok(AutoOutcome::Auxiliary)};
  if !Path::new(&candidate).is_file(){return Ok(AutoOutcome::AwaitingParts)}
- if let Err(e)=validate_shards(&candidate){if e.contains("unvollständig") {return Ok(AutoOutcome::AwaitingParts)}return Err(e)}
+ if table.is_none() {
+     if let Err(e)=validate_shards(&candidate){
+         if e.contains("unvollständig") && crate::model_package_recipe::model(&candidate).is_none() {
+             return Ok(AutoOutcome::AwaitingParts)
+         }
+         return Err(e)
+     }
+ }
  let candidate=dunce::canonicalize(&candidate).map_err(|_|"Modelldatei nicht lesbar.")?.to_string_lossy().into_owned();
  let snapshot=server_snapshot(server_root.clone()).await?;let entries=snapshot["profiles"].as_array().ok_or("Serverprofil-Liste nicht verfügbar.")?;
  for p in entries {if let Some(path)=p["path"].as_str(){if let Ok(resolved)=dunce::canonicalize(path){if resolved.to_string_lossy().eq_ignore_ascii_case(&candidate){
@@ -408,12 +421,12 @@ pub(crate) async fn auto_register_package(server_root:String,model_root:String,f
  }}}}
  let base=profile_base(&candidate);let mut id=base.clone();let mut suffix=2;
  while entries.iter().any(|p|p["id"].as_str().is_some_and(|v|v.eq_ignore_ascii_case(&id))){id=format!("{base}-{suffix}");suffix+=1;if suffix>999{return Err("Keine freie Modell-ID gefunden.".into())}}
- create_local_package(server_root,id.clone(),8192,model_root,candidate,projector,shards).await?;Ok(AutoOutcome::Ready(id))
+ create_local_package(server_root,id.clone(),8192,model_root,candidate,projector,shards,table).await?;Ok(AutoOutcome::Ready(id))
 }
 #[tauri::command]
-pub async fn add_local_model(server_root:String,model_root:String,model_file:String,projector:Option<String>)->Result<String,String>{
+pub async fn add_local_model(server_root:String,model_root:String,model_file:String,projector:Option<String>,ngram_file:Option<String>)->Result<String,String>{
  hub::check_manual_chat(Path::new(&model_file))?;
- match auto_register(server_root,model_root,model_file,projector).await? {
+ match auto_register_package(server_root,model_root,model_file,projector,None,ngram_file).await? {
   AutoOutcome::Auxiliary=>Err("Diese Datei ist eine Zusatzdatei und kein eigenständiges Modell.".into()),
   AutoOutcome::AwaitingParts=>Err("Das mehrteilige Modell ist noch unvollständig.".into()),
   AutoOutcome::Ready(id)=>Ok(format!("Modell hinzugefügt. API-Modell-ID: {id}")),
@@ -421,13 +434,13 @@ pub async fn add_local_model(server_root:String,model_root:String,model_file:Str
 }
 #[tauri::command]
 pub async fn create_download_profile(server_root:String,id:String,context:u32)->Result<String,String>{
- let model=hub::completed_file()?;create_profile(server_root,id,context,model,None,None).await
+ let model=hub::completed_file()?;create_profile(server_root,id,context,model,None,None,None).await
 }
 #[tauri::command]
 pub async fn create_local_profile(server_root:String,id:String,context:u32,model_root:String,model_file:String,projector:Option<String>)->Result<String,String>{
- create_local_package(server_root,id,context,model_root,model_file,projector,None).await
+ create_local_package(server_root,id,context,model_root,model_file,projector,None,None).await
 }
-async fn create_local_package(server_root:String,id:String,context:u32,model_root:String,model_file:String,projector:Option<String>,shards:Option<String>)->Result<String,String>{
+async fn create_local_package(server_root:String,id:String,context:u32,model_root:String,model_file:String,projector:Option<String>,shards:Option<String>,table:Option<String>)->Result<String,String>{
  let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;let file=dunce::canonicalize(&model_file).map_err(|_|"Modelldatei nicht lesbar.")?;
  if !file.starts_with(&root)||!file.is_file(){return Err("Die Modelldatei liegt nicht im gewählten Modellordner.".into())}
  hub::check_manual_chat(&file)?;
@@ -437,7 +450,15 @@ async fn create_local_package(server_root:String,id:String,context:u32,model_roo
      crate::runtime_profile::validate(&tuning,None)?;
      crate::runtime_profile::validate_files(&model_root,&tuning,&Default::default())?;
  }
- create_profile(server_root,id,context,file.to_string_lossy().into_owned(),projector,shards).await
+ let table = table.map(|table| {
+     let candidate = dunce::canonicalize(table).map_err(|_| "n-Gram-Datei nicht lesbar.")?;
+     if !candidate.starts_with(&root) || !candidate.is_file()
+         || crate::model_package_recipe::model(&file.to_string_lossy()).is_none() {
+         return Err("Wähle eine passende n-Gram-Datei innerhalb des Modellordners.");
+     }
+     Ok(candidate)
+ }).transpose()?;
+ create_profile(server_root,id,context,file.to_string_lossy().into_owned(),projector,shards,table).await
 }
 pub(crate) async fn ensure_idle(root:&str)->Result<(),String>{
  crate::ownership::require_router(root).await?;
@@ -457,13 +478,18 @@ pub(crate) async fn ensure_idle(root:&str)->Result<(),String>{
  }
  Err("Der Server bearbeitet noch Anfragen oder lädt ein Modell. Bitte später erneut versuchen.".into())
 }
-async fn create_profile(server_root:String,id:String,context:u32,model:String,projector:Option<String>,shards:Option<String>)->Result<String,String>{
+async fn create_profile(server_root:String,id:String,context:u32,model:String,projector:Option<String>,shards:Option<String>,table:Option<PathBuf>)->Result<String,String>{
  let _guard=OperationGuard::acquire()?;
  if !Path::new(&model).is_file(){return Err("Die Modelldatei wurde nicht gefunden.".into())}
- validate_shards(&model)?;
+ if table.is_none() { validate_shards(&model)?; }
  hub::check_manual_chat(Path::new(&model))?;
  if let Some(ref path)=projector {validate_gguf(path)?;}
  validate_gguf(&model).map_err(|_|"Die Modelldatei ist keine lesbare GGUF-Datei.")?;
+ if crate::model_package_recipe::model(&model).is_some() {
+     let path = PathBuf::from(&model);
+     tauri::async_runtime::spawn_blocking(move || crate::model_package_recipe::prepare(&path, table.as_deref()))
+         .await.map_err(|_| "Paketprüfung konnte nicht abgeschlossen werden.")??;
+ }
 
  let root=Path::new(&server_root);
  let file=root.join("config/models.ini");
@@ -642,4 +668,35 @@ for($i=0;$i -lt 120;$i++){try {$r=Invoke-WebRequest -Uri 'http://127.0.0.1:12763
    let second=send(json!({"model":id,"messages":messages,"reasoning_effort":"low","max_tokens":128})).await.unwrap();assert!(second.status().is_success());let b:serde_json::Value=second.json().await.unwrap();assert!(b.pointer("/choices/0/message/reasoning_content").and_then(serde_json::Value::as_str).is_some_and(|s|!s.is_empty()),"reasoning low: {b}");
   }));drop(restore);assert_eq!(fs::read(path).unwrap(),old);if let Err(e)=result{std::panic::resume_unwind(e)}
  }
+}
+
+#[cfg(test)]
+mod local_recipe_tests {
+    #[test]
+    #[ignore = "requires an isolated stopped NMS test root and locally copied ISTA files"]
+    fn registers_manually_selected_table_without_catalog() {
+        let server = std::env::var("NMS_RECIPE_TEST_SERVER").unwrap();
+        let models = std::env::var("NMS_RECIPE_TEST_MODELS").unwrap();
+        let main = std::path::Path::new(&models)
+            .join("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf");
+        let table = std::path::Path::new(&models).join("download/table.gguf");
+        let main = main.to_string_lossy().into_owned();
+        let table = table.to_string_lossy().into_owned();
+
+        tauri::async_runtime::block_on(async {
+            let previous = super::server_snapshot(server.clone()).await.unwrap();
+            assert_ne!(previous["routerAvailable"], true);
+            let error = super::add_local_model(server.clone(), models.clone(), main.clone(), None, None)
+                .await.unwrap_err();
+            assert!(error.contains("unvollständig"), "{error}");
+            let message = super::add_local_model(server.clone(), models, main.clone(), None, Some(table))
+                .await.unwrap();
+            assert!(message.contains("API-Modell-ID"));
+            let current = super::server_snapshot(server).await.unwrap();
+            assert!(current["profiles"].as_array().unwrap().iter().any(|entry| {
+                entry["path"].as_str().and_then(|path| dunce::canonicalize(path).ok())
+                    == dunce::canonicalize(&main).ok()
+            }));
+        });
+    }
 }

@@ -815,7 +815,7 @@ mod tests {
                 "stream":true,"max_tokens":160,"ignore_eos":true,
             }));
             let add=|file:&str|crate::profiles::add_local_model(root_text.to_owned(),models.to_str().unwrap().to_owned(),
-                models.join(file).to_str().unwrap().to_owned(),None);
+                models.join(file).to_str().unwrap().to_owned(),None,None);
             let catalogue_url=format!("{base}/v1/models");
             let no_token=None;
             let catalogue=||crate::get_json(&client,&catalogue_url,&no_token);

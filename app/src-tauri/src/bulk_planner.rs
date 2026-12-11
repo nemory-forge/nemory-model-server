@@ -47,14 +47,16 @@ pub(crate) fn plan(original:&str, model_root:&Path)->Result<BulkPlan,String>{
   // Every resolved shard must remain within the selected directory; do not
   // follow a secondary shard that redirects elsewhere.
   let filename=path.file_name().and_then(|s|s.to_str()).ok_or("Ungültiger Modellname.")?;
-  if let Some((left,right))=filename.rsplit_once("-of-") {
-   let (prefix,_)=left.rsplit_once('-').ok_or("Ungültiger Modellname.")?;
-   let count=right.strip_suffix(".gguf").or_else(||right.strip_suffix(".GGUF")).and_then(|s|s.parse::<u32>().ok()).ok_or("Ungültige Teilanzahl.")?;
-   let ext=if right.ends_with(".GGUF"){".GGUF"}else{".gguf"};
-   let mut missing=false;let mut outside=false;
-   for n in 1..=count {match dunce::canonicalize(path.with_file_name(format!("{prefix}-{n:05}-of-{count:05}{ext}"))){Ok(p) if p.starts_with(&root)=>{},Ok(_)=>outside=true,Err(_)=>missing=true}}
-   if missing {skipped.push(reject("Modell ist unvollständig: Mindestens ein Teil fehlt.".into()));continue}
-   if outside {skipped.push(reject("Ein Modellteil liegt außerhalb des Modellordners.".into()));continue}
+  if crate::model_package_recipe::model(filename).is_none() {
+   let parts = match crate::model_package_recipe::split_parts(filename) {
+    Ok(parts) => parts,
+    Err(error) => {skipped.push(reject(error));continue}
+   };
+   if parts.iter().flatten().any(|part| {
+    dunce::canonicalize(path.with_file_name(part)).is_ok_and(|part| !part.starts_with(&root))
+   }) {
+    skipped.push(reject("Ein Modellteil liegt außerhalb des Modellordners.".into()));continue
+   }
   }
   if let Err(e)=profiles::validate_shards(&candidate).and_then(|_|profiles::validate_gguf(&candidate)).and_then(|_|crate::gguf_metadata::read_metadata(&path).map(|_|())).and_then(|_|hub::check_manual_chat(&path)){skipped.push(reject(e));continue}
   let base=profiles::profile_base(&candidate);let mut id=base.clone();let mut suffix=2;
@@ -110,7 +112,14 @@ pub(crate) async fn add_bulk_models(server_root:String,model_root:String,expecte
  let digest:String=Sha256::digest(&old).iter().map(|b|format!("{b:02x}")).collect();
  if digest!=expected.config_sha256{return Err("Profilkonfiguration wurde geändert. Bitte erneut prüfen.".into())}
  let mut updated=std::str::from_utf8(&old).map_err(|_|"Profilkonfiguration ist nicht UTF-8.")?.to_owned();
- for item in &current.plan.add {updated=profiles::appended(&updated,&item.id,8192,&item.path,None)?}
+ for item in &current.plan.add {
+     if crate::model_package_recipe::model(&item.path).is_some() {
+         let path = PathBuf::from(&item.path);
+         tauri::async_runtime::spawn_blocking(move || crate::model_package_recipe::prepare(&path, None))
+             .await.map_err(|_| "Paketprüfung konnte nicht abgeschlossen werden.")??;
+     }
+     updated=profiles::appended(&updated,&item.id,8192,&item.path,None)?;
+ }
  commit_config(&file,&old,updated.as_bytes())?;
  let count=current.plan.add.len();
  if !ownership.router{return Ok(format!("{count} Modelle hinzugefügt. Sie sind nach dem nächsten Serverstart verfügbar."))}

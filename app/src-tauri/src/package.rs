@@ -54,8 +54,12 @@ fn verified_entry<'a>(entries:&'a [Value],path:&str)->Result<&'a Value,String>{l
 fn package_files(entries:&[Value],model:&str,extra:Option<&str>,weights:&[String])->Result<Vec<String>,String>{
  hub::safe_path(model)?;if !model.to_ascii_lowercase().ends_with(".gguf")||auxiliary(model){return Err("Bitte ein eigenständiges Hauptmodell auswählen; diese Datei ist eine Zusatzdatei oder ihr Zweck ist unklar.".into())}
  let first=profiles::auto_candidate(model)?.ok_or("Die gewählte Datei ist kein eigenständiges Modell.")?;if first.replace('\\',"/")!=model{return Err("Bitte den ersten Teil der Modellvariante auswählen.".into())}
- let mut files=Vec::new();let name=model.rsplit('/').next().unwrap_or(model);
- if let Some((left,right))=name.rsplit_once("-of-") {let count_str=right.strip_suffix(".gguf").or_else(||right.strip_suffix(".GGUF")).ok_or("Ungültiger Dateiteil.")?;let (prefix,index)=left.rsplit_once('-').ok_or("Ungültiger Dateiteil.")?;let count:u32=count_str.parse().map_err(|_|"Ungültige Teilanzahl.")?;if index!="00001"||count_str.len()!=5||!(2..=256).contains(&count){return Err("Ungültiger erster Modellteil.".into())}let dir=model.strip_suffix(name).unwrap_or("");let ext=if right.ends_with(".GGUF"){".GGUF"}else{".gguf"};for n in 1..=count{files.push(format!("{dir}{prefix}-{n:05}-of-{count:05}{ext}"));}}else{files.push(model.to_owned())}
+ let name = model.rsplit('/').next().unwrap_or(model);
+ let directory = model.strip_suffix(name).unwrap_or("");
+ let mut files = match crate::model_package_recipe::split_parts(name)? {
+     Some(parts) => parts.into_iter().map(|part| format!("{directory}{part}")).collect(),
+     None => vec![model.to_owned()],
+ };
  for f in &files {verified_entry(entries,f)?;}
  let model_dir=model.rsplit_once('/').map(|x|x.0).unwrap_or("");let same_dir=|p:&str|p.rsplit_once('/').map(|x|x.0).unwrap_or("")==model_dir;
  if let Some(p)=extra {hub::safe_path(p)?;if !projector(p)||!p.to_ascii_lowercase().ends_with(".gguf")||(!same_dir(p)&&p.contains('/')){return Err("Bitte eine erkennbare mmproj-Datei aus dem Varianten- oder Repository-Ordner auswählen.".into())}verified_entry(entries,p)?;files.push(p.to_owned());}
@@ -76,6 +80,40 @@ fn package_files(entries:&[Value],model:&str,extra:Option<&str>,weights:&[String
      files.push(weight.clone());
  }
  Ok(files)
+}
+fn resolve_files(
+    entries: &[Value], repo: &str, revision: &str, model: &str,
+    extra: Option<&str>, weights: &[String],
+) -> Result<Vec<String>, String> {
+ let recipe = &*crate::model_package_recipe::RECIPE;
+ let special = repo.eq_ignore_ascii_case(&recipe.repo) && revision == recipe.revision
+     && recipe.models.iter().any(|file| file.path == model);
+ if special {
+     if !weights.is_empty() {
+         return Err("Die n-Gram-Datei gehört bereits zum gewählten Modellpaket.".into());
+     }
+     let main = recipe.models.iter().find(|file| file.path == model).unwrap();
+     let table = &recipe.alternatives[0];
+     let mut files = vec![main.path.clone(), table.path.clone()];
+     for file in [main, table] {
+         let entry = verified_entry(entries, &file.path)?;
+         if entry["size"].as_u64() != Some(file.size)
+             || entry.pointer("/lfs/oid").and_then(Value::as_str) != Some(file.sha256.as_str()) {
+             return Err(format!("Datei stimmt nicht mit der geprüften Paketregel überein: {}", file.path));
+         }
+     }
+     if let Some(path) = extra {
+         hub::safe_path(path)?;
+         if path.contains('/') || !projector(path) || !path.to_ascii_lowercase().ends_with(".gguf") {
+             return Err("Ungültige Vision-Zusatzdatei für dieses Paket.".into());
+         }
+         verified_entry(entries, path)?;
+         files.push(path.to_owned());
+     }
+     Ok(files)
+ } else {
+     package_files(entries, model, extra, weights)
+ }
 }
 fn target(root:&Path,repo:&str,file:&str)->Result<PathBuf,String>{let mut out=root.to_owned();for part in repo.split('/').chain(hub::safe_path(file)?){out.push(part)}Ok(out)}
 
@@ -119,7 +157,7 @@ async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<Strin
  let pipeline=hub::model_pipeline(&meta);
  let tags=hub::model_tags(&meta);
  let (entries,truncated)=hub::tree_files(&c,&repo,&revision).await?;if truncated{return Err("Die Dateiliste ist unvollständig; das Paket kann nicht sicher zusammengestellt werden.".into())}
- let files=package_files(&entries,&model,extra.as_deref(),&weights)?;let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;change(id,|j|{j.status="downloading".into();j.total=files.len();j.message="Modellpaket wird geladen und jede Datei geprüft.".into()});
+ let files=resolve_files(&entries,&repo,&revision,&model,extra.as_deref(),&weights)?;let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;change(id,|j|{j.status="downloading".into();j.total=files.len();j.message="Modellpaket wird geladen und jede Datei geprüft.".into()});
  for (index,file) in files.iter().enumerate(){if stop.load(Ordering::Acquire){stopped(id,&cancel);return Ok(())}change(id,|j|{j.current_file=Some(file.clone());j.completed=index;j.status="downloading".into();j.verification_read=0;j.verification_total=0;});let entry=verified_entry(&entries,file)?;let destination=target(&root,&repo,file)?;
   loop {
    if stop.load(Ordering::Acquire){stopped(id,&cancel);return Ok(())}
@@ -198,7 +236,7 @@ async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<Strin
  let _registration=hub::PROFILE_REGISTRATION.lock().await;
  let shards=weights.iter().map(|file|target(&root,&repo,file).map(|p|p.to_string_lossy().replace('\\',"/"))).collect::<Result<Vec<_>,_>>()?;
  let shards=(!shards.is_empty()).then(||shards.join(","));
- match profiles::auto_register_package(server,model_root,main.to_string_lossy().into_owned(),proj.map(|p|p.to_string_lossy().into_owned()),shards).await {Ok(profiles::AutoOutcome::Ready(profile_id))=>change(id,|j|{j.status="complete".into();j.message=format!("Alle erkannten Dateien SHA-256-geprüft; Modell zum Server hinzugefügt: {profile_id}.")}),Ok(_)=>return Err("Modellpaket ist noch unvollständig oder nur eine Zusatzdatei.".into()),Err(e)=>change(id,|j|{j.status="registration_pending".into();j.message=format!("Dateien geprüft; Servereinrichtung ausstehend: {e}")})};Ok(())
+ match profiles::auto_register_package(server,model_root,main.to_string_lossy().into_owned(),proj.map(|p|p.to_string_lossy().into_owned()),shards,None).await {Ok(profiles::AutoOutcome::Ready(profile_id))=>change(id,|j|{j.status="complete".into();j.message=format!("Alle erkannten Dateien SHA-256-geprüft; Modell zum Server hinzugefügt: {profile_id}.")}),Ok(_)=>return Err("Modellpaket ist noch unvollständig oder nur eine Zusatzdatei.".into()),Err(e)=>change(id,|j|{j.status="registration_pending".into();j.message=format!("Dateien geprüft; Servereinrichtung ausstehend: {e}")})};Ok(())
 }
 
 #[cfg(test)] mod tests {use super::*;use serde_json::json;
@@ -212,6 +250,25 @@ async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<Strin
      assert!(package_files(&files,main,None,&["another-model.gguf".to_owned()]).is_err());
      assert!(package_files(&files,main,None,&[ple.clone(),ple.clone()]).is_err());
      assert_eq!(package_files(&files,main,None,&[ple.clone()]).unwrap(),vec![main.to_owned(),ple]);
+ }
+ #[test]
+ fn resolves_verified_shared_table_only_for_its_published_package() {
+     let recipe = &*crate::model_package_recipe::RECIPE;
+     let model = recipe.models.iter().find(|file| file.path.contains("IQ3_XXS")).unwrap();
+     let table = &recipe.alternatives[0];
+     let entry = |file: &crate::model_package_recipe::File| {
+         json!({"type":"file","path":file.path,"size":file.size,"lfs":{"oid":file.sha256}})
+     };
+     let files = vec![entry(model), entry(table)];
+     let resolve = |files: &[Value], repo: &str, revision: &str| {
+         resolve_files(files, repo, revision, &model.path, None, &[])
+     };
+     assert_eq!(resolve(&files, &recipe.repo, &recipe.revision).unwrap(), vec![model.path.clone(), table.path.clone()]);
+     assert!(resolve(&files[..1], &recipe.repo, &recipe.revision).unwrap_err().contains(&table.path));
+     assert!(resolve(&files, "other/repo", &recipe.revision).is_err());
+     let mut tampered = files;
+     tampered[1]["lfs"]["oid"] = json!("f".repeat(64));
+     assert!(resolve(&tampered, &recipe.repo, &recipe.revision).is_err());
  }
  fn file(name:&str)->Value{json!({"type":"file","path":name,"size":100,"lfs":{"oid":"a".repeat(64)}})}
  #[test]fn resolves_all_shards_and_selected_projector(){let files=vec![file("x/model-Q4-00001-of-00002.gguf"),file("x/model-Q4-00002-of-00002.gguf"),file("x/mmproj-F16.gguf"),file("x/mmproj-Q8.gguf")];let r=package_files(&files,"x/model-Q4-00001-of-00002.gguf",Some("x/mmproj-F16.gguf"),&[]).unwrap();assert_eq!(r,vec!["x/model-Q4-00001-of-00002.gguf","x/model-Q4-00002-of-00002.gguf","x/mmproj-F16.gguf"]);assert!(package_files(&files,"x/model-Q4-00001-of-00002.gguf",None,&[]).is_ok());assert!(package_files(&files,"x/model-Q4-00002-of-00002.gguf",Some("x/mmproj-F16.gguf"),&[]).is_err());assert!(package_files(&files[..2],"x/model-Q4-00001-of-00002.gguf",None,&[]).is_ok());assert!(package_files(&files[..1],"x/model-Q4-00001-of-00002.gguf",None,&[]).is_err());}

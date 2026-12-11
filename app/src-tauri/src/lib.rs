@@ -56,6 +56,7 @@ mod model_metrics;
 mod model_lifecycle;
 mod gguf_metadata;
 mod package;
+mod model_package_recipe;
 mod profiles;
 mod profile_presets;
 mod runtime_profile;

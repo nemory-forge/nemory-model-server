@@ -1,0 +1,3 @@
+Modellkatalog und lokaler Import verwenden dieselbe Prüfung für nummerierte GGUF-Modellteile.
+Die ISTA-DASLab-Varianten von Qwen4 35B GSQ-RCO werden mit der gemeinsam genutzten n-Gram-Datei zusammengestellt und per SHA-256 geprüft.
+Beim manuellen Import lässt sich die passende n-Gram-Datei auswählen. Originaldateien bleiben erhalten.

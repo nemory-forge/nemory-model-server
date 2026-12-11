@@ -1,3 +1,4 @@
+import istaPackage from "./ista-package.json";
 import { t } from "./language";
 export type Badge = { label: string; tone: string; detail: string };
 export type CatalogFile = {path:string;size:number;sha256:string|null};
@@ -56,19 +57,28 @@ export function fileBadges(path: string): Badge[] {
 export const requiresExternalWeights = (path:string) => /(?:^|[-_])no[-_]ple(?:[-_.]|$)/i.test(path.split(/[\\/]/).pop() ?? "");
 export function isExternalWeightFile(path:string) {
   const name=path.split(/[\\/]/).pop() ?? "";
-  return !requiresExternalWeights(path) && /(?:^|[-_])(?:ple|engram)(?:[-_.]|$)/i.test(name);
+  return !requiresExternalWeights(path) && /(?:^|[-_])(?:ple|engram|ngram)(?:[-_.]|$)/i.test(name);
 }
 
 export function isAuxiliaryModelFile(path:string):boolean {
   const name=path.split(/[\\/]/).pop()?.toLowerCase()??"";
   return isExternalWeightFile(path)||name.includes('mmproj')||name.startsWith('eagle3-')||name.includes('-eagle3-')||name.startsWith('draft-')||name.includes('-draft-')||name.includes('speculator')||name.startsWith('mtp-')||name.includes('-mtp-')||name.endsWith('-mtp.gguf')||name.includes('tokenizer')||name.includes('vocab')||name.includes('lora')||name.includes('adapter');
 }
-export function modelVariants(files:CatalogFile[]):ModelVariant[]{
+export function modelVariants(files:CatalogFile[], repo?: string, revision?: string):ModelVariant[]{
+  const recipe = repo?.toLowerCase() === istaPackage.repo.toLowerCase() && revision === istaPackage.revision
+    ? istaPackage : undefined;
   const byPath=new Map(files.map(f=>[f.path,f]));const result:ModelVariant[]=[];
   for(const file of files){
     if(isAuxiliaryModelFile(file.path))continue;
     const match=/^(.*)-(\d{5})-of-(\d{5})(\.gguf)$/i.exec(file.path);let parts=[file];let complete=true;
-    if(match){const count=Number(match[3]);if(Number(match[2])!==1||count<2||count>256)continue;parts=[];for(let n=1;n<=count;n++){const p=byPath.get(`${match[1]}-${String(n).padStart(5,'0')}-of-${match[3]}${match[4]}`);if(p)parts.push(p);else complete=false}}
+    const special = recipe?.models.find(model => model.path === file.path);
+    if (special && recipe) {
+      const expected = recipe.alternatives[0];
+      const table = byPath.get(expected.path);
+      if (table) parts.push(table);
+      complete = file.sha256 === special.sha256 && file.size === special.size
+        && table?.sha256 === expected.sha256 && table?.size === expected.size;
+    } else if(match){const count=Number(match[3]);if(Number(match[2])!==1||count<2||count>256)continue;parts=[];for(let n=1;n<=count;n++){const p=byPath.get(`${match[1]}-${String(n).padStart(5,'0')}-of-${match[3]}${match[4]}`);if(p)parts.push(p);else complete=false}}
     complete=complete&&parts.every(p=>Number.isFinite(p.size)&&p.size>0&&!!p.sha256&&/^[a-f0-9]{64}$/i.test(p.sha256));
     const quant=file.path.match(/(?:UD-)?(?:IQ\d+_[A-Za-z0-9_]+|Q\d+_[A-Za-z0-9_]+|BF16|F16|F32)(?=\.gguf|-\d{5}-of-)/i)?.[0]??t("Quantisierung unbekannt");
     result.push({path:file.path,files:parts,size:parts.reduce((n,f)=>n+(f.size||0),0),complete,quant,recommended:false});

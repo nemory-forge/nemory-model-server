@@ -1,3 +1,4 @@
+import istaPackage from "./ista-package.json";
 import { describe, expect, it } from 'vitest';
 import { capabilityBadges, catalogCardEvidence, fileBadges, modelDetailBadges, modelType, modelVariants, profileDisplayLabel, projectorFiles } from './catalog';
 
@@ -145,6 +146,16 @@ describe('Modellkatalog: nachvollziehbare Kennzeichnung', () => {
     expect(profile.map(badge => badge.label)).toEqual([
       'Tool-Aufrufe: Unterstützt · Laut Chat-Vorlage', 'JSON-Schema: Nicht unterstützt · Geprüft',
     ]);
+  });
+  it("uses only the verified n-gram table for the pinned package", () => {
+    const main = istaPackage.models.find(file => file.path.includes("IQ3_XXS"))!;
+    const [table, alternative] = istaPackage.alternatives;
+    const files = [main, table, alternative];
+    const variants = modelVariants(files, istaPackage.repo, istaPackage.revision);
+    expect(variants).toHaveLength(1);
+    expect(variants[0]).toMatchObject({complete: true, files: [main, table], size: main.size + table.size});
+    expect(modelVariants([main, alternative], istaPackage.repo, istaPackage.revision)[0].complete).toBe(false);
+    expect(modelVariants(files, "someone/else", istaPackage.revision)[0].complete).toBe(false);
   });
   it('schlägt nur eine vollständige Variante vor und fasst ihre Teile zusammen',()=>{
     const hash='a'.repeat(64);const files=[{path:'model-Q4_K_M-00001-of-00002.gguf',size:100,sha256:hash},{path:'model-Q4_K_M-00002-of-00002.gguf',size:150,sha256:hash},{path:'model-Q8_0.gguf',size:400,sha256:hash},{path:'mmproj-F16.gguf',size:20,sha256:hash},{path:'mmproj-Q8.gguf',size:10,sha256:hash},{path:'mtp-extra.gguf',size:1,sha256:hash}];

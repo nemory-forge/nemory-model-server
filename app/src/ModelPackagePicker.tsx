@@ -2,12 +2,12 @@ import { t } from "./language";
 import { useState } from "react";
 import { ChevronDown, Download } from "lucide-react";
 import { isExternalWeightFile, modelVariants, projectorFiles, requiresExternalWeights, type CatalogFile } from "./catalog";
-type Props={files:CatalogFile[];pipeline:string|null;tags:string[]|null;incomplete:boolean;gated:boolean;hasToken:boolean;busy:boolean;slotsFull?:boolean;variant:string;projector:string;onVariant:(v:string)=>void;onProjector:(v:string)=>void;onDownload:(externalWeights:string[])=>void};
+type Props={repo?:string;revision?:string;files:CatalogFile[];pipeline:string|null;tags:string[]|null;incomplete:boolean;gated:boolean;hasToken:boolean;busy:boolean;slotsFull?:boolean;variant:string;projector:string;onVariant:(v:string)=>void;onProjector:(v:string)=>void;onDownload:(externalWeights:string[])=>void};
 const size=(n:number)=>`${(n/1024**3).toFixed(2)} GiB`;
 export function ModelPackagePicker(p:Props){
  const [expanded,setExpanded]=useState(false);
  const [shards,setShards]=useState<string[]>([]);
- const variants=modelVariants(p.files),projectors=projectorFiles(p.files,p.variant||undefined),chosen=variants.find(v=>v.path===p.variant),extra=projectors.find(f=>f.path===p.projector);
+ const variants=modelVariants(p.files,p.repo,p.revision),projectors=projectorFiles(p.files,p.variant||undefined),chosen=variants.find(v=>v.path===p.variant),extra=projectors.find(f=>f.path===p.projector);
  const externalFiles=p.files.filter(file=>isExternalWeightFile(file.path) && !chosen?.files.some(part=>part.path===file.path) &&
    (!file.path.toLowerCase().endsWith(".gguf_file") || requiresExternalWeights(p.variant) || chosen?.files.length===1));
  const selectedWeights=externalFiles.filter(file=>shards.includes(file.path));
