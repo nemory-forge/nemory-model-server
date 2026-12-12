@@ -3,9 +3,69 @@ use std::{fs,path::{Path,PathBuf},time::Duration};
 #[cfg(test)]
 use std::time::{SystemTime,UNIX_EPOCH};
 use serde::{Deserialize,Serialize};
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StrataSettings {
+    run_config: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parallel: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vision: Option<String>,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    options: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    server: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+fn valid_strata_server_setting(key: &str, value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    static FIELDS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../network/strata-profile-settings.json")).expect("valid Strata fields")
+    });
+    let field = &FIELDS[key];
+    match field["type"].as_str() {
+        Some("boolean") => value.is_boolean(),
+        Some("select") => field["values"].as_array().is_some_and(|values| values.contains(value)),
+        Some("string") => value.as_str().is_some_and(|value| {
+            value == "auto" || (!value.is_empty() && value.len() <= 64 && value.bytes().all(|c| c.is_ascii_digit() || c == b','))
+        }),
+        Some(kind @ ("number" | "integer")) => value.as_f64().is_some_and(|value| {
+            (kind != "integer" || value.fract() == 0.0)
+                && value >= field["min"].as_f64().unwrap_or(f64::INFINITY)
+                && value <= field["max"].as_f64().unwrap_or(f64::NEG_INFINITY)
+        }),
+        _ => false,
+    }
+}
+
+fn validate_strata(settings: &StrataSettings) -> Result<(), String> {
+    let sane = |value: &str| value.len() <= 8192 && !value.chars().any(char::is_control);
+    let valid_env = |name: &str| name.len() <= 128 && name.strip_prefix("STRATA_")
+        .is_some_and(|name| !name.is_empty() && name.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_'));
+    let valid_option = |name: &str| name.len() <= 128 && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+    if !Path::new(&settings.run_config).is_absolute() || !sane(&settings.run_config)
+        || settings.context.is_some_and(|n| n != 0 && !(512..=1048576).contains(&n))
+        || settings.parallel.is_some_and(|n| !(1..=64).contains(&n))
+        || settings.vision.as_deref().is_some_and(|v| !matches!(v, "on" | "off" | "gpu" | "cpu"))
+        || settings.env.len() > 2000 || settings.options.len() > 1000
+        || !settings.server.iter().all(|(key,value)| valid_strata_server_setting(key,value))
+        || !settings.env.iter().all(|(key,value)| valid_env(key) && sane(value))
+        || !settings.options.iter().all(|(key,value)| valid_option(key) && sane(value) && !value.starts_with("--"))
+        || serde_json::to_string(settings).map_or(true, |s| s.len() > 65536)
+    { return Err("Ungültige Strata-Modelleinstellungen.".into()); }
+    Ok(())
+}
+
 #[derive(Clone,Serialize,Deserialize,PartialEq,Debug,Default)]
 #[serde(rename_all="camelCase")]
 pub struct ProfileSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strata: Option<StrataSettings>,
     context: u32,
     gpu_layers: String,
     gpu_slot: Option<u32>,
@@ -128,17 +188,21 @@ fn edit_settings(text:&str,id:&str,change:Option<&ProfileSettings>)->Result<(Pro
  let names = ["ctx-size", "n-gpu-layers", "temp", "n-predict", "reasoning", "flash-attn", "mmproj",
               "top-p", "top-k", "min-p", "repeat-penalty", "seed", "cache-type-k", "cache-type-v",
               "fit", "fit-target", "load-mode", "cache-ram", "# nms-ram-budget-mib", "# nms-gpu-slot",
-              "# nms-save-prompt-cache", "# nms-prompt-cache-limit-mib", "# nms-reasoning-default", "# nms-gpu-split"];
+              "# nms-save-prompt-cache", "# nms-prompt-cache-limit-mib", "# nms-reasoning-default", "# nms-gpu-split", "# nms-strata"];
  let mut values=std::collections::HashMap::<String,(usize,String)>::new();let mut lines:Vec<String>=text.split_inclusive('\n').map(str::to_owned).collect();
  let mut found=0;let mut inside=false;let mut end=lines.len();
  for (index,raw) in lines.iter().enumerate(){let trimmed=raw.trim();if let Some(section)=trimmed.strip_prefix('[').and_then(|v|v.strip_suffix(']')) {if inside{end=index;}inside=section.eq_ignore_ascii_case(id);if inside{found+=1;end=lines.len();}continue}
-  if !inside {continue}if let Some((key,val))=trimmed.split_once('='){let key=key.trim().to_ascii_lowercase();let key=match key.as_str(){"temperature"=>"temp".to_owned(),"predict"=>"n-predict".to_owned(),"gpu-layers"=>"n-gpu-layers".to_owned(),"ple"=>"shard".to_owned(),_=>key};if names.contains(&key.as_str()) || tuning_fields.values().any(|field|field.key==key) {let value=if matches!(key.as_str(),"mmproj"|"shard"|"spec-draft-model"|"override-tensor"){val.trim()}else{val.split(['#',';']).next().unwrap_or("").trim()};if values.insert(key,(index,value.to_owned())).is_some(){return Err("Profileinstellung ist mehrfach definiert.".into())}}}
+  if !inside {continue}if let Some((key,val))=trimmed.split_once('='){let key=key.trim().to_ascii_lowercase();let key=match key.as_str(){"temperature"=>"temp".to_owned(),"predict"=>"n-predict".to_owned(),"gpu-layers"=>"n-gpu-layers".to_owned(),"ple"=>"shard".to_owned(),_=>key};if names.contains(&key.as_str()) || tuning_fields.values().any(|field|field.key==key) {let value=if matches!(key.as_str(),"mmproj"|"shard"|"spec-draft-model"|"override-tensor"|"# nms-strata"){val.trim()}else{val.split(['#',';']).next().unwrap_or("").trim()};if values.insert(key,(index,value.to_owned())).is_some(){return Err("Profileinstellung ist mehrfach definiert.".into())}}}
  }
  if found!=1{return Err("Modellprofil wurde nicht eindeutig in der Konfiguration gefunden.".into())}
  let get=|key:&str|values.get(key).map(|x|x.1.clone());
+ let strata = get("# nms-strata").map(|v|serde_json::from_str::<StrataSettings>(&v).map_err(|_|"Ungültige Strata-Modelleinstellungen.")).transpose()?;
+ let context = get("ctx-size").map(|value|value.parse().map_err(|_|"Kontextgröße im Profil ist ungültig.")).transpose()?
+    .or_else(||strata.as_ref().map(|_|0)).ok_or("Kontextgröße im Profil nicht gesetzt.")?;
+ let gpu_layers = get("n-gpu-layers").or_else(||strata.as_ref().map(|_|"auto".to_owned()))
+    .ok_or("GPU-Schichten im Profil nicht gesetzt.")?;
  let actual=ProfileSettings{
-  context:get("ctx-size").ok_or("Kontextgröße im Profil nicht gesetzt.")?.parse().map_err(|_|"Kontextgröße im Profil ist ungültig.")?,
-  gpu_layers:get("n-gpu-layers").ok_or("GPU-Schichten im Profil nicht gesetzt.")?,
+  strata,context,gpu_layers,
   gpu_slot:read_optional(get("# nms-gpu-slot"), "GPU-Zuordnung im Profil ist ungültig.")?,
   gpu_split:get("# nms-gpu-split").map(|value|serde_json::from_str(&value).map_err(|_|"Die GPU-Aufteilung ist ungültig.")).transpose()?,
   temperature:get("temp").map(|v|v.parse::<f64>().map_err(|_|"Temperatur im Profil ist ungültig.")).transpose()?,
@@ -164,6 +228,7 @@ fn edit_settings(text:&str,id:&str,change:Option<&ProfileSettings>)->Result<(Pro
  if !valid_gpu(&actual.gpu_layers){return Err("GPU-Einstellung im Profil wird hier noch nicht unterstützt.".into())}
  if let Some(s)=change {
   validate_optional_settings(s, &actual)?;
+  if let Some(strata) = &s.strata { validate_strata(strata)?; }
   let mut desired = vec![
       ("ctx-size", Some(s.context.to_string())),
       ("n-gpu-layers", Some(s.gpu_layers.clone())),
@@ -181,6 +246,9 @@ fn edit_settings(text:&str,id:&str,change:Option<&ProfileSettings>)->Result<(Pro
       ("cache-type-k", s.cache_type_k.clone()),
       ("cache-type-v", s.cache_type_v.clone()),
   ];
+  if s.strata != actual.strata {
+      desired.push(("# nms-strata", s.strata.as_ref().map(serde_json::to_string).transpose().map_err(|_|"Ungültige Strata-Modelleinstellungen.")?));
+  }
   if s.fit_target_mib != actual.fit_target_mib {
       desired.push(("fit-target", s.fit_target_mib.map(|v| v.to_string())));
   }
@@ -220,19 +288,158 @@ fn edit_settings(text:&str,id:&str,change:Option<&ProfileSettings>)->Result<(Pro
       desired.push(("# nms-prompt-cache-limit-mib", s.prompt_cache_disk_mib.map(|v| v.to_string())));
   }
   let newline=if text.contains("\r\n"){"\r\n"}else{"\n"};let mut additions=String::new();
-  for (key,value) in desired {if let Some((idx,_))=values.get(key) {if let Some(value)=value {let original=&lines[*idx];let line=original.trim_end_matches(['\r','\n']);let ending=&original[line.len()..];let comment=if key=="mmproj"{None}else{line.split_once('=').and_then(|(_,v)|v.find(['#',';']).map(|n|v[n..].trim_end().to_owned()))};lines[*idx]=format!("{key} = {value}{}{ending}",comment.map(|v|format!(" {v}")).unwrap_or_default());}else{lines[*idx].clear()}}else if let Some(value)=value{additions.push_str(&format!("{key} = {value}{newline}"));}}
+  for (key,value) in desired {if let Some((idx,_))=values.get(key) {if let Some(value)=value {let original=&lines[*idx];let line=original.trim_end_matches(['\r','\n']);let ending=&original[line.len()..];let comment=if matches!(key, "mmproj" | "# nms-strata"){None}else{line.split_once('=').and_then(|(_,v)|v.find(['#',';']).map(|n|v[n..].trim_end().to_owned()))};lines[*idx]=format!("{key} = {value}{}{ending}",comment.map(|v|format!(" {v}")).unwrap_or_default());}else{lines[*idx].clear()}}else if let Some(value)=value{additions.push_str(&format!("{key} = {value}{newline}"));}}
   if !additions.is_empty(){if end>0&&!lines[end-1].is_empty()&&!lines[end-1].ends_with('\n'){lines[end-1].push_str(newline)}lines.insert(end,additions);}
  }
  Ok((actual,lines.concat()))
 }
 #[tauri::command]
+pub fn get_strata_runtime_status(server_root: String) -> Result<serde_json::Value, String> {
+    let root = Path::new(&server_root);
+    if !root.is_absolute() || !root.join("launcher.ps1").is_file() {
+        return Err("Der Serverordner ist ungültig.".into());
+    }
+    let strata = root.join("strata");
+    let control = crate::strata_updates::control_dir(&strata);
+    let found = control.join("python/python.exe").is_file() && control.join("serve/server.py").is_file();
+    let version = found.then(|| fs::read_to_string(control.join("VERSION")).ok()).flatten()
+        .map(|value| value.trim().to_owned()).filter(|value| !value.is_empty() && value.len() <= 64);
+    let managed = crate::strata_updates::installed(&strata);
+    let runtime_ready = managed.as_ref().is_some_and(|record| record.ready(&strata));
+    Ok(serde_json::json!({"controlFound":found,"controlVersion":version,
+        "runtimeReady":runtime_ready,"repairRequired":managed.is_some() && !runtime_ready,
+        "managed":managed,
+        "directory":strata,"profilesDirectory":strata.join("profiles")}))
+}
+
+#[tauri::command]
 pub fn get_profile_settings(server_root:String,id:String)->Result<ProfileSettings,String>{let text=fs::read_to_string(Path::new(&server_root).join("config/models.ini")).map_err(|_|"Profilkonfiguration nicht lesbar.")?;Ok(edit_settings(&text,&id,None)?.0)}
+pub(crate) fn uses_strata(server_root: &str, id: &str) -> bool {
+    get_profile_settings(server_root.to_owned(), id.to_owned()).is_ok_and(|settings| settings.strata.is_some())
+}
+
+#[tauri::command]
+pub fn prepared_strata_features(server_root: String, id: String) -> Result<serde_json::Value, String> {
+    let settings = get_profile_settings(server_root.clone(), id)?.strata.ok_or("Das Profil verwendet kein Strata.")?;
+    let mut features = crate::strata_import::profile_features(Path::new(&server_root), &settings.run_config)?;
+    if settings.vision.as_deref() == Some("off") { features["vision"] = serde_json::Value::Bool(false); }
+    if settings.server.get("mtp").and_then(serde_json::Value::as_bool) == Some(false) { features["mtp"] = serde_json::Value::Bool(false); }
+    if settings.server.get("loop").and_then(serde_json::Value::as_bool) == Some(false) { features["loop"] = serde_json::Value::Bool(false); }
+    Ok(features)
+}
+
+pub(crate) fn existing_strata(root: &Path, model: &Path, assets: Option<&[PathBuf]>) -> Option<(String, serde_json::Value)> {
+    let text=fs::read_to_string(root.join("config/models.ini")).ok()?;
+    for (name, section) in crate::removal::sections(&text).ok()? {
+        let Some(id)=name else {continue};
+        let Some(path)=crate::removal::section_model(&section).ok().flatten() else {continue};
+        if dunce::canonicalize(path).ok().as_deref()!=Some(model) {continue;}
+        let Ok((settings,_))=edit_settings(&text,&id,None) else {continue};
+        let Some(settings) = settings.strata else {continue};
+        let Ok(bytes) = fs::read(settings.run_config) else {continue};
+        let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else {continue};
+        if !assets.is_none_or(|assets| config.pointer("/nmsBinding/packageAssets") == Some(&serde_json::json!(assets))) {
+            continue;
+        }
+        let bound = config.pointer("/nmsBinding/files").and_then(serde_json::Value::as_array);
+        if bound.is_some_and(|files| !files.is_empty() && files.iter().all(|file| {
+            file["path"].as_str().and_then(|path|fs::metadata(path).ok())
+                .is_some_and(|meta|meta.is_file() && Some(meta.len()) == file["size"].as_u64())
+        })) {return Some((id, config));}
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn strata_profile_settings_can_open_without_llama_options() {
+    let profile = "[strata]\nmodel = model.strata\n# nms-strata = {\"runConfig\":\"C:/test/run.json\",\"env\":{},\"options\":{}}\n";
+    let (settings, _) = edit_settings(profile,"strata",None).unwrap();
+    assert!(settings.strata.is_some());
+    assert_eq!(settings.context,0);
+    assert_eq!(settings.gpu_layers,"auto");
+}
+
+pub(crate) async fn register_strata(server_root: String, model: &Path, config: &Path) -> Result<String, String> {
+    let _guard = OperationGuard::acquire()?;
+    let root = Path::new(&server_root);
+    let file = root.join("config/models.ini");
+    let old = fs::read(&file).map_err(|_| "Profilkonfiguration nicht lesbar.")?;
+    let text = std::str::from_utf8(&old).map_err(|_| "Profilkonfiguration ist nicht UTF-8.")?;
+    let sections = crate::removal::sections(text)?;
+    let base = format!("{}-strata", profile_base(&model.to_string_lossy()));
+    let id = (1..=999).map(|suffix| if suffix == 1 {base.clone()} else {format!("{base}-{suffix}")})
+        .find(|id| !sections.iter().any(|(name, _)| name.as_ref().is_some_and(|name|name.eq_ignore_ascii_case(id))))
+        .ok_or("Keine freie Modell-ID gefunden.")?;
+    let path = model.to_str().filter(|path| !path.contains(['\n','\r','#',';'])).ok_or("Ungültiger Modellpfad.")?.replace('\\', "/");
+    let settings = serde_json::json!({"runConfig":config,"env":{},"options":{}});
+    let updated = format!("{}\n\n[{id}]\nmodel = {path}\n# nms-strata = {settings}\nload-on-startup = false\n", text.trim_end());
+    let owner = crate::ownership::check(server_root.clone()).await?;
+    if let Some(conflict) = owner.conflict { return Err(conflict); }
+    if owner.router {
+        apply_local_profile_change(&server_root, &old, &updated, std::slice::from_ref(&id), &[], None).await?;
+    } else {
+        crate::bulk_planner::commit_config(&file, &old, updated.as_bytes())?;
+    }
+    Ok(id)
+}
+
 #[tauri::command]
 pub async fn set_profile_settings(server_root:String,id:String,model_root:String,expected:ProfileSettings,settings:ProfileSettings)->Result<String,String>{
  let _guard=OperationGuard::acquire()?;
  let file=Path::new(&server_root).join("config/models.ini");let old=fs::read(&file).map_err(|_|"Profilkonfiguration nicht lesbar.")?;let text=std::str::from_utf8(&old).map_err(|_|"Profilkonfiguration ist nicht UTF-8.")?;
  let (actual,updated)=edit_settings(text,&id,Some(&settings))?;if actual!=expected{return Err("Die Einstellungen wurden zwischenzeitlich geändert. Bitte erneut öffnen.".into())}if actual==settings{return Ok("Keine Änderung erforderlich.".into())}
  let gpu=crate::gpu_runtime::read(Path::new(&server_root))?;
+ if let Some(strata) = &settings.strata {
+     let folder = dunce::canonicalize(Path::new(&server_root).join("strata/profiles"))
+         .map_err(|_| "Der Strata-Profilordner fehlt.")?;
+     let source = dunce::canonicalize(&strata.run_config).map_err(|_| "Strata-Konfiguration nicht gefunden.")?;
+     if !source.starts_with(&folder) || !source.is_file() || !source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+         return Err("Wähle eine JSON-Konfiguration innerhalb des NMS-Strata-Profilordners.".into());
+     }
+     if !gpu.managed() || gpu.mode() != crate::gpu_runtime::Mode::Single || !gpu.uses(crate::gpu_runtime::Backend::Cuda) {
+         return Err("Strata benötigt in dieser Version den Einzel-GPU-Modus mit NVIDIA CUDA.".into());
+     }
+     let enable = |key| strata.server.get(key).and_then(serde_json::Value::as_bool) == Some(true);
+     let drafting = strata.server.get("drafting").and_then(serde_json::Value::as_str);
+     if drafting == Some("dflash2") && (strata.parallel.is_some_and(|slots| slots > 1) || enable("loop")) {
+         return Err("DFlash2 benötigt bei diesem Profil eine Anfrage gleichzeitig und ausgeschalteten Strata Loop.".into());
+     }
+     if drafting == Some("dflash2") && strata.options.get("draft-conf").is_some_and(|value|
+         !value.parse::<f64>().is_ok_and(|number| (0.0..=1.0).contains(&number))) {
+         return Err("DFlash2-Mindestvertrauen muss zwischen 0 und 1 liegen.".into());
+     }
+     if strata.vision.as_deref().is_some_and(|value| value != "off")
+         || enable("mtp") || matches!(drafting, Some("mtp"|"dflash2")) || enable("loop")
+         || strata.server.contains_key("effort") || strata.server.contains_key("resource_profile") || enable("automatic_context") {
+         let features = crate::strata_import::profile_features(Path::new(&server_root), &strata.run_config)?;
+         if strata.vision.as_deref().is_some_and(|value| value != "off") && features["vision"] != true {
+             return Err("Vision-Zusatzdatei fehlt oder wurde nicht zugeordnet.".into());
+         }
+         if matches!(strata.vision.as_deref(), Some("cpu" | "gpu")) && features["visionDevice"] != true {
+             return Err("Das Vision-Gerät kann für dieses Strata-Profil nicht gewählt werden.".into());
+         }
+         if enable("automatic_context") && features["resourceProfiles"] != true {
+             return Err("Die automatische Kontextwahl ist für dieses Strata-Profil nicht verfügbar.".into());
+         }
+         if (drafting == Some("mtp") || drafting.is_none() && enable("mtp")) && features["mtp"] != true {
+             return Err("Keine vorbereitete MTP-Zusatzdatei zugeordnet.".into());
+         }
+         if drafting == Some("dflash2") && features["dflash2"] != true {
+             return Err("DFlash2 benötigt eine passende Strata-Engine und ein vollständiges Draft-Paket im Modellordner.".into());
+         }
+         if strata.server.contains_key("resource_profile") && features["resourceProfiles"] != true {
+             return Err("Ressourcen-Vorauswahlen sind für dieses Strata-Profil nicht verfügbar.".into());
+         }
+         if enable("loop") && features["loop"] != true {
+             return Err("Keine vorbereitete Loop-Zusatzdatei zugeordnet.".into());
+         }
+         if strata.server.contains_key("effort") && features["effort"] != true {
+             return Err("Dieses Strata-Profil unterstützt die Auswahl der Reasoning-Stufe nicht.".into());
+         }
+     }
+ }
+
  if settings.gpu_slot != actual.gpu_slot && settings.gpu_slot.is_some_and(|slot|!gpu.active_slots().contains(&slot)) {
      return Err("Der gewählte GPU-Platz ist nicht eingerichtet.".into());
  }
@@ -354,6 +561,7 @@ pub(crate) fn external_gguf_file(path: &str) -> bool {
 }
 
 pub(crate) fn auto_candidate(file:&str)->Result<Option<String>,String>{
+ if crate::model_package_recipe::native_strata(file){return Ok(None)}
  let path=Path::new(file);let name=path.file_name().and_then(|v|v.to_str()).ok_or("Modellname ist ungültig.")?;let lower=name.to_ascii_lowercase();
  if external_weight_file(&lower)||lower.contains("mmproj")||lower.starts_with("eagle3-")||lower.contains("-eagle3-")||lower.starts_with("draft-")||lower.contains("-draft-")||lower.contains("speculator")||lower.starts_with("mtp-")||lower.contains("-mtp-")||lower.ends_with("-mtp.gguf")||lower.contains("tokenizer")||lower.contains("vocab")||lower.contains("lora")||lower.contains("adapter"){return Ok(None)}
  if let Some((left,right))=name.rsplit_once("-of-") {
@@ -551,6 +759,25 @@ async fn create_profile(server_root:String,id:String,context:u32,model:String,pr
      settings.tuning.insert("microBatchSize".into(),serde_json::json!(512));
      assert!(edit_settings(config,"test-model",Some(&settings)).is_err());
  }
+ #[test]
+ fn strata_profile_round_trip_keeps_llama_values_and_preserves_comment_characters() {
+     let input = "[test-model]\nctx-size = 8192\nn-gpu-layers = auto\n";
+     let (old, _) = edit_settings(input, "test-model", None).unwrap();
+     let mut settings = old.clone();
+     settings.strata = Some(StrataSettings {
+         run_config: "D:/NMS/strata/profiles/model #1.json".into(),
+         context: Some(4096),
+         parallel: Some(1),
+         vision: None,
+         env: std::collections::BTreeMap::from([("STRATA_EXAMPLE".into(),"value;#".into())]),
+         options: Default::default(),
+         server: std::collections::BTreeMap::from([("mtp".into(), serde_json::Value::Bool(false))]),
+     });
+     let (_, text) = edit_settings(input, "test-model", Some(&settings)).unwrap();
+     assert_eq!(edit_settings(&text, "test-model", None).unwrap().0, settings);
+     let (_, reset) = edit_settings(&text, "test-model", Some(&old)).unwrap();
+     assert!(!reset.contains("# nms-strata"));
+ }
  #[test] fn model_defaults_round_trip_and_preserve_other_profiles(){
   let text="version = 1\n[first-model]\nmodel = D:/first.gguf\nctx-size = 8192\nn-gpu-layers = 99\nreasoning-format = deepseek\n[other-model]\nctx-size = 16384\nn-gpu-layers = 99\n";
   let initial=edit_settings(text,"first-model",None).unwrap().0;let changed=ProfileSettings{context:4096,gpu_layers:"auto".into(),temperature:Some(0.3),max_tokens:Some(80),reasoning:Some("off".into()),flash_attention:Some("auto".into()),projector:Some("D:/models/mmproj.gguf".into()),
@@ -609,31 +836,31 @@ async fn create_profile(server_root:String,id:String,context:u32,model:String,pr
   struct Cleanup(std::path::PathBuf);impl Drop for Cleanup{fn drop(&mut self){let root=self.0.to_string_lossy().into_owned();let _=crate::launcher(&root,"stop");let base=Path::new(env!("CARGO_MANIFEST_DIR")).join("target");if let (Ok(base),Ok(dir))=(dunce::canonicalize(base),dunce::canonicalize(&self.0)){if dir.parent()==Some(base.as_path())&&dir.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("isolated-modal-")){let _=fs::remove_dir_all(dir);}}}}let _cleanup=Cleanup(dir.clone());
   fs::write(dir.join("config/api-network.json"),json!({"localEnabled":false,"lanEnabled":false,"lanAddress":"127.0.0.1","httpPort":12761,"httpsPort":12762,"internalPort":port}).to_string()).unwrap();
   fs::write(dir.join("config/server-access.json"),r#"{"apiKeyEnabled":false}"#).unwrap();
-  fs::write(dir.join("config/models.ini"),"version = 1\n[isolated-qwen]\nmodel = D:/AI/Models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf\nctx-size = 1024\nn-gpu-layers = 0\nparallel = 1\njinja = true\nload-on-startup = false\n").unwrap();
+  fs::write(dir.join("config/models.ini"),format!("version = 1\n[isolated-qwen]\nmodel = {}\nctx-size = 1024\nn-gpu-layers = 0\nparallel = 1\njinja = true\nload-on-startup = false\n", Path::new(crate::test_paths::MODELS.as_str()).join("Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf").display())).unwrap();
   let script=r#"param([string]$Action)
 $ErrorActionPreference='Stop'
 $pidFile=Join-Path $PSScriptRoot 'config\router.pid'
 if($Action -eq 'stop') { if(Test-Path -LiteralPath $pidFile) { $testPid=[int](Get-Content -LiteralPath $pidFile -Raw); $p=Get-CimInstance Win32_Process -Filter "ProcessId=$testPid"; if($p -and $p.CommandLine.Contains($PSScriptRoot) -and $p.Name -eq 'llama-server.exe') {Stop-Process -Id $testPid -Force; Wait-Process -Id $testPid -ErrorAction SilentlyContinue -Timeout 10}; Remove-Item -LiteralPath $pidFile -Force }; exit 0 }
 $ini=Join-Path $PSScriptRoot 'config\models.ini'
 $args=@('--host','127.0.0.1','--port','12763','--models-preset',('"'+$ini+'"'),'--models-max','1','--no-webui')
-$p=Start-Process -FilePath 'D:\AI\Server\bin\llama-server.exe' -ArgumentList $args -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $PSScriptRoot 'router-out.log') -RedirectStandardError (Join-Path $PSScriptRoot 'router-error.log')
+$p=Start-Process -FilePath (Join-Path $env:NMS_TEST_SERVER_ROOT 'bin\llama-server.exe') -ArgumentList $args -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $PSScriptRoot 'router-out.log') -RedirectStandardError (Join-Path $PSScriptRoot 'router-error.log')
 Set-Content -LiteralPath $pidFile -Value $p.Id
 for($i=0;$i -lt 120;$i++){try {$r=Invoke-WebRequest -Uri 'http://127.0.0.1:12763/health' -TimeoutSec 1 -UseBasicParsing;if($r.StatusCode -eq 200){exit 0}}catch{}; Start-Sleep -Milliseconds 250};exit 1
 "#;fs::write(dir.join("launcher.ps1"),script).unwrap();let root=dir.to_string_lossy().into_owned();crate::launcher(&root,"start").unwrap();
   tauri::async_runtime::block_on(async{
    let id="isolated-qwen".to_owned();let before=get_profile_settings(root.clone(),id.clone()).unwrap();let changed=ProfileSettings{context:1024,gpu_layers:"0".into(),temperature:Some(0.2),max_tokens:Some(8),reasoning:Some("auto".into()),flash_attention:Some("off".into()),projector:None,..Default::default()};
-   set_profile_settings(root.clone(),id.clone(),r"D:\AI\Models".into(),before,changed.clone()).await.unwrap();let c=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(90)).build().unwrap();let messages=json!([{"role":"user","content":"Count from 1 to 30 in order, then stop."}]);
+   set_profile_settings(root.clone(),id.clone(),crate::test_paths::MODELS.as_str().into(),before,changed.clone()).await.unwrap();let c=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(90)).build().unwrap();let messages=json!([{"role":"user","content":"Count from 1 to 30 in order, then stop."}]);
    let response=c.post("http://127.0.0.1:12763/v1/chat/completions").json(&json!({"model":id,"messages":messages})).send().await.unwrap();assert!(response.status().is_success());let first:serde_json::Value=response.json().await.unwrap();assert!(first["usage"]["completion_tokens"].as_u64().unwrap()<=8);
    let response=c.post("http://127.0.0.1:12763/v1/chat/completions").json(&json!({"model":id,"messages":messages,"max_tokens":20,"temperature":0})).send().await.unwrap();assert!(response.status().is_success());let second:serde_json::Value=response.json().await.unwrap();assert!(second["usage"]["completion_tokens"].as_u64().unwrap()>8,"{second}");
-   let reset=ProfileSettings{context:0,gpu_layers:"auto".into(),..Default::default()};set_profile_settings(root.clone(),id.clone(),r"D:\AI\Models".into(),changed,reset.clone()).await.unwrap();assert_eq!(get_profile_settings(root,id).unwrap(),reset);
+   let reset=ProfileSettings{context:0,gpu_layers:"auto".into(),..Default::default()};set_profile_settings(root.clone(),id.clone(),crate::test_paths::MODELS.as_str().into(),changed,reset.clone()).await.unwrap();assert_eq!(get_profile_settings(root,id).unwrap(),reset);
   });
  }
  #[test] #[ignore="temporarily changes a test model profile and restarts the live server; restores the original configuration"]
  fn live_profile_settings_are_applied_and_restore_original(){
-  let root=r"D:\AI\Server".to_owned();let id="qwen2.5-0.5b-instruct-q4_k_m-8k".to_owned();let path=Path::new(&root).join("config/models.ini");let old=fs::read(&path).unwrap();let before=get_profile_settings(root.clone(),id.clone()).unwrap();
+  let root=crate::test_paths::SERVER.as_str().to_owned();let id="qwen2.5-0.5b-instruct-q4_k_m-8k".to_owned();let path=Path::new(&root).join("config/models.ini");let old=fs::read(&path).unwrap();let before=get_profile_settings(root.clone(),id.clone()).unwrap();
   struct Restore{root:String,path:std::path::PathBuf,bytes:Vec<u8>}impl Drop for Restore{fn drop(&mut self){if fs::read(&self.path).ok().as_deref()!=Some(self.bytes.as_slice()){let _=crate::launcher(&self.root,"stop");let _=fs::write(&self.path,&self.bytes);let _=crate::launcher(&self.root,"start");}}}let restore=Restore{root:root.clone(),path:path.clone(),bytes:old.clone()};
   let result=std::panic::catch_unwind(||tauri::async_runtime::block_on(async{
-   let settings=ProfileSettings{context:4096,gpu_layers:before.gpu_layers.clone(),temperature:Some(0.2),max_tokens:Some(8),reasoning:Some("auto".into()),flash_attention:Some("off".into()),..before.clone()};assert_ne!(before,settings);set_profile_settings(root.clone(),id.clone(),r"D:\AI\Models".into(),before.clone(),settings.clone()).await.unwrap();assert_eq!(get_profile_settings(root.clone(),id.clone()).unwrap(),settings);
+   let settings=ProfileSettings{context:4096,gpu_layers:before.gpu_layers.clone(),temperature:Some(0.2),max_tokens:Some(8),reasoning:Some("auto".into()),flash_attention:Some("off".into()),..before.clone()};assert_ne!(before,settings);set_profile_settings(root.clone(),id.clone(),crate::test_paths::MODELS.as_str().into(),before.clone(),settings.clone()).await.unwrap();assert_eq!(get_profile_settings(root.clone(),id.clone()).unwrap(),settings);
    let s=crate::server_snapshot(root.clone()).await.unwrap();let p=s["profiles"].as_array().unwrap().iter().find(|v|v["id"]==id).unwrap();assert_eq!(p["configuredContext"],4096);assert_eq!(p["gpuLayers"],settings.gpu_layers);
    let mut requested=false;for _ in 0..120{match crate::model_action(root.clone(),id.clone(),"load".into()).await{Ok(_)=>{requested=true;break},Err(e) if e.contains("bearbeitet gerade")||e.contains("noch nicht abgeschlossen")=>tokio::time::sleep(Duration::from_secs(1)).await,Err(e)=>panic!("{e}")}}assert!(requested);
    let mut loaded=false;for _ in 0..120{let s=crate::server_snapshot(root.clone()).await.unwrap();if s["profiles"].as_array().unwrap().iter().any(|p|p["id"]==id&&p["state"]=="loaded"&&p["loadedContext"]==4096){loaded=true;break}tokio::time::sleep(Duration::from_millis(300)).await;}assert!(loaded,"Profil wurde nicht mit neuem Kontext geladen");
@@ -641,12 +868,12 @@ for($i=0;$i -lt 120;$i++){try {$r=Invoke-WebRequest -Uri 'http://127.0.0.1:12763
    let messages=json!([{"role":"user","content":"Count from 1 to 30 in order, then stop."}]);let send=|body:serde_json::Value|c.post("http://127.0.0.1:11113/v1/chat/completions").timeout(Duration::from_secs(90)).json(&body).send();
    let response=send(json!({"model":id,"messages":messages})).await.unwrap();assert!(response.status().is_success());let first:serde_json::Value=response.json().await.unwrap();eprintln!("Default completion tokens: {}",first["usage"]["completion_tokens"]);assert!(first["usage"]["completion_tokens"].as_u64().unwrap()<=8);
    let response=send(json!({"model":id,"messages":messages,"max_tokens":20,"temperature":0})).await.unwrap();assert!(response.status().is_success());let second:serde_json::Value=response.json().await.unwrap();assert!(second["usage"]["completion_tokens"].as_u64().unwrap()>8,"request did not exceed default: {second}");
-   let reset=ProfileSettings{context:0,gpu_layers:"auto".into(),projector:settings.projector.clone(),..Default::default()};set_profile_settings(root.clone(),id.clone(),r"D:\AI\Models".into(),settings,reset.clone()).await.unwrap();assert_eq!(get_profile_settings(root.clone(),id.clone()).unwrap(),reset);
+   let reset=ProfileSettings{context:0,gpu_layers:"auto".into(),projector:settings.projector.clone(),..Default::default()};set_profile_settings(root.clone(),id.clone(),crate::test_paths::MODELS.as_str().into(),settings,reset.clone()).await.unwrap();assert_eq!(get_profile_settings(root.clone(),id.clone()).unwrap(),reset);
   }));drop(restore);assert_eq!(fs::read(path).unwrap(),old);if let Err(e)=result{std::panic::resume_unwind(e)}
  }
  #[test] #[ignore="documents how a forced template setting blocks reasoning requests and restores the live server"]
  fn live_template_thinking_false_blocks_reasoning_override(){
-  let root=r"D:\AI\Server".to_owned();let id="qwen3.8-27b-8k".to_owned();let path=Path::new(&root).join("config/models.ini");let old=fs::read(&path).unwrap();let text=std::str::from_utf8(&old).unwrap();let needle="[qwen3.8-27b-8k]";assert_eq!(text.matches(needle).count(),1);let edited=text.replacen(needle,&format!("{needle}\nchat-template-kwargs = {{\"enable_thinking\":false}}"),1);
+  let root=crate::test_paths::SERVER.as_str().to_owned();let id="qwen3.8-27b-8k".to_owned();let path=Path::new(&root).join("config/models.ini");let old=fs::read(&path).unwrap();let text=std::str::from_utf8(&old).unwrap();let needle="[qwen3.8-27b-8k]";assert_eq!(text.matches(needle).count(),1);let edited=text.replacen(needle,&format!("{needle}\nchat-template-kwargs = {{\"enable_thinking\":false}}"),1);
   struct Restore{root:String,path:std::path::PathBuf,bytes:Vec<u8>}impl Drop for Restore{fn drop(&mut self){if fs::read(&self.path).ok().as_deref()!=Some(self.bytes.as_slice()){let _=crate::launcher(&self.root,"stop");let _=fs::write(&self.path,&self.bytes);let _=crate::launcher(&self.root,"start");}}}let restore=Restore{root:root.clone(),path:path.clone(),bytes:old.clone()};
   let result=std::panic::catch_unwind(||tauri::async_runtime::block_on(async{
    ensure_idle(&root).await.unwrap();crate::launcher(&root,"stop").unwrap();fs::write(&path,edited).unwrap();crate::launcher(&root,"start").unwrap();
@@ -658,10 +885,10 @@ for($i=0;$i -lt 120;$i++){try {$r=Invoke-WebRequest -Uri 'http://127.0.0.1:12763
  }
  #[test] #[ignore="tests automatic reasoning with per-request on/off and restores the live server"]
  fn live_automatic_reasoning_allows_nemory_selection(){
-  let root=r"D:\AI\Server".to_owned();let id="qwen3.8-27b-8k".to_owned();let path=Path::new(&root).join("config/models.ini");let old=fs::read(&path).unwrap();let before=get_profile_settings(root.clone(),id.clone()).unwrap();
+  let root=crate::test_paths::SERVER.as_str().to_owned();let id="qwen3.8-27b-8k".to_owned();let path=Path::new(&root).join("config/models.ini");let old=fs::read(&path).unwrap();let before=get_profile_settings(root.clone(),id.clone()).unwrap();
   struct Restore{root:String,path:std::path::PathBuf,bytes:Vec<u8>}impl Drop for Restore{fn drop(&mut self){if fs::read(&self.path).ok().as_deref()!=Some(self.bytes.as_slice()){let _=crate::launcher(&self.root,"stop");let _=fs::write(&self.path,&self.bytes);let _=crate::launcher(&self.root,"start");}}}let restore=Restore{root:root.clone(),path:path.clone(),bytes:old.clone()};
   let result=std::panic::catch_unwind(||tauri::async_runtime::block_on(async{
-   let mut changed=before.clone();changed.reasoning=Some("auto".into());set_profile_settings(root.clone(),id.clone(),r"D:\AI\Models".into(),before.clone(),changed).await.unwrap();
+   let mut changed=before.clone();changed.reasoning=Some("auto".into());set_profile_settings(root.clone(),id.clone(),crate::test_paths::MODELS.as_str().into(),before.clone(),changed).await.unwrap();
    let mut ready=false;for _ in 0..120{if let Ok(s)=crate::server_snapshot(root.clone()).await{if s["profiles"].as_array().unwrap().iter().any(|p|p["id"]==id&&p["state"]=="loaded"){ready=true;break}}tokio::time::sleep(Duration::from_millis(500)).await}assert!(ready);
    let c=crate::client().unwrap();let messages=json!([{"role":"user","content":"Compute 17 times 19 carefully."}]);let send=|body:serde_json::Value|c.post("http://127.0.0.1:11113/v1/chat/completions").timeout(Duration::from_secs(120)).json(&body).send();
    let first=send(json!({"model":id,"messages":messages,"reasoning_effort":"none","max_tokens":128})).await.unwrap();assert!(first.status().is_success());let a:serde_json::Value=first.json().await.unwrap();assert!(a.pointer("/choices/0/message/reasoning_content").and_then(serde_json::Value::as_str).is_none_or(|s|s.is_empty()),"reasoning none: {a}");

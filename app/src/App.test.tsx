@@ -23,10 +23,12 @@ beforeEach(() => {
   localStorage.clear();
   backend.updateListeners.clear();
   backend.openUrl.mockReset().mockResolvedValue(undefined);
-  localStorage.setItem("serverRoot","D:\\AI\\Server");localStorage.setItem("modelRoot","D:\\AI\\Models");
+  localStorage.setItem("serverRoot","D:\\NMS-Fixture\\Server");localStorage.setItem("modelRoot","D:\\NMS-Fixture\\Models");
   backend.data=initial(); backend.invoke.mockReset();
   backend.invoke.mockImplementation(async (name:string, args:Record<string,string>) => {
     if(name==="check_runtime_update") return {currentBuild:12496,latestBuild:12496,updateAvailable:false,cudaUpdateAvailable:false,cudaDigest:"a".repeat(64)};
+    if(name==="check_strata_update") return null;
+    if(name==="get_strata_runtime_status") return {controlFound:false,controlVersion:null,directory:"D:/NMS-Test/Server/strata",profilesDirectory:"D:/NMS-Test/Server/strata/profiles"};
     if(name==="setup_options") return {available:false,serverRoot:"",modelRoot:""};
     if(name==="server_snapshot") return structuredClone(backend.data);
     if(name==="certificate_fingerprint") return "A".repeat(64);
@@ -43,7 +45,7 @@ beforeEach(() => {
     if(name==="local_model_activity") return typeof backend.data.liveModelActivity === "boolean"
       ? {working:backend.data.liveModelActivity,rates:backend.data.liveTokenRates ?? [],phase:backend.data.liveModelPhase} : null;
     if(name==="gpu_activity") return {gpuPercent:12,vramUsedMiB:8192,vramTotalMiB:16384};
-    if(name==="get_launch_context") return {serverRoot:"D:\\AI\\Server",autostart:false};
+    if(name==="get_launch_context") return {serverRoot:"D:\\NMS-Fixture\\Server",autostart:false};
     if(name==="record_install_locations"||name==="set_tray_root"||name==="save_hf_token"||name==="remove_hf_token"||name==="open_readme") return null;
     if(name==="get_hf_token"||name==="take_tray_error"||name==="take_tray_stop") return null;
     if(name==="get_startup_preferences") return {appStart:false,serverStart:false,taskRegistered:false};
@@ -53,8 +55,8 @@ beforeEach(() => {
     if(name==="remove_model") return "Modell und zugehörige Profile entfernt.";
     if(name==="download_status") return [];
     if(name==="package_status") return [];
-    if(name==="scan_model_files") return [{path:"D:\\AI\\Models\\new.gguf",size:400}];
-    if(name==="preview_bulk_models") return {configSha256:"abc",plan:{add:[{path:"D:\\AI\\Models\\new.gguf",id:"new-8k",typeUnknown:true}],skipped:[{path:"D:\\AI\\Models\\other.gguf",reason:"Bereits als Profil vorhanden."}]}};
+    if(name==="scan_model_files") return [{path:"D:\\NMS-Fixture\\Models\\new.gguf",size:400}];
+    if(name==="preview_bulk_models") return {configSha256:"abc",plan:{add:[{path:"D:\\NMS-Fixture\\Models\\new.gguf",id:"new-8k",typeUnknown:true}],skipped:[{path:"D:\\NMS-Fixture\\Models\\other.gguf",reason:"Bereits als Profil vorhanden."}]}};
     if(name==="add_bulk_models") return "1 Modelle hinzugefügt";
     if(name==="search_huggingface") return {models:[{id:"publisher/example-GGUF",downloads:123}],nextCursor:null};
     if(name==="hub_details") return {id:"publisher/example-GGUF",revision:"a".repeat(40),gated:false,pipeline:"text-generation",card:{license:"apache-2.0"},tags:[],gguf:{architecture:"qwen",total:14000000000,context_length:32768},readme:"Test model card",files:[{path:"model-Q4_K_M.gguf",size:1024,sha256:"a".repeat(64)}],limitReached:false};
@@ -62,10 +64,10 @@ beforeEach(() => {
     if(name==="start_package_download") return "Paket gestartet";
     if(name==="create_local_profile"||name==="add_local_model") return "Modell hinzugefügt";
     if(name==="reconcile_auto_models") return [];
-    if(name==="get_network_settings") return {localEnabled:true,lanEnabled:true,lanAddress:"192.168.178.10",httpPort:11111,httpsPort:11112,internalPort:11113};
+    if(name==="get_network_settings") return {localEnabled:true,lanEnabled:true,lanAddress:"10.42.0.10",httpPort:11111,httpsPort:11112,internalPort:11113};
     if(name==="set_network_settings") return "Netzwerkeinstellungen übernommen";
     if(name==="ensure_firewall_rules") return "Firewallregeln für das private Netzwerk wurden eingerichtet.";
-    if(name==="network_diagnostics") return {ips:["192.168.178.10"],rules:[{name:"test",enabled:true,direction:"Inbound",action:"Allow",profile:"Private",port:"11112",remote:["192.168.178.130"]}]};
+    if(name==="network_diagnostics") return {ips:["10.42.0.10"],rules:[{name:"test",enabled:true,direction:"Inbound",action:"Allow",profile:"Private",port:"11112",remote:["10.42.0.130"]}]};
     if(name==="access_action") {if(args.action==="enable") backend.data.apiKeyEnabled=true; if(args.action==="disable") backend.data.apiKeyEnabled=false; return "Aktion abgeschlossen";}
     if(name==="server_action") {backend.data.http=args.action!=="stop";backend.data.https=args.action!=="stop";backend.data.routerAvailable=args.action!=="stop";return "Aktion abgeschlossen";}
     if(name==="model_action") return "Aktion abgeschlossen";
@@ -96,7 +98,7 @@ it("shows log usage, saves retention limits and confirms archive deletion", asyn
   fireEvent.change(days, {target:{value:"14"}});
   fireEvent.click(fields.getByRole("button", {name:"Log-Aufbewahrung übernehmen"}));
   await fields.findByText("Log-Aufbewahrung gespeichert.");
-  expect(backend.invoke).toHaveBeenCalledWith("set_log_retention", {serverRoot:"D:\\AI\\Server",days:14,limitMib:500});
+  expect(backend.invoke).toHaveBeenCalledWith("set_log_retention", {serverRoot:"D:\\NMS-Fixture\\Server",days:14,limitMib:500});
   const clear = fields.getByRole("button", {name:"Logarchive jetzt löschen"});
   fireEvent.click(clear);
   await answerConfirmation("Abbrechen");
@@ -171,11 +173,11 @@ describe("API & Zugang", () => {
   it("controls key mode and does not disclose the key", async () => {
     render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"API & Zugang"}));
     const enable=await screen.findByRole("button",{name:"Schlüssel aktivieren"});await waitFor(()=>expect(enable).not.toHaveProperty("disabled",true));
-    fireEvent.click(enable);await answerConfirmation("Aktivieren"); await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("access_action",{serverRoot:"D:\\AI\\Server",action:"enable"}));
+    fireEvent.click(enable);await answerConfirmation("Aktivieren"); await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("access_action",{serverRoot:"D:\\NMS-Fixture\\Server",action:"enable"}));
     const disable=await screen.findByRole("button",{name:"Schlüssel deaktivieren"});
-    fireEvent.click(screen.getByRole("button",{name:"Kopieren"}));await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("change_api_key",{serverRoot:"D:\\AI\\Server",action:"copy",keyId:"id1",name:null}));
+    fireEvent.click(screen.getByRole("button",{name:"Kopieren"}));await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("change_api_key",{serverRoot:"D:\\NMS-Fixture\\Server",action:"copy",keyId:"id1",name:null}));
     await waitFor(()=>expect(disable).not.toHaveProperty("disabled",true)); fireEvent.click(disable);await answerConfirmation("Deaktivieren");
-    await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("access_action",{serverRoot:"D:\\AI\\Server",action:"disable"}));
+    await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("access_action",{serverRoot:"D:\\NMS-Fixture\\Server",action:"disable"}));
   });
   it("creates named keys and confirms removal",async()=>{
     render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"API & Zugang"}));
@@ -193,14 +195,14 @@ describe("API & Zugang", () => {
   it("sets firewall rules separately without restarting the server", async () => {
     render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"API & Zugang"}));
     fireEvent.click(await screen.findByRole("button",{name:"Windows-Firewall freigeben"}));
-    await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("ensure_firewall_rules",{serverRoot:"D:\\AI\\Server"}));
+    await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("ensure_firewall_rules",{serverRoot:"D:\\NMS-Fixture\\Server"}));
     expect(backend.invoke).not.toHaveBeenCalledWith("set_network_settings",expect.anything());
     expect(await screen.findByText("Firewallregeln für das private Netzwerk wurden eingerichtet.")).toBeTruthy();
   });
   it("displays firewall diagnostics without claiming external reachability", async () => {
     render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"API & Zugang"}));
     fireEvent.click(screen.getByRole("button",{name:/Netzwerk & Firewall prüfen/}));
-    expect(await screen.findByText(/192\.168\.178\.130/)).toBeTruthy();expect(screen.getByText(/Zugriff von außen separat testen/)).toBeTruthy();
+    expect(await screen.findByText(/10\.42\.0\.130/)).toBeTruthy();expect(screen.getByText(/Zugriff von außen separat testen/)).toBeTruthy();
   });
 });
 describe("Serversteuerung",()=>{
@@ -225,11 +227,77 @@ describe("Serversteuerung",()=>{
     render(<App/>);await screen.findByRole("button",{name:"Übersicht"});expect(await screen.findByRole("dialog",{name:"Server wirklich stoppen?"})).toBeTruthy();await answerConfirmation("Abbrechen");expect(backend.invoke).not.toHaveBeenCalledWith("server_action",expect.objectContaining({action:"stop"}));
   });
 });
-describe("Aktivität",()=>{
+describe("Monitoring",()=>{
+ it("shows a busy refresh control until the monitoring data has been read", async () => {
+  const prior = backend.invoke.getMockImplementation()!;
+  const event = {requestId:"7a31eb3d-ad1d-48e8-b8c2-c0b1f181f162",time:"2026-12-10T12:00:00.000Z",
+    endpoint:"/v1/chat/completions",model:"refreshed-model",state:"finished",protocol:"HTTP",status:200,durationMs:800};
+  let finish: ((events: typeof event[]) => void) | undefined;
+  render(<App/>);
+  const monitoring = await screen.findByRole("button",{name:"Monitoring"});
+  await act(async () => { fireEvent.click(monitoring); });
+  backend.invoke.mockImplementation((name: string, args: Record<string,string>) => name === "api_activity"
+    ? new Promise<typeof event[]>(resolve => { finish = resolve; })
+    : prior(name,args));
+  const refresh = screen.getByRole("button",{name:"Ansicht aktualisieren"});
+  fireEvent.click(refresh);
+  expect(finish).toBeDefined();
+  expect(refresh).toHaveProperty("disabled",true);
+  expect(refresh.getAttribute("aria-busy")).toBe("true");
+  await act(async () => { finish?.([event]); });
+  expect(refresh).toHaveProperty("disabled",false);
+  expect(refresh.getAttribute("aria-busy")).toBe("false");
+  expect(await screen.findByText(/refreshed-model/)).toBeTruthy();
+ });
+
+ it("shows individual requests and opens their existing diagnostics",async()=>{
+  const prior=backend.invoke.getMockImplementation()!;
+  const activeId="7a31eb3d-ad1d-48e8-b8c2-c0b1f181f162";
+  const requestId="36cb15f4-4612-44e4-b1ed-0c1eaa9b814f";
+  backend.data.gatewayStartedAt="2026-12-10T11:00:00.000Z";
+  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>name==="api_activity"?[
+    {requestId:activeId,time:"2026-12-10T12:01:00.000Z",endpoint:"/v1/chat/completions",
+      state:"started",protocol:"HTTP",status:null,durationMs:0},
+    {requestId,time:"2026-12-10T12:00:00.000Z",endpoint:"/v1/chat/completions",model:"qwen3.8-27b-8k",
+      state:"finished",protocol:"HTTPS",status:200,durationMs:800,inputTokens:110,outputTokens:20},
+  ]:prior(name,args));
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Monitoring"}));
+  fireEvent.click(screen.getByRole("button",{name:"Anfragen"}));
+  expect(within(await screen.findByRole("table",{name:"Laufende Vorgänge"})).getByText("Chat")).toBeTruthy();
+  const done=within(await screen.findByRole("table",{name:"Abgeschlossene Vorgänge"}));
+  expect(done.getByText("qwen3.8-27b-8k")).toBeTruthy();
+  fireEvent.click(done.getByRole("button",{name:"Anfragedetails"}));
+  expect((screen.getByRole("searchbox",{name:"Anfrage-ID suchen"}) as HTMLInputElement).value).toBe(requestId);
+  expect(screen.getByText(requestId)).toBeTruthy();
+ });
+
+ it("links a recent model request to its details and moves hardware out of the overview",async()=>{
+  const existing=backend.invoke.getMockImplementation()!;
+  const requestId="36cb15f4-4612-44e4-b1ed-0c1eaa9b814f";
+  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>name==="api_activity"?[{
+    requestId, model:"qwen3.8-27b-8k", time:"2026-12-10T12:00:00.000Z",
+    endpoint:"/v1/chat/completions", state:"finished", protocol:"HTTP", status:200, durationMs:1000,
+    inputTokens:124, outputTokens:12, cachedInputTokens:100,
+  }]:existing(name,args));
+  render(<App/>);
+  await screen.findByRole("heading",{name:"Serverübersicht"});
+  expect(screen.queryByRole("region",{name:"Systemstatus"})).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:"Monitoring"}));
+  expect(await screen.findByText("136 / 8.192 Token")).toBeTruthy();
+  expect(within(screen.getByRole("region",{name:"Prompt-Cache"})).getByText("100")).toBeTruthy();
+  fireEvent.click(await screen.findByRole("button",{name:/Chat.*HTTP.*124 Eingabe-Token/}));
+  expect((screen.getByRole("searchbox",{name:"Anfrage-ID suchen"}) as HTMLInputElement).value).toBe(requestId);
+  expect(screen.getByText(requestId)).toBeTruthy();
+  expect(screen.queryByRole("region",{name:"Systemstatus"})).toBeNull();
+ });
+
  it("shows GPU use and filtered request status without showing chat contents",async()=>{
   const previous=backend.invoke.getMockImplementation()!;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>name==="api_activity"?[{time:"2026-11-18T12:00:00.000Z",endpoint:"/v1/chat/completions",state:"finished",protocol:"HTTPS",status:200,durationMs:1500}]:name==="server_activity"?["Modellbearbeitung beendet"]:previous(name,args));
-  render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Aktivität"}));
-  expect(await screen.findByText(/12 % · VRAM 8.0 \/ 16.0 GiB/)).toBeTruthy();expect(await screen.findByText(/Übertragung beendet \(HTTP 200\)/)).toBeTruthy();expect(screen.getByText("Modellbearbeitung beendet")).toBeTruthy();
+  render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Monitoring"}));
+  expect(await within(screen.getByRole("region",{name:"Systemstatus"})).findByText("12 %")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button",{name:"Anfragen & Logs"}));
+  expect(await screen.findByText(/Übertragung beendet \(HTTP 200\)/)).toBeTruthy();expect(screen.getByText("Modellbearbeitung beendet")).toBeTruthy();
   fireEvent.change(screen.getByLabelText("Ereignisse filtern"),{target:{value:"api"}});expect(screen.queryByText("Modellbearbeitung beendet")).toBeNull();expect(screen.getByText(/Übertragung beendet \(HTTP 200\)/)).toBeTruthy();
  });
 
@@ -242,7 +310,8 @@ describe("Aktivität",()=>{
     errorOrigin:"upstream",errorCode:"upstream_response_parse_error",roles:["assistant","tool"],toolResults:1,
   }]:existing(name,args));
   render(<App/>);
-  fireEvent.click(await screen.findByRole("button",{name:"Aktivität"}));
+  fireEvent.click(await screen.findByRole("button",{name:"Monitoring"}));
+  fireEvent.click(screen.getByRole("button",{name:"Anfragen & Logs"}));
   expect(await screen.findByText(/Backend konnte die Modellausgabe nicht parsen/)).toBeTruthy();
   const request = screen.getByText("POST /v1/chat/completions");
   expect(within(request.parentElement!).getByText("568 ms")).toBeTruthy();
@@ -271,7 +340,8 @@ describe("Aktivität",()=>{
     return existing(name,args);
   });
   render(<App/>);
-  fireEvent.click(await screen.findByRole("button",{name:"Aktivität"}));
+  fireEvent.click(await screen.findByRole("button",{name:"Monitoring"}));
+  fireEvent.click(screen.getByRole("button",{name:"Anfragen & Logs"}));
   const search=await screen.findByRole("searchbox",{name:"Anfrage-ID suchen"});
   for(const entry of fixtures) {
     fireEvent.change(search,{target:{value:entry.requestId.toUpperCase()}});
@@ -323,7 +393,7 @@ describe("Allgemeine Einstellungen",()=>{
 
  it("switches between the default and a custom model folder while the server is stopped",async()=>{
   const defaultFolder="C:\\ProgramData\\Nemory Model Server\\models";
-  const customFolder="D:\\AI\\Models";
+  const customFolder="D:\\NMS-Fixture\\Models";
   localStorage.setItem("modelRoot",defaultFolder);
   backend.data={...backend.data,routerAvailable:false,apiAvailable:false,profiles:[]};
   const previous=backend.invoke.getMockImplementation()!;
@@ -380,18 +450,18 @@ describe("Allgemeine Einstellungen",()=>{
   expect((await within(form).findByRole("alert")).textContent).toContain("launcher.ps1");
   expect(input.getAttribute("aria-invalid")).toBe("true");
   expect(within(screen.getByRole("form",{name:"Modellordner"})).queryByRole("alert")).toBeNull();
-  expect(localStorage.getItem("serverRoot")).toBe("D:\\AI\\Server");
-  expect(localStorage.getItem("modelRoot")).toBe("D:\\AI\\Models");
+  expect(localStorage.getItem("serverRoot")).toBe("D:\\NMS-Fixture\\Server");
+  expect(localStorage.getItem("modelRoot")).toBe("D:\\NMS-Fixture\\Models");
   fireEvent.change(input,{target:{value:"E:\\Eingerichteter Server"}});
   expect(within(form).queryByRole("alert")).toBeNull();
   fireEvent.click(submit);
   await waitFor(()=>expect(localStorage.getItem("serverRoot")).toBe("E:\\Eingerichteter Server"));
-  expect(localStorage.getItem("modelRoot")).toBe("D:\\AI\\Models");
+  expect(localStorage.getItem("modelRoot")).toBe("D:\\NMS-Fixture\\Models");
  });
  it("saves independent autostart options and protected Hugging Face token",async()=>{
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Einstellungen"}));const server=await screen.findByRole("checkbox",{name:"Modellserver bei Windows-Anmeldung starten"});fireEvent.click(server);expect(screen.getByRole("checkbox",{name:"App bei Windows-Anmeldung öffnen"})).toHaveProperty("checked",false);
-  fireEvent.click(screen.getByRole("button",{name:"Autostart übernehmen"}));await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("set_startup_preferences",{serverRoot:"D:\\AI\\Server",preferences:{appStart:false,serverStart:true}}));
-  fireEvent.change(screen.getByLabelText(/Hugging-Face-Token/),{target:{value:"hf_test_secret"}});fireEvent.click(screen.getByRole("button",{name:"Token speichern"}));await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("save_hf_token",{serverRoot:"D:\\AI\\Server",token:"hf_test_secret"}));expect(JSON.stringify(localStorage)).not.toContain("hf_test_secret");
+  fireEvent.click(screen.getByRole("button",{name:"Autostart übernehmen"}));await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("set_startup_preferences",{serverRoot:"D:\\NMS-Fixture\\Server",preferences:{appStart:false,serverStart:true}}));
+  fireEvent.change(screen.getByLabelText(/Hugging-Face-Token/),{target:{value:"hf_test_secret"}});fireEvent.click(screen.getByRole("button",{name:"Token speichern"}));await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("save_hf_token",{serverRoot:"D:\\NMS-Fixture\\Server",token:"hf_test_secret"}));expect(JSON.stringify(localStorage)).not.toContain("hf_test_secret");
  });
 });
 describe("Modellkatalog",()=>{
@@ -448,7 +518,7 @@ describe("Modellkatalog",()=>{
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_package_download",expect.objectContaining({repo:"publisher/example-GGUF",modelFile:"variant/model-Q4_K_M-00001-of-00002.gguf",projectorFile:"mmproj-Q8.gguf",hfToken:null})));await waitFor(()=>{const persisted=localStorage.getItem("nmsPackagePlan");expect(persisted).toBeTruthy();expect(persisted).not.toContain("hfToken");});
  });
  it("offers the saved package after restarting the app without storing the HF token",async()=>{
-  const plan={repo:"publisher/example-GGUF",revision:"a".repeat(40),modelFile:"model-Q4_K_M.gguf",projectorFile:null,modelRoot:"D:\\AI\\Models",serverRoot:"D:\\AI\\Server"};localStorage.setItem("nmsPackagePlan",JSON.stringify(plan));
+  const plan={repo:"publisher/example-GGUF",revision:"a".repeat(40),modelFile:"model-Q4_K_M.gguf",projectorFile:null,modelRoot:"D:\\NMS-Fixture\\Models",serverRoot:"D:\\NMS-Fixture\\Server"};localStorage.setItem("nmsPackagePlan",JSON.stringify(plan));
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Downloads"}));fireEvent.click(await screen.findByRole("button",{name:"Paket fortsetzen"}));
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_package_download",expect.objectContaining({...plan,hfToken:null})));await waitFor(()=>{const persisted=localStorage.getItem("nmsPackagePlan");expect(persisted).toBeTruthy();expect(persisted).not.toContain("hfToken");});
  });
@@ -467,6 +537,81 @@ describe("Modellkatalog",()=>{
   expect(screen.getByText(/Die API-ID enthält 8K/)).toBeTruthy();fireEvent.change(screen.getByLabelText("Temperatur"),{target:{value:"0.4"}});fireEvent.change(screen.getByLabelText("Maximale Antwortlänge"),{target:{value:"100"}});
   fireEvent.click(screen.getByRole("button",{name:"Speichern"}));await answerConfirmation("Abbrechen");expect(backend.invoke).not.toHaveBeenCalledWith("set_profile_settings",expect.anything());
   fireEvent.click(screen.getByRole("button",{name:"Speichern"}));await answerConfirmation("Bestätigen");await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("set_profile_settings",expect.objectContaining({id:"qwen3.8-27b-8k",expected:expect.objectContaining({context:8192,gpuLayers:"99"}),settings:expect.objectContaining({context:4096,gpuLayers:"auto",temperature:0.4,maxTokens:100})})));
+ });
+ it("shows both runtimes in the model library and resets only the Strata overrides", async () => {
+   const base=initial();
+   backend.data={...base,profiles:[{...base.profiles[0],runtime:"strata"},base.profiles[1]]};
+   const previous=backend.invoke.getMockImplementation()!;
+   const runConfig="D:/NMS-Test/Server/strata/profiles/model.json";
+   backend.invoke.mockImplementation(async(name,args)=>{
+     const value=await previous(name,args);
+     return name==="get_profile_settings" ? {...value,strata:{runConfig,context:4096,parallel:2,env:{},options:{kv:"int8"}}} : value;
+   });
+   render(<App/>);
+   fireEvent.click(await screen.findByRole("button",{name:"Meine Modelle"}));
+   expect(await screen.findByRole("button",{name:/qwen3\.8-27b.*Strata/})).toBeTruthy();
+   expect(screen.getByRole("button",{name:/qwen3\.8-27b.*llama\.cpp/})).toBeTruthy();
+   fireEvent.click(screen.getByRole("button",{name:"Einstellungen für qwen3.8-27b-8k"}));
+   const form=within(await screen.findByRole("dialog",{name:"Modelleinstellungen"}));
+   expect(form.getByLabelText("Strata KV-Cache")).toHaveProperty("value","int8");
+   fireEvent.click(form.getByRole("button",{name:"Auf Modell-/Serverstandard setzen"}));
+   expect(form.getByLabelText("Strata KV-Cache")).toHaveProperty("value","");
+   expect(form.queryByDisplayValue(runConfig)).toBeNull();
+   fireEvent.click(form.getByRole("button",{name:"Speichern"}));
+   await answerConfirmation("Bestätigen");
+   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("set_profile_settings",expect.objectContaining({
+     settings:expect.objectContaining({context:8192,gpuLayers:"99",strata:{runConfig,env:{},options:{}}}),
+   })));
+ });
+ it("selects large contexts and downloads the required draft pack before saving DFlash2", async () => {
+   const base=initial();
+   backend.data={...base,profiles:[{...base.profiles[0],runtime:"strata"},base.profiles[1]]};
+   const previous=backend.invoke.getMockImplementation()!;
+   const runConfig="D:/NMS-Test/Server/strata/profiles/model.json";
+   let finishDownload: (()=>void)|undefined;
+   backend.invoke.mockImplementation(async(name,args)=>{
+     if(name==="strata_profile_features") return {family:"qwen4-35b-a3b",dflash2:false,dflash2Supported:true,mtp:true,loop:true,
+       vision:true,visionDevice:true,resourceProfiles:true,defaults:{}};
+     if(name==="estimate_strata_memory") return {context:32768,vramGiB:12,ramGiB:14,freeVramGiB:14,freeRamGiB:16,ssd:false,pleGiB:20};
+     if(name==="prepare_strata_dflash2") return new Promise<void>(resolve=>{finishDownload=resolve;});
+     const value=await previous(name,args);
+     return name==="get_profile_settings" ? {...value,strata:{runConfig,parallel:2,env:{},options:{},server:{mtp:true,loop:true}}} : value;
+   });
+   render(<App/>);
+   fireEvent.click(await screen.findByRole("button",{name:"Meine Modelle"}));
+   fireEvent.click(await screen.findByRole("button",{name:"Einstellungen für qwen3.8-27b-8k"}));
+   const form=within(await screen.findByRole("dialog",{name:"Modelleinstellungen"}));
+   const aboveModel=form.getByRole("button",{name:"512K"});
+   expect(aboveModel.getAttribute("data-above-model")).toBe("true");
+   fireEvent.click(aboveModel);
+   expect(form.getByLabelText("Kontextgröße in Token")).toHaveProperty("value","524288");
+   fireEvent.click(form.getByRole("button",{name:"1 Mio."}));
+   expect(form.getByLabelText("Kontextgröße in Token")).toHaveProperty("value","1048576");
+   fireEvent.click(form.getByRole("button",{name:"32K"}));
+   expect(form.getByLabelText("Kontextgröße in Token")).toHaveProperty("value","32768");
+   const drafting=form.getByRole("combobox",{name:"Vorausraten"});
+   const dflash=within(drafting).getByRole("option",{name:"DFlash2"});
+   expect(drafting).toHaveProperty("value","mtp");
+   expect(dflash).toHaveProperty("disabled",true);
+   fireEvent.change(form.getByLabelText("Parallele Anfragen"),{target:{value:"1"}});
+   await waitFor(()=>expect(dflash).toHaveProperty("disabled",false));
+   fireEvent.change(drafting,{target:{value:"dflash2"}});
+   fireEvent.change(form.getByLabelText("DFlash2-Mindestvertrauen"),{target:{value:"0.35"}});
+   fireEvent.change(form.getByRole("combobox",{name:/^Vision/}),{target:{value:"cpu"}});
+   fireEvent.click(form.getByRole("checkbox",{name:"Kontext nach freiem Speicher wählen"}));
+   expect(await form.findByText(/32.768 Token · ca. 12 GiB VRAM/)).toBeTruthy();
+   fireEvent.click(form.getByText("Erweiterte Strata-Einstellungen"));
+   const thinking=form.getByLabelText("Nachdenken bei Anthropic-Anfragen");
+   expect(within(thinking).getByRole("option",{name:"Nur auf Anfrage"})).toBeTruthy();
+   fireEvent.click(form.getByRole("button",{name:"Speichern"}));
+   await answerConfirmation("Bestätigen");
+   expect(await form.findByRole("progressbar",{name:"DFlash2-Paket wird geprüft …"})).toBeTruthy();
+   expect(backend.invoke).not.toHaveBeenCalledWith("set_profile_settings",expect.anything());
+   await act(async()=>finishDownload?.());
+   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("set_profile_settings",expect.objectContaining({
+     settings:expect.objectContaining({strata:{runConfig,context:32768,parallel:1,vision:"cpu",env:{},
+       options:{"draft-conf":"0.35"},server:{automatic_context:true,drafting:"dflash2",loop:false}}}),
+   })));
  });
  it("offers hardware recommendations only after opting in and applies one only to the draft", async () => {
   const previous = backend.invoke.getMockImplementation()!;
@@ -616,9 +761,9 @@ describe("Modellkatalog",()=>{
  });
 
  it("resets only the draft, preserves a projector, and can cancel without saving",async()=>{
-  const prev=backend.invoke.getMockImplementation()!;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>name==="get_profile_settings"?{context:8192,gpuLayers:"99",temperature:0.6,maxTokens:100,reasoning:"on",flashAttention:"off",projector:"D:/AI/Models/mmproj.gguf"}:prev(name,args));
+  const prev=backend.invoke.getMockImplementation()!;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>name==="get_profile_settings"?{context:8192,gpuLayers:"99",temperature:0.6,maxTokens:100,reasoning:"on",flashAttention:"off",projector:"D:/NMS-Fixture/Models/mmproj.gguf"}:prev(name,args));
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Meine Modelle"}));fireEvent.click(await screen.findByRole("button",{name:"Einstellungen für qwen3.8-27b-8k"}));expect(await screen.findByRole("dialog",{name:"Modelleinstellungen"})).toBeTruthy();
-  fireEvent.click(screen.getByRole("button",{name:/Auf Modell-\/Serverstandard setzen/}));expect(screen.getByLabelText("Kontextgröße in Token")).toHaveProperty("value","0");expect(screen.getByLabelText("Temperatur")).toHaveProperty("value","");expect(screen.getByLabelText("Vision-Zusatzdatei")).toHaveProperty("value","D:/AI/Models/mmproj.gguf");
+  fireEvent.click(screen.getByRole("button",{name:/Auf Modell-\/Serverstandard setzen/}));expect(screen.getByLabelText("Kontextgröße in Token")).toHaveProperty("value","0");expect(screen.getByLabelText("Temperatur")).toHaveProperty("value","");expect(screen.getByLabelText("Vision-Zusatzdatei")).toHaveProperty("value","D:/NMS-Fixture/Models/mmproj.gguf");
   fireEvent.click(screen.getByRole("button",{name:"Abbrechen"}));expect(screen.queryByRole("dialog",{name:"Modelleinstellungen"})).toBeNull();expect(backend.invoke).not.toHaveBeenCalledWith("set_profile_settings",expect.anything());
  });
  it("hides unconfirmed Reasoning and closes the modal with Escape",async()=>{
@@ -810,14 +955,14 @@ describe("Modellkatalog",()=>{
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("search_huggingface",{query:"qwen",task:null,author:"Qwen",sort:"likes",cursor:null}));
  });
  it("does not offer a known embedding file as chat",async()=>{
-  const previous=backend.invoke.getMockImplementation()!;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>name==="scan_model_files"?[{path:"D:\\AI\\Models\\embed.gguf",size:100,modelTask:"feature-extraction"}]:previous(name,args));
+  const previous=backend.invoke.getMockImplementation()!;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>name==="scan_model_files"?[{path:"D:\\NMS-Fixture\\Models\\embed.gguf",size:100,modelTask:"feature-extraction"}]:previous(name,args));
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Meine Modelle"}));expect(await screen.findByText(/Embeddings · Hugging Face/)).toBeTruthy();expect(screen.getByRole("button",{name:/zum Server hinzufügen/i})).toHaveProperty("disabled",true);
  });
  it.each([false,true])("keeps supplemental files out of the add-model list (main file: %s)", async hasModel => {
   const previous = backend.invoke.getMockImplementation()!;
-  const projector = "D:\\AI\\Models\\Vision\\mmproj-F16.gguf";
-  const orphan = "D:\\AI\\Models\\Extra\\MMPROJ-Q8.gguf";
-  const primary = "D:\\AI\\Models\\Vision\\model.gguf";
+  const projector = "D:\\NMS-Fixture\\Models\\Vision\\mmproj-F16.gguf";
+  const orphan = "D:\\NMS-Fixture\\Models\\Extra\\MMPROJ-Q8.gguf";
+  const primary = "D:\\NMS-Fixture\\Models\\Vision\\model.gguf";
   const files = [projector, orphan, ...(hasModel ? [primary] : [])];
   backend.invoke.mockImplementation(async (name,args) => name === "scan_model_files"
     ? files.map(path => ({path,size:100})) : previous(name,args));
@@ -842,7 +987,7 @@ describe("Modellkatalog",()=>{
   expect(screen.queryByText("Tool-Aufrufe: Unbekannt")).toBeNull();
   expect(screen.queryByText("Server-Kompatibilität ungeprüft")).toBeNull();
   fireEvent.click(screen.getByRole("button",{name:"Download"}));
-  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_download",expect.objectContaining({repo:"publisher/example-GGUF",file:"model-Q4_K_M.gguf",modelRoot:"D:\\AI\\Models",serverRoot:"D:\\AI\\Server"})));
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_download",expect.objectContaining({repo:"publisher/example-GGUF",file:"model-Q4_K_M.gguf",modelRoot:"D:\\NMS-Fixture\\Models",serverRoot:"D:\\NMS-Fixture\\Server"})));
  });
  it("shows sourced catalog capability hints in search and details",async()=>{
   const previous=backend.invoke.getMockImplementation()!;
@@ -889,7 +1034,7 @@ describe("Modellkatalog",()=>{
  });
  it("shows automatic registration without asking for profile fields",async()=>{
   const previous=backend.invoke.getMockImplementation()!;
-  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{if(name==="download_status")return [{id:"r/f",repo:"a/b",file:"model.gguf",status:"complete",downloaded:100,total:100,message:"SHA-256 geprüft. Modell automatisch hinzugefügt: model-8k",target:"D:/AI/Models/a/b/model.gguf"}];return previous(name,args)});
+  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{if(name==="download_status")return [{id:"r/f",repo:"a/b",file:"model.gguf",status:"complete",downloaded:100,total:100,message:"SHA-256 geprüft. Modell automatisch hinzugefügt: model-8k",target:"D:/NMS-Fixture/Models/a/b/model.gguf"}];return previous(name,args)});
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Downloads"}));
   expect(await screen.findByText(/Modell automatisch hinzugefügt/)).toBeTruthy();expect(screen.queryByLabelText("API-Profil-ID")).toBeNull();expect(screen.queryByRole("button",{name:/Profil anlegen/})).toBeNull();
  });
@@ -903,8 +1048,8 @@ describe("Modellkatalog",()=>{
   const repo="a/b", file="model.gguf";
   backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
    if(name==="download_status")return [{id:"file-1",packageFile:packageDownload,repo,file,status,downloaded:1024**3,total:2*1024**3,
-    bytesPerSecond:2.5*1024**2,message:"",target:"D:/AI/Models/a/b/model.gguf"}];
-   if(name==="package_status"&&packageDownload)return [{id:"package-1",repo,modelRoot:"D:/AI/Models",modelFile:file,status,currentFile:file,transferId:"file-1",completed:0,total:1,message:""}];
+    bytesPerSecond:2.5*1024**2,message:"",target:"D:/NMS-Fixture/Models/a/b/model.gguf"}];
+   if(name==="package_status"&&packageDownload)return [{id:"package-1",repo,modelRoot:"D:/NMS-Fixture/Models",modelFile:file,status,currentFile:file,transferId:"file-1",completed:0,total:1,message:""}];
    return previous(name,args);
   });
   render(<App/>);
@@ -932,7 +1077,7 @@ describe("Modellkatalog",()=>{
  it("shows both package transfers and pauses only the selected package",async()=>{
   const previous=backend.invoke.getMockImplementation()!;
   const entries=["a","b"].map((id,index)=>({
-    id,repo:"test/"+id,modelRoot:"D:/AI/Models",modelFile:"same.gguf",currentFile:"same.gguf",
+    id,repo:"test/"+id,modelRoot:"D:/NMS-Fixture/Models",modelFile:"same.gguf",currentFile:"same.gguf",
     transferId:"file-"+id,status:"downloading",completed:0,total:1,message:"",
     bytes:(index+1)*1024**3,
   }));
@@ -975,8 +1120,8 @@ describe("Modellkatalog",()=>{
  it("offers resuming and discarding a paused download",async()=>{
   const previous=backend.invoke.getMockImplementation()!;
   backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
-   if(name==="download_status")return [{id:"r/f",repo:"a/b",revision:"a".repeat(40),file:"model.gguf",status:"paused",downloaded:10,total:100,message:"",target:"D:/AI/Models/a/b/model.gguf"}];
-   if(name==="pending_downloads")return [{repo:"a/b",revision:"a".repeat(40),file:"model.gguf",target:"D:/AI/Models/a/b/model.gguf",downloaded:10,total:100}];
+   if(name==="download_status")return [{id:"r/f",repo:"a/b",revision:"a".repeat(40),file:"model.gguf",status:"paused",downloaded:10,total:100,message:"",target:"D:/NMS-Fixture/Models/a/b/model.gguf"}];
+   if(name==="pending_downloads")return [{repo:"a/b",revision:"a".repeat(40),file:"model.gguf",target:"D:/NMS-Fixture/Models/a/b/model.gguf",downloaded:10,total:100}];
    if(name==="discard_download")return "Verworfen";
    return previous(name,args);
   });
@@ -986,7 +1131,7 @@ describe("Modellkatalog",()=>{
   fireEvent.click(screen.getByRole("button",{name:"Teildatei verwerfen"}));await answerConfirmation("Bestätigen");await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("discard_download",{id:"r/f"}));
  });
  it("omits an EAGLE3 auxiliary file from local model candidates",async()=>{
-  const previous=backend.invoke.getMockImplementation()!;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{if(name==="scan_model_files")return [{path:"D:\\AI\\Models\\eagle3-gpt-oss-20b-BF16.gguf",size:100}];return previous(name,args)});
+  const previous=backend.invoke.getMockImplementation()!;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{if(name==="scan_model_files")return [{path:"D:\\NMS-Fixture\\Models\\eagle3-gpt-oss-20b-BF16.gguf",size:100}];return previous(name,args)});
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Meine Modelle"}));expect(await screen.findByText("Keine weiteren GGUF-Dateien gefunden.")).toBeTruthy();expect(screen.queryByRole("button",{name:/eagle3.*zum Server hinzufügen/i})).toBeNull();
  });
  it("adds a local profile while the server is stopped",async()=>{
@@ -1009,7 +1154,7 @@ describe("Modellkatalog",()=>{
   expect(within(document.querySelector(".confirm-modal[open]") as HTMLElement).getByText(/Modelltyp unbekannt/)).toBeTruthy();
   expect(backend.invoke).not.toHaveBeenCalledWith("add_bulk_models",expect.anything());
   await answerConfirmation("Modelle hinzufügen");
-  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("add_bulk_models",expect.objectContaining({serverRoot:"D:\\AI\\Server",modelRoot:"D:\\AI\\Models",expected:expect.objectContaining({configSha256:"abc"})})));
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("add_bulk_models",expect.objectContaining({serverRoot:"D:\\NMS-Fixture\\Server",modelRoot:"D:\\NMS-Fixture\\Models",expected:expect.objectContaining({configSha256:"abc"})})));
  });
  it("does not add models when the combined confirmation is cancelled",async()=>{
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Meine Modelle"}));
@@ -1029,7 +1174,7 @@ it("saves last-model and idle settings without selecting a profile",async()=>{
   fireEvent.click(toggle);fireEvent.change(screen.getByLabelText("Modell bei Inaktivität entladen"),{target:{value:"15"}});
   expect(backend.invoke).not.toHaveBeenCalledWith("set_model_lifecycle",expect.anything());
   fireEvent.click(screen.getByRole("button",{name:"Modellbetrieb übernehmen"}));
-  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("set_model_lifecycle",{serverRoot:"D:\\AI\\Server",settings:{loadLastModel:false,idleMinutes:15}}));
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("set_model_lifecycle",{serverRoot:"D:\\NMS-Fixture\\Server",settings:{loadLastModel:false,idleMinutes:15}}));
 });
 it("shows a sleeping profile and allows waking or unloading it",async()=>{
  const data=initial();data.profiles[0].state="sleeping";backend.data=data;
@@ -1097,15 +1242,15 @@ it("renews the certificate for the entered address after confirmation",async()=>
   });
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"API & Zugang"}));
   const ip=await screen.findByLabelText("Netzwerkadresse");
-  fireEvent.change(ip,{target:{value:"192.168.178.21"}});
+  fireEvent.change(ip,{target:{value:"10.42.0.21"}});
   const renew=screen.getByRole("button",{name:"Zertifikat erneuern"});
   fireEvent.click(renew);
-  expect(await screen.findByText(/wird für 192\.168\.178\.21 erstellt/)).toBeTruthy();
+  expect(await screen.findByText(/wird für 10\.42\.0\.21 erstellt/)).toBeTruthy();
   await answerConfirmation("Abbrechen");
   expect(backend.invoke).not.toHaveBeenCalledWith("renew_network_certificate",expect.anything());
   fireEvent.click(renew);
   await answerConfirmation("Erneuern");
-  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("renew_network_certificate",expect.objectContaining({settings:expect.objectContaining({lanAddress:"192.168.178.21"})})));
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("renew_network_certificate",expect.objectContaining({settings:expect.objectContaining({lanAddress:"10.42.0.21"})})));
   expect(await screen.findByText("B".repeat(64))).toBeTruthy();
 });
 
@@ -1113,7 +1258,7 @@ it("shows the public certificate and exports only on click",async()=>{
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"API & Zugang"}));
   const button=await screen.findByRole("button",{name:"Zertifikat speichern"});await waitFor(()=>expect(button).not.toHaveProperty("disabled",true));
   expect(screen.getByText("A".repeat(64))).toBeTruthy();fireEvent.click(button);
-  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("export_certificate",{serverRoot:"D:\\AI\\Server"}));
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("export_certificate",{serverRoot:"D:\\NMS-Fixture\\Server"}));
   fireEvent.click(screen.getByText("Wie richte ich HTTPS auf einem anderen Gerät ein?"));fireEvent.click(screen.getByRole("button",{name:"Zertifikat erklärt"}));
   const guide=await screen.findByTitle("Nemory Model Server Handbuch");expect(guide.getAttribute("sandbox")).toBe("allow-same-origin");expect(guide.getAttribute("srcdoc")).toContain("HTTPS und das Serverzertifikat");const doc=document.implementation.createHTMLDocument("Handbuch");
   doc.body.innerHTML='<span id="guide-app-version" hidden></span><nav><a href="#zertifikat">HTTPS</a></nav><article><section id="zertifikat">Zertifikat</section></article>';
@@ -1155,17 +1300,17 @@ it("keeps other active key buttons visually stable while creating a key",async()
 
 it("checks runtime updates automatically and on request and labels preview builds",async()=>{
  const previous=backend.invoke.getMockImplementation()!;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>name==="check_runtime_update"?{currentBuild:12496,latestBuild:12532,isPrerelease:true,updateAvailable:true,cudaUpdateAvailable:false,cudaDigest:"a".repeat(64)}:previous(name,args));
- render(<App/>);fireEvent.click(await screen.findByRole("button",{name:"Einstellungen"}));expect(await screen.findByText("Laufzeit-Update verfügbar")).toBeTruthy();expect(screen.getByText(/Vorabversion/)).toBeTruthy();expect(backend.invoke).toHaveBeenCalledWith("check_runtime_update",{serverRoot:"D:\\AI\\Server"});fireEvent.click(screen.getByRole("button",{name:"Auf Updates prüfen"}));await waitFor(()=>expect(backend.invoke.mock.calls.filter(call=>call[0]==="check_runtime_update")).toHaveLength(2));
+ render(<App/>);fireEvent.click(await screen.findByRole("button",{name:"Einstellungen"}));expect(await screen.findByText("Laufzeit-Update verfügbar")).toBeTruthy();expect(screen.getByText(/Vorabversion/)).toBeTruthy();expect(backend.invoke).toHaveBeenCalledWith("check_runtime_update",{serverRoot:"D:\\NMS-Fixture\\Server"});fireEvent.click(screen.getByRole("button",{name:"Auf Updates prüfen"}));await waitFor(()=>expect(backend.invoke.mock.calls.filter(call=>call[0]==="check_runtime_update")).toHaveLength(2));
 });
 
 it("asks again after reinstall even when old paths exist, then remembers the confirmed installation",async()=>{
-  localStorage.setItem("serverRoot","D:\\AI\\Server");localStorage.setItem("modelRoot","D:\\AI\\Models");localStorage.setItem("nmsSetupInstallation","old-installation");
+  localStorage.setItem("serverRoot","D:\\NMS-Fixture\\Server");localStorage.setItem("modelRoot","D:\\NMS-Fixture\\Models");localStorage.setItem("nmsSetupInstallation","old-installation");
   const previous=backend.invoke.getMockImplementation()!;
   backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>name==="setup_options"?{installed:true,available:true,installationId:"new-installation",serverRoot:"E:\\New Server",modelRoot:"E:\\New Models"}:previous(name,args));
   render(<App/>);expect(await screen.findByRole("heading",{name:"Server einrichten"})).toBeTruthy();
   expect(backend.invoke).not.toHaveBeenCalledWith("reconcile_auto_models",expect.anything());
-  expect((screen.getByLabelText("Serverordner") as HTMLInputElement).value).toBe("D:\\AI\\Server");
-  expect((screen.getByLabelText("Modellordner") as HTMLInputElement).value).toBe("D:\\AI\\Models");
+  expect((screen.getByLabelText("Serverordner") as HTMLInputElement).value).toBe("D:\\NMS-Fixture\\Server");
+  expect((screen.getByLabelText("Modellordner") as HTMLInputElement).value).toBe("D:\\NMS-Fixture\\Models");
   fireEvent.click(screen.getByRole("button",{name:"Einrichtung übernehmen"}));
   await waitFor(()=>expect(localStorage.getItem("nmsSetupInstallation")).toBe("new-installation"));
   expect(backend.invoke).not.toHaveBeenCalledWith("setup_new_instance",expect.anything());
@@ -1193,8 +1338,8 @@ it("lets a fresh installed app explicitly use an existing server without provisi
   backend.updateListeners.clear();const previous=backend.invoke.getMockImplementation()!;
   backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>name==="setup_options"?{installed:true,available:true,serverRoot:"E:\\New Server",modelRoot:"E:\\Models"}:previous(name,args));
   render(<App/>);fireEvent.click(await screen.findByRole("radio",{name:"Vorhandene Einrichtung verwenden"}));
-  fireEvent.change(screen.getByLabelText("Serverordner"),{target:{value:"D:\\AI\\Server"}});fireEvent.change(screen.getByLabelText("Modellordner"),{target:{value:"D:\\AI\\Models"}});
-  fireEvent.click(screen.getByRole("button",{name:"Einrichtung übernehmen"}));await waitFor(()=>expect(localStorage.getItem("serverRoot")).toBe("D:\\AI\\Server"));
+  fireEvent.change(screen.getByLabelText("Serverordner"),{target:{value:"D:\\NMS-Fixture\\Server"}});fireEvent.change(screen.getByLabelText("Modellordner"),{target:{value:"D:\\NMS-Fixture\\Models"}});
+  fireEvent.click(screen.getByRole("button",{name:"Einrichtung übernehmen"}));await waitFor(()=>expect(localStorage.getItem("serverRoot")).toBe("D:\\NMS-Fixture\\Server"));
   expect(backend.invoke).not.toHaveBeenCalledWith("setup_new_instance",expect.anything());
 });
 
@@ -1214,7 +1359,7 @@ it("selects setup folders without saving them and leaves the path unchanged on c
   expect((screen.getByLabelText("Modellordner") as HTMLInputElement).value).toBe("E:\\Old Models");
   expect(backend.invoke).not.toHaveBeenCalledWith("setup_new_instance",expect.anything());
   fireEvent.click(screen.getByRole("button",{name:"Einrichtung übernehmen"}));
-  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("setup_new_instance",{serverRoot:"D:\\Chosen Server",modelRoot:"E:\\Old Models",lanAddress:"192.168.178.10"}));
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("setup_new_instance",{serverRoot:"D:\\Chosen Server",modelRoot:"E:\\Old Models",lanAddress:"10.42.0.10"}));
 });
 
 it("fails closed when an installed server runtime is missing",async()=>{
@@ -1346,7 +1491,7 @@ it.each(["llama","cuda"] as const)("shows both runtime states and installs the s
   fireEvent.click(action);
   await answerConfirmation("Installieren");
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("install_runtime_update",{
-    serverRoot:"D:\\AI\\Server",component,expectedBuild:12541,expectedCudaDigest:status.cudaDigest,
+    serverRoot:"D:\\NMS-Fixture\\Server",component,expectedBuild:12541,expectedCudaDigest:status.cudaDigest,
     onProgress:expect.objectContaining({onmessage:expect.any(Function)}),
   }));
   const row=within(table).getByRole("rowheader",{name:component==="llama"?/llama\.cpp/:/CUDA/}).closest("tr")!;
@@ -1454,6 +1599,104 @@ it("offers a runtime retry if the automatic check fails",async()=>{
   await waitFor(()=>expect(screen.getAllByText("Aktuell")).toHaveLength(2));
 });
 
+it("keeps Strata in the runtime table and rereads its local status using the shared check",async()=>{
+  const fallback=backend.invoke.getMockImplementation()!;
+  let version:string|null=null;
+  backend.invoke.mockImplementation(async(name,args)=>{
+    if (name==="get_strata_runtime_status") return {...await fallback(name,args),controlFound:version!==null,controlVersion:version};
+    if (name==="check_strata_update") return null;
+    return fallback(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Einstellungen"}));
+  const table=within(screen.getByRole("table",{name:"Laufzeit-Updates"}));
+  expect(await table.findByText("Strata Control fehlt")).toBeTruthy();
+  version="v0.2.29";
+  fireEvent.click(await screen.findByRole("button",{name:"Auf Updates prüfen"}));
+  expect(await table.findByText("Strata Control gefunden")).toBeTruthy();
+  expect(table.getByText(version)).toBeTruthy();
+  expect(table.queryByText("Strata-Details")).toBeNull();
+  expect(table.queryByRole("button",{name:/Strata.*installieren/i})).toBeNull();
+});
+
+it("checks installed Strata at startup and on the shared schedule, and updates it with the other runtimes",async()=>{
+  const fallback=backend.invoke.getMockImplementation()!;
+  const installed={controlVersion:"0.1.78",engineVersion:"0.1.73",qwen4Version:"0.1.77"};
+  const current={...installed,installed:true,updateAvailable:false,sequence:154};
+  const update={...current,qwen4Version:"0.1.78",updateAvailable:true,sequence:155};
+  let offer=current;
+  backend.invoke.mockImplementation(async(name,args)=>{
+    if(name==="get_strata_runtime_status") return {controlFound:true,runtimeReady:true,controlVersion:installed.controlVersion,managed:installed};
+    if(name==="check_strata_update")return offer;
+    if(name==="install_strata_update")return {...update,updateAvailable:false};
+    return fallback(name,args);
+  });
+  render(<App/>);
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("check_strata_update",{serverRoot:"D:\\NMS-Fixture\\Server"}));
+  fireEvent.click(await screen.findByRole("button",{name:"Einstellungen"}));
+  const row=within(await screen.findByRole("row",{name:/^Strata/}));
+  expect(await row.findByText("Aktuell")).toBeTruthy();
+  offer=update;
+  await act(async()=>{for(const receive of [...backend.updateListeners])receive();});
+  expect(await row.findByText("Qwen4 0.1.78")).toBeTruthy();
+  expect(await screen.findByText("Ein Update für Strata ist verfügbar.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button",{name:"Alle aktualisieren"}));
+  await answerConfirmation("Installieren");
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("install_strata_update",expect.objectContaining({expectedSequence:155})));
+  expect(await row.findByText("Aktuell")).toBeTruthy();
+});
+
+it("shows a failed Strata feed check for an installed runtime and retries it manually",async()=>{
+  const fallback=backend.invoke.getMockImplementation()!;
+  let checks=0;
+  backend.invoke.mockImplementation(async(name,args)=>{
+    if(name==="get_strata_runtime_status")return {runtimeReady:true,controlFound:true,controlVersion:"0.1.78"};
+    if(name==="check_strata_update"){
+      if(++checks===1)throw "Die Strata-Release-Quelle ist nicht erreichbar.";
+      return {installed:true,updateAvailable:false,controlVersion:"0.1.78",sequence:154};
+    }
+    return fallback(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Einstellungen"}));
+  const row=within(await screen.findByRole("row",{name:/^Strata/}));
+  expect(await row.findByText("Status nicht verfügbar")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button",{name:"Auf Updates prüfen"}));
+  expect(await row.findByText("Aktuell")).toBeTruthy();
+});
+
+it.each([false,true])("offers a signed Strata install or repair only after confirmation (repair=%s)",async(repairRequired)=>{
+  const fallback=backend.invoke.getMockImplementation()!;
+  const release={sequence:149,controlVersion:"0.1.75.2",engineVersion:"0.1.73",qwen4Version:"0.1.75.1",updateAvailable:true,installed:repairRequired,repairRequired};
+  backend.invoke.mockImplementation(async(name,args)=>{
+    if(name==="check_strata_update")return release;
+    if(name==="install_strata_update")return {...release,updateAvailable:false,installed:true,repairRequired:false};
+    return fallback(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Einstellungen"}));
+  const table=within(screen.getByRole("table",{name:"Laufzeit-Updates"}));
+  fireEvent.click(await table.findByRole("button",{name:repairRequired?"Strata reparieren":"Strata installieren"}));
+  expect(backend.invoke).not.toHaveBeenCalledWith("install_strata_update",expect.anything());
+  await answerConfirmation("Installieren");
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("install_strata_update",
+    expect.objectContaining({expectedSequence:149,serverRoot:"D:\\NMS-Fixture\\Server"})));
+});
+
+it("searches tagged Strata repositories without sending the GGUF model type filter",async()=>{
+  const fallback=backend.invoke.getMockImplementation()!;
+  const repo="publisher/native-strata";
+  backend.invoke.mockImplementation(async(name,args)=>name==="search_strata_catalogue" ?
+    {models:[{id:repo}],nextCursor:null}:fallback(name,args));
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Modellkatalog"}));
+  fireEvent.change(screen.getByLabelText("Modellformat"),{target:{value:"strata"}});
+  fireEvent.change(screen.getByPlaceholderText("Modelle suchen, z. B. Qwen"),{target:{value:"native"}});
+  fireEvent.click(screen.getByRole("button",{name:"Suchen"}));
+  expect(await screen.findByRole("button",{name:new RegExp(repo)})).toBeTruthy();
+  expect(backend.invoke).toHaveBeenCalledWith("search_strata_catalogue",{query:"native",author:null,sort:"downloads",cursor:null});
+});
+
 it("offers a first runtime installation in the dashboard and changes to server controls after installation",async()=>{
   const fallback=backend.invoke.getMockImplementation()!;
   const offer={runtimeMissing:true,currentBuild:null,latestBuild:12541,updateAvailable:true,cudaUpdateAvailable:true,cudaDigest:"a".repeat(64)};
@@ -1476,7 +1719,7 @@ it("offers a first runtime installation in the dashboard and changes to server c
   expect(within(confirmation).getByText("llama.cpp und die passende CUDA-Laufzeit herunterladen und installieren?")).toBeTruthy();
   fireEvent.click(within(confirmation).getByRole("button",{name:"Installieren"}));
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("install_runtime_update",expect.objectContaining({component:"llama",expectedBuild:12541,expectedCudaDigest:offer.cudaDigest})));
-  expect(await screen.findByText("Laufzeiten aktuell")).toBeTruthy();
+  expect(await screen.findByText("Geprüfte Laufzeiten aktuell")).toBeTruthy();
   fireEvent.click(screen.getByRole("button",{name:"Übersicht"}));
   expect(screen.getByRole("button",{name:"Server starten"})).toBeTruthy();
 });
@@ -1646,7 +1889,7 @@ describe("language and sidebar status", () => {
     expect(active.classList.contains("working")).toBe(true);
     expect(within(sidebar).getByRole("status").textContent).toBe("Läuft");
     backend.data.liveModelActivity = false;
-    const idle = await within(sidebar).findByRole("img",{name:"Keine Modellaktivität"});
+    const idle = await within(sidebar).findByRole("img",{name:"Keine Modellaktivität"},{timeout:2000});
     expect(idle.classList.contains("working")).toBe(false);
     fireEvent.click(within(sidebar).getByRole("button",{name:"Übersicht"}));
     expect(screen.getByText("Bereit",{selector:".activity-indicator small"})).toBeTruthy();
@@ -1674,7 +1917,8 @@ describe("language and sidebar status", () => {
     backend.data.liveModelPhase = undefined;
     backend.data.liveModelActivity = false;
     await waitFor(() => expect(status.textContent).toBe("Status unbekannt"));
-    fireEvent.click(screen.getByRole("button", {name: "Aktivität"}));
+    fireEvent.click(screen.getByRole("button", {name: "Monitoring"}));
+    fireEvent.click(screen.getByRole("button",{name:"Anfragen & Logs"}));
     expect(await screen.findByText(/121 Eingabe-Token · 57 Ausgabe-Token/)).toBeTruthy();
   });
 
@@ -1689,6 +1933,7 @@ describe("language and sidebar status", () => {
     backend.invoke.mockImplementation(async (name:string, args:Record<string,string>) =>
       name==="prompt_cache_action" ? {limitMiB:5120,profiles:[{id:snapshot.profiles[0].id,bytes:1024**3}]} : fallback(name,args));
     const {container}=render(<App/>);
+    fireEvent.click(await screen.findByRole("button",{name:"Monitoring"}));
     const memory=await screen.findByRole("region",{name:"Modellspeicher"});
     expect(await within(memory).findByText("16,0 GiB zugewiesen")).toBeTruthy();
     expect(within(memory).getByText("GPU 1 · 8,0 GiB")).toBeTruthy();

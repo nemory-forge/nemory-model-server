@@ -1,7 +1,7 @@
 {
   "name": "app",
   "private": true,
-  "version": "1.0.25",
+  "version": "1.0.26",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "vitest run src --environment jsdom",
-    "test:gateway": "node --test network/gateway.test.cjs network/model-startup.test.cjs network/model-memory.test.cjs network/prompt-cache.test.cjs network/profile-metadata.test.cjs network/profile-context.test.cjs network/profile-management.test.cjs network/profile-presets.test.cjs network/runtime-profile.test.cjs network/log-retention.test.cjs"
+    "test:gateway": "node --test network/gateway.test.cjs network/model-startup.test.cjs network/model-memory.test.cjs network/prompt-cache.test.cjs network/profile-metadata.test.cjs network/profile-context.test.cjs network/profile-management.test.cjs network/profile-presets.test.cjs network/runtime-profile.test.cjs network/log-retention.test.cjs network/strata-runtime.test.cjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

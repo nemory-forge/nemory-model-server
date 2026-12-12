@@ -52,7 +52,7 @@ it("offers removal while explaining that user data stays",async()=>{
 });
 
 it("previews actual locations and requires explicit confirmation before removing data",async()=>{
- const locations={serverRoots:["D:\\AI\\Server"],modelRoots:["D:\\AI\\Models"],profileFiles:["D:\\AI\\Models\\model.gguf"]};
+ const locations={serverRoots:["D:\\NMS-Fixture\\Server"],modelRoots:["D:\\NMS-Fixture\\Models"],profileFiles:["D:\\NMS-Fixture\\Models\\model.gguf"]};
  mocked.invoke.mockImplementation(async(name:string)=>name==="installer_info"?{defaultDir:"E:\\Nemory",version:"0.1.0",mode:"uninstall",dataLocations:locations}:name==="prepare_uninstall_data"?{...locations,serverFiles:3,modelFiles:1,appDataRoot:null,appDataFiles:0}:[]);
  render(<InstallerWizard/>);const checkbox=await screen.findByRole("checkbox",{name:"Serverdaten entfernen"});expect((checkbox as HTMLInputElement).checked).toBe(false);fireEvent.click(checkbox);await screen.findByText(/Serverdateien: 3/);fireEvent.click(screen.getByRole("checkbox",{name:"Modelle entfernen"}));
  expect(await screen.findByText(/Serverdateien: 3/)).toBeTruthy();expect(screen.getByText(/Modelle: D:/)).toBeTruthy();fireEvent.click(screen.getByRole("button",{name:"Deinstallieren"}));expect(await screen.findByRole("dialog",{name:"Daten endgültig entfernen?"})).toBeTruthy();expect(mocked.invoke).not.toHaveBeenCalledWith("installer_uninstall",expect.anything());fireEvent.click(within(screen.getByRole("dialog",{name:"Daten endgültig entfernen?"})).getByRole("button",{name:"Abbrechen"}));fireEvent.click(screen.getByRole("button",{name:"Deinstallieren"}));fireEvent.click(screen.getByRole("button",{name:"Endgültig entfernen"}));await waitFor(()=>expect(mocked.invoke).toHaveBeenCalledWith("installer_uninstall",{removeServer:true,removeModels:true,progress:expect.anything()}));
@@ -63,7 +63,7 @@ it("does not offer complete removal when locations are unknown",async()=>{
 });
 
 it.each([[true,false],[false,true],[true,true]])("passes independent removal choices %s %s",async(server,models)=>{
- const locations={serverRoots:["D:\\AI\\Server"],modelRoots:["D:\\AI\\Models"],profileFiles:[]};
+ const locations={serverRoots:["D:\\NMS-Fixture\\Server"],modelRoots:["D:\\NMS-Fixture\\Models"],profileFiles:[]};
  mocked.invoke.mockImplementation(async(name:string)=>name==="installer_info"?{defaultDir:"E:\\Nemory",version:"0.1.0",mode:"uninstall",dataLocations:locations}:name==="prepare_uninstall_data"?{...locations,serverFiles:1,modelFiles:1,appDataRoot:null,appDataFiles:0}:[]);
  render(<InstallerWizard/>);await screen.findByRole("checkbox",{name:"Serverdaten entfernen"});
  if(server){fireEvent.click(screen.getByRole("checkbox",{name:"Serverdaten entfernen"}));await screen.findByText(/Serverdateien: 1/)}

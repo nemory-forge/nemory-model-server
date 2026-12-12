@@ -81,8 +81,8 @@ test("shows two simultaneously loaded profiles and unloads the selected GPU only
   ]} busy={false} onAction={action} status={state=>state}/>);
   const first = within(screen.getByRole("article",{name:"GPU 1 · GeForce"}));
   const second = within(screen.getByRole("article",{name:"GPU 2 · Radeon"}));
-  expect(within(first.getByLabelText("Modell für GPU 1")).getByRole("option").textContent).toBe("nvidia-chat");
-  expect(within(second.getByLabelText("Modell für GPU 2")).getByRole("option").textContent).toBe("radeon-chat");
+  expect(within(first.getByLabelText("Modell für GPU 1")).getByRole("option").textContent).toBe("nvidia-chat · llama.cpp");
+  expect(within(second.getByLabelText("Modell für GPU 2")).getByRole("option").textContent).toBe("radeon-chat · llama.cpp");
   expect(first.getByText("65 %")).toBeTruthy();
   expect(first.getByText("10,0 / 16,0 GiB")).toBeTruthy();
   expect(first.getByText("Aktiv")).toBeTruthy();
@@ -99,7 +99,7 @@ test("keeps telemetry and model selection together with a single GPU",()=>{
   const action=vi.fn();
   render(<GpuOverview gpus={[{slot:1,backend:"cuda",device:"CUDA0",build:"b123",name:"GeForce"}]}
     profiles={[
-      {id:"first",state:"loaded",gpuSlot:1,loadedContext:4096,slotBusy:false},
+      {id:"first",runtime:"strata",state:"loaded",gpuSlot:1,loadedContext:4096,slotBusy:false},
       {id:"second",state:"unloaded",gpuSlot:1,loadedContext:null},
     ]} adapters={[
       {name:"GeForce",vendor:0x10de,percent:0,dedicatedTotalBytes:16*1024**3,dedicatedUsedBytes:8*1024**3,sharedUsedBytes:0},
@@ -107,6 +107,8 @@ test("keeps telemetry and model selection together with a single GPU",()=>{
   expect(screen.getAllByRole("article")).toHaveLength(1);
   const card = within(screen.getByRole("article",{name:"GPU 1 · GeForce"}));
   expect(card.getByText("0 %")).toBeTruthy();
+  expect(card.getByText(/first · Strata · loaded/)).toBeTruthy();
+  expect(card.getByRole("option",{name:"first · Strata"})).toBeTruthy();
   fireEvent.change(card.getByLabelText("Modell für GPU 1"),{target:{value:"second"}});
   fireEvent.click(card.getByRole("button",{name:"Auf GPU 1 laden"}));
   expect(action).toHaveBeenCalledExactlyOnceWith("second","load");

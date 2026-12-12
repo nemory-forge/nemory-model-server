@@ -19,13 +19,18 @@ const {contextPath,ContextError,validContext,managementPermission,createContextC
 const {createProfileManagement, ProfileError, labels, record, managePath, duplicatePath, preflightPath, loadStatusPath, cachePath} = require('./profile-management.cjs');
 const {createPromptCache, cacheSession, cacheSessionHeader} = require('./prompt-cache.cjs');
 const responsesEndpoints = new Set(['/v1/responses', '/responses']);
+const anthropicMessagesPath = '/v1/messages';
 const chatCountPath = '/v1/chat/completions/input_tokens';
 const chatCompletionPaths = new Set(['/v1/chat/completions','/chat/completions']);
 const tokenPreflightPath = '/nms/models/token-preflight';
 const tokenReadPaths = new Set(['/apply-template','/tokenize',chatCountPath,'/chat/completions/input_tokens',
   '/v1/responses/input_tokens','/responses/input_tokens','/v1/messages/count_tokens',tokenPreflightPath]);
-const inferenceEndpoints = new Set(['/v1/chat/completions', '/chat/completions', '/v1/completions', '/completions', '/completion', '/v1/embeddings', '/embeddings', '/v1/rerank', '/rerank', '/reranking', ...responsesEndpoints]);
-const generationEndpoints = new Set([...chatCompletionPaths, ...responsesEndpoints, '/v1/completions', '/completions', '/completion']);
+const inferenceEndpoints = new Set(['/v1/chat/completions', '/chat/completions', '/v1/completions', '/completions', '/completion', '/v1/embeddings', '/embeddings', '/v1/rerank', '/rerank', '/reranking', anthropicMessagesPath, ...responsesEndpoints]);
+const generationEndpoints = new Set([...chatCompletionPaths, ...responsesEndpoints, anthropicMessagesPath, '/v1/completions', '/completions', '/completion']);
+const strataGenerationPaths = new Set([...chatCompletionPaths, ...responsesEndpoints, anthropicMessagesPath]);
+const strataOperations = Object.freeze({chatCompletions:true,responses:true,anthropicMessages:true,anthropicTokenCount:true,
+  embeddings:false,reasoningVerification:false,exactTokenPreflight:false,promptCacheManagement:false,temporaryOverrides:false});
+const strataReasoningUnavailable = Object.freeze({state:'complete',outcome:'unsupported',verified:false});
 const activityPath = '/nms/model-activity';
 const localProfilePath = '/nms/local/profile-files';
 const gpuDrainPath = '/nms/local/gpu-drain';
@@ -74,7 +79,7 @@ function modelPathIdentity(encoded) {
 const catalogueIdentityFields=['displayName','quantization','revision','type','description'];
 const catalogueCapabilityFields=['nmsGpuSlot','nmsPromptCacheEnabled','limits','modalities','capabilities','nmsReasoningSource',
   'generationDefaults','contextOptions','contextProfiles','modelArchitecture','parameterLabel','parameterCount','runtimeSettings',
-  'nmsGpuDevices','nmsGpuAssignmentMissing','nmsConfiguredGpuSlot'];
+  'nmsGpuDevices','nmsGpuAssignmentMissing','nmsConfiguredGpuSlot','nmsRuntime','nmsOperations'];
 const normalizedWorkerReads=new Set(['/v1/models','/models','/props']);
 
 function normalizeWorkerRead(req,url) {
@@ -404,6 +409,10 @@ async function forwardSse(back, res, trace, inspect, encoded) {
       if (event === 'error' || parsed?.error || parsed?.type === 'error') {
         return fail(upstreamErrorCode(parsed,'upstream_stream_error'));
       }
+      if (trace.endpoint === anthropicMessagesPath && (parsed?.type ?? event) === 'message_stop') {
+        terminal = frame;
+        return;
+      }
       if (responses && parsed && typeof parsed === 'object') {
         const type = parsed?.type ?? event;
         if (type === 'response.failed' || type === 'response.cancelled') {
@@ -451,7 +460,7 @@ async function forwardSse(back, res, trace, inspect, encoded) {
   }
 }
 
-function handler(internalPort, emit = emitApi, worker, profileMetadata) {
+function handler(internalPort, emit = emitApi, worker, profileMetadata, privateKey) {
   return (req,res,buffered) => {
     const trace = beginTrace(req,res,emit);
     markWorker(trace,worker);
@@ -481,17 +490,29 @@ function handler(internalPort, emit = emitApi, worker, profileMetadata) {
     } else if (buffered && diagnosticRoutes.has(trace.endpoint) && trace.messageCount === undefined && buffered.length <= limit) readShape(buffered);
 
     const inspect = object => {
-      const usage = object?.usage;
+      const usage = object?.usage ?? object?.message?.usage;
       const inputTokens = usage?.prompt_tokens ?? usage?.input_tokens;
       const outputTokens = usage?.completion_tokens ?? usage?.output_tokens;
+      const cachedTokens = usage?.prompt_tokens_details?.cached_tokens ?? usage?.input_tokens_details?.cached_tokens
+        ?? usage?.cache_read_input_tokens;
       if (Number.isSafeInteger(inputTokens) && inputTokens >= 0) trace.inputTokens = inputTokens;
       if (Number.isSafeInteger(outputTokens) && outputTokens >= 0) trace.outputTokens = outputTokens;
+      if (Number.isSafeInteger(cachedTokens) && cachedTokens >= 0) trace.cachedInputTokens = cachedTokens;
+      const {prompt_per_second, predicted_per_second} = object?.timings ?? {};
+      if (Number.isFinite(prompt_per_second) && prompt_per_second > 0) trace.promptTokensPerSecond = prompt_per_second;
+      if (Number.isFinite(predicted_per_second) && predicted_per_second > 0) trace.tokensPerSecond = predicted_per_second;
       const finish = object?.choices?.[0]?.finish_reason;
       if (['stop','length','tool_calls','function_call','content_filter'].includes(finish)) trace.finishReason = finish;
       if (object?.error && typeof object.error === 'object') markUpstreamError(trace,upstreamErrorCode(object));
     };
     const headers = {...req.headers,host:'127.0.0.1:'+internalPort,'accept-encoding':'identity'};
     delete headers.connection;
+    if (privateKey) {
+      headers.authorization = 'Bearer ' + privateKey;
+      delete headers['x-api-key'];
+      delete headers.cookie;
+      delete headers.origin;
+    }
     if (buffered && headers['content-length'] !== undefined) headers['content-length'] = String(buffered.length);
     if (trace) {
       headers['x-request-id'] = trace.requestId;
@@ -755,9 +776,11 @@ function workerAvailable(worker) {
   return !worker.child || (worker.child.exitCode === null && worker.child.signalCode === null);
 }
 
-function isAllowed(req, keys) {
+function isAllowed(req, keys, anthropic = false) {
   if (!keys.length) return true;
-  const actual = Buffer.from(String(req.headers.authorization || ''));
+  const authorization = req.headers.authorization ??
+    (anthropic && typeof req.headers['x-api-key'] === 'string' ? 'Bearer ' + req.headers['x-api-key'] : '');
+  const actual = Buffer.from(String(authorization));
   return keys.some(key => {
     const expected = Buffer.from('Bearer ' + key);
     return actual.length === expected.length && timingSafeEqual(actual, expected);
@@ -884,7 +907,7 @@ function maintenanceGate(isBusy,emit) {
 
 async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy = handler, emit, budget, reload, localProfileRoot,
     sharedProfiles, promptCache, profileMetadata, verifyReasoning, reasoningVerificationTimeoutMs=60000,
-    contextConfiguration, authorizeManagement, profileManagement, authorizeAdvanced, check = checkBudget, estimate = estimateHost, freeRam, log = console.log}) {
+    contextConfiguration, authorizeManagement, profileManagement, authorizeAdvanced, check = checkBudget, estimate = estimateHost, freeRam, log = console.log, strata}) {
   let routes = new Map();
   let reloadInFlight;
   let profileMutation;
@@ -892,6 +915,8 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
   const workerQueues = new Map();
   const activeRequests = new Map();
   const activeGenerations = new Map();
+  const modelSessions = new Map();
+  const observedModels = new Map();
   const loadedMemory = new Map();
   const unloadingWorkers = new Set();
   const workerSlots = workers.map(worker=>worker.slot);
@@ -916,17 +941,45 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     if (worker.mode==='separate' && assigned && !workerSlots.includes(assigned)) {
       throw new RoutedRequestError(409,'profile_gpu_unavailable','Die diesem Profil zugeordnete Grafikkarte ist nicht verfügbar.');
     }
+    if (profile.has('# nms-strata')) {
+      throw new RoutedRequestError(409,'strata_profile_operation_unavailable','Diese Profiloperation ist mit Strata noch nicht verfügbar.');
+    }
     const issue=runtimeProfile.checkFiles(worker.root,profile) ?? runtimeProfile.checkRuntime(profile,worker.runtimeOptions);
     if (issue) throw new MemoryAdmissionError(issue.code,issue.message,issue.details);
   };
   let inferenceRequests = 0;
   let lastInferenceEnd = -Infinity;
   let queue = Promise.resolve();
+  let listSequence = 0;
   const list = async worker => {
     if (!workerAvailable(worker)) throw Error('GPU-Instanz ist beendet.');
+    const revision = ++listSequence;
     const response = await fetchJson(worker.port,'/v1/models',headers());
     if (!Array.isArray(response.data)) throw Error('Modellliste ist ungültig.');
-    return response;
+    const result = strata ? strata.list(worker,response) : response;
+    if (revision > (observedModels.get(worker) ?? 0)) {
+      observedModels.set(worker, revision);
+      const previous = modelSessions.get(worker);
+      const sessions = new Map();
+      for (const model of result.data) {
+        if (typeof model.id !== 'string' || model.nmsRuntime === 'strata') continue;
+        const existing = previous?.get(model.id);
+        if (model.status?.value === 'sleeping' && existing) {
+          sessions.set(model.id, existing);
+        } else if (model.status?.value === 'loaded') {
+          const args = model.status.args;
+          const index = Array.isArray(args) ? args.indexOf('--port') : -1;
+          const port = index < 0 ? 0 : Number(args[index + 1]);
+          if (Number.isInteger(port) && port > 0 && port <= 65535) {
+            sessions.set(model.id, existing?.port === port ? existing : {
+              port, totals:{inputTokens:0,outputTokens:0,cachedInputTokens:0,requests:0,usageReported:0,cacheReported:0},
+            });
+          }
+        }
+      }
+      modelSessions.set(worker, sessions);
+    }
+    return result;
   };
   const handlers = new Map(workers.map(w => [w.slot, proxy(w.port,emit,w)]));
   function updateRoutes(snapshots, preservedCacheOwners) {
@@ -958,6 +1011,68 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
 
   const state = (models, id) => models.find(model => model.id === id)?.status?.value;
 
+  const strataSamples = new WeakMap();
+  function sampleStrata(instance, maxAge) {
+    const now = performance.now();
+    const previous = strataSamples.get(instance);
+    if (previous && (!previous.done || now - previous.at < maxAge)) return previous.result;
+    const pending = {at:now, done:false, result:null};
+    strataSamples.set(instance, pending);
+    const auth = {authorization:'Bearer '+instance.key};
+    pending.result = fetchJson(instance.port,'/metrics',auth,undefined,900).catch(() => null).then(async metrics => {
+      // Older Control builds provide only the basic activity endpoint. Keep
+      // both private responses inside the gateway and retain numeric fields only.
+      const live = metrics?.live;
+      const status = live ? null : await fetchJson(instance.port,'/status',auth,undefined,900).catch(() => null);
+      const busy = live ? ['reading','generating'].includes(live.state) : status?.busy === true;
+      const phase = live?.state === 'reading' ? 'prefill' :
+        live?.state === 'generating' || busy && status?.generated > 0 ? 'decode' : undefined;
+      const rate = live?.tok_s ?? status?.tokens_per_s;
+      const promptRate = live?.prefill_tok_s_mean;
+      const inputTokens = live?.prompt_tokens ?? status?.prompt_tokens;
+      const outputTokens = live?.generated ?? status?.generated;
+      const engine = metrics?.engine;
+      const latest = metrics?.requests?.[0];
+      const conversationCache = metrics?.conversation_cache;
+      const totals = metrics?.totals;
+      const nonNegativeInteger = value => Number.isSafeInteger(value) && value >= 0;
+      const usageTotals = [totals?.requests,totals?.prompt_tokens,totals?.output_tokens].every(nonNegativeInteger) ? {
+        requests:totals.requests, inputTokens:totals.prompt_tokens, outputTokens:totals.output_tokens,
+        ...(nonNegativeInteger(totals.reused) ? {cachedInputTokens:totals.reused} : {}),
+        ...(nonNegativeInteger(latest?.reused) ? {lastCachedInputTokens:latest.reused} : {}),
+      } : undefined;
+      const placement = {};
+      const mappedMiB = engine?.vram?.per_device?.['0']?.mapped_mib;
+      if (Number.isFinite(mappedMiB) && mappedMiB >= 0) placement.gpuMappedMiB = mappedMiB;
+      if (Number.isSafeInteger(engine?.vram_experts) && engine.vram_experts >= 0) placement.gpuExperts = engine.vram_experts;
+      if (Number.isSafeInteger(engine?.host_experts) && engine.host_experts >= 0) placement.hostExperts = engine.host_experts;
+      for (const [key, value] of Object.entries({
+        gpuExpertSlots:engine?.expert_slots_primary ?? engine?.expert_slots,
+        totalExperts:engine?.experts,
+        expertCacheMiB:engine?.expert_cache_mib,
+        conversationCacheMiB:conversationCache?.budget_mib ?? engine?.conversation_cache_mib ?? engine?.slot_cache_mib,
+        conversationCacheSlots:conversationCache?.slots ?? engine?.conversation_cache_slots,
+        conversationCacheDiskMiB:conversationCache?.disk_mib,
+        conversationCacheDiskLimitMiB:conversationCache?.disk_cap_mib,
+      })) {
+        if (Number.isFinite(value) && value >= 0) placement[key] = value;
+      }
+      if (typeof conversationCache?.enabled === 'boolean') placement.conversationCacheEnabled = conversationCache.enabled;
+      if (typeof conversationCache?.disk_on === 'boolean') placement.conversationCacheDiskEnabled = conversationCache.disk_on;
+      if (Number.isFinite(latest?.file_mb) && latest.file_mb >= 0) placement.fileReadMb = latest.file_mb;
+      return {
+        phase,
+        rate:phase !== 'prefill' && busy && Number.isFinite(rate) && rate >= 0 ? rate : undefined,
+        promptRate:phase === 'prefill' && Number.isFinite(promptRate) && promptRate >= 0 ? promptRate : undefined,
+        lastPromptRate:phase === 'decode' && Number.isFinite(promptRate) && promptRate >= 0 ? promptRate : undefined,
+        usage:busy && [inputTokens,outputTokens].every(value=>Number.isSafeInteger(value)&&value>=0) ? {inputTokens,outputTokens} : undefined,
+        usageTotals,
+        placement:Object.keys(placement).length ? placement : null,
+      };
+    }).finally(()=>{pending.done=true;});
+    return pending.result;
+  }
+
   function observeLoadedMemory(worker, models) {
     if (!localProfileRoot || !worker.devices?.length) return null;
     const model = models.find(item => item.status?.value === 'loaded');
@@ -981,7 +1096,6 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
   }
 
   async function captureLoadedMemory(worker) {
-    if (!localProfileRoot || !worker.devices?.length) return;
     const snapshot = await list(worker).catch(() => null);
     if (snapshot) await observeLoadedMemory(worker, snapshot.data);
   }
@@ -1156,7 +1270,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
         Object.hasOwn(payload,'reasoning_effort') || (record(payload.chat_template_kwargs) &&
           ['enable_thinking','reasoning_effort'].some(key=>Object.hasOwn(payload.chat_template_kwargs,key)))) return payload;
     const value=profileManagement.reasoningDefault(profileManagement.read(),id);
-    if (value===null) return payload;
+    if (value===null || strata?.settingsFor(worker,id)) return payload;
     const capability=profileMetadata(worker,{id}).capabilities?.reasoning;
     if (!capability?.options?.includes(value)) return payload;
     if (capability.parameter==='reasoning_effort') return {...payload,reasoning_effort:value};
@@ -1174,6 +1288,9 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     }
     if (req.method === 'POST' && inferenceEndpoints.has(pathname)) {
       inferenceRequests++;
+      const sessions = modelSessions.get(worker);
+      const counters = id ? sessions?.get(id)?.totals
+        : sessions?.size === 1 ? sessions.values().next().value.totals : undefined;
       let generation;
       if (id && generationEndpoints.has(pathname)) {
         generation = activeGenerations.get(worker);
@@ -1186,6 +1303,21 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
       const finish = () => {
         res.off('finish', finish);
         res.off('close', finish);
+        if (counters) {
+          const event = responseTrace.get(res);
+          counters.requests++;
+          if (event?.inputTokens != null && event.outputTokens != null) {
+            counters.inputTokens += event.inputTokens;
+            counters.outputTokens += event.outputTokens;
+            counters.usageReported++;
+          }
+          delete counters.lastCachedInputTokens;
+          if (event?.cachedInputTokens != null) {
+            counters.cachedInputTokens += event.cachedInputTokens;
+            counters.lastCachedInputTokens = event.cachedInputTokens;
+            counters.cacheReported++;
+          }
+        }
         inferenceRequests--;
         if (generation && --generation.requests === 0 && activeGenerations.get(worker) === generation) {
           activeGenerations.delete(worker);
@@ -1194,6 +1326,12 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
       };
       res.once('finish', finish);
       res.once('close', finish);
+    }
+    const instance = strata?.lookup(worker,id);
+    if (instance) {
+      if (bytes && req.method === 'POST') bytes = Buffer.from(JSON.stringify({...JSON.parse(bytes.toString('utf8')),model:instance.id}));
+      if (pathname === '/chat/completions' || pathname === '/responses') req.url = '/v1' + req.url;
+      return handler(instance.port,emit,worker,undefined,instance.key)(req,res,bytes);
     }
     handlers.get(worker.slot)(req,res,bytes);
   }
@@ -1205,15 +1343,30 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
       if (!generation.sampling && now - generation.requestAt >= 1000) {
         generation.sampling = true;
         generation.requestAt = now;
+        const instance = strata?.lookup(worker,generation.id);
+        if (instance) {
+          void sampleStrata(instance, 900).then(sample => {
+            generation.rate=sample.rate;
+            generation.promptRate=sample.promptRate;
+            generation.lastPromptRate=sample.lastPromptRate;
+            generation.phase=sample.phase;
+            generation.usage=sample.usage;
+            generation.sampledAt=performance.now();
+          }).catch(()=>{generation.rate=undefined;generation.promptRate=undefined;generation.lastPromptRate=undefined;generation.phase=undefined;generation.usage=undefined;})
+            .finally(()=>{generation.sampling=false;});
+        } else {
         const path = '/slots?' + new URLSearchParams({model:generation.id,autoload:'false'});
         void fetchJson(worker.port, path, headers(), undefined, 900).then(slots => {
           const counts = new Map();
           let inputTokens = 0, outputTokens = 0, hasUsage = false, usageIncomplete = false;
+          let prefill = false, decode = false;
           for (const slot of Array.isArray(slots) ? slots : []) {
             const next = Array.isArray(slot?.next_token) ? slot.next_token[0] : slot?.next_token;
             if (slot?.is_processing === true && Number.isSafeInteger(slot.id) &&
                 Number.isSafeInteger(slot.id_task) && Number.isSafeInteger(next?.n_decoded) && next.n_decoded >= 0) {
-              counts.set(`${slot.id}:${slot.id_task}`, next.n_decoded);
+              counts.set(`${slot.id}:${slot.id_task}`, {decoded:next.n_decoded, processed:slot.n_prompt_tokens_processed});
+              if (next.n_decoded > 0) decode = true;
+              else prefill = true;
               // n_prompt_tokens is the growing sequence length in llama.cpp.
               // Once generating, processed plus cached tokens describes the input.
               if (next.n_decoded > 0) {
@@ -1228,23 +1381,35 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           }
           const sampledAt = performance.now();
           const interval = sampledAt - generation.sampledAt;
-          let tokens = 0;
+          let tokens = 0, promptTokens = 0;
           for (const [task, count] of counts) {
             const before = generation.counts.get(task);
-            if (before !== undefined && count > before) tokens += count - before;
+            if (!before) continue;
+            if (count.decoded > before.decoded) tokens += count.decoded - before.decoded;
+            if (count.decoded === 0 && before.decoded === 0 && Number.isSafeInteger(count.processed) &&
+                Number.isSafeInteger(before.processed) && count.processed > before.processed) {
+              promptTokens += count.processed - before.processed;
+            }
           }
           generation.rate = tokens && interval > 0 && interval < 2600 ? tokens * 1000 / interval : undefined;
+          generation.promptRate = promptTokens && interval > 0 && interval < 2600 ? promptTokens * 1000 / interval : undefined;
+          generation.phase = decode ? 'decode' : prefill ? 'prefill' : undefined;
           generation.usage = hasUsage && !usageIncomplete ? {inputTokens,outputTokens} : undefined;
           generation.counts = counts;
           generation.sampledAt = sampledAt;
         }).catch(() => {
           generation.rate = undefined;
+          generation.promptRate = undefined;
+          generation.phase = undefined;
           generation.usage = undefined;
           generation.counts.clear();
         }).finally(() => { generation.sampling = false; });
+        }
       }
-      if ((generation.rate || generation.usage) && now - generation.sampledAt < 2300) {
-        rates.push({gpuSlot:worker.slot, ...(generation.rate && {tokensPerSecond:generation.rate}), ...generation.usage});
+      if ((generation.rate != null || generation.promptRate != null || generation.usage || generation.phase) && now - generation.sampledAt < 2300) {
+        rates.push({gpuSlot:worker.slot, sampledAt:Math.round(performance.timeOrigin + generation.sampledAt),
+          phase:generation.phase, tokensPerSecond:generation.rate, promptTokensPerSecond:generation.promptRate,
+          lastPromptTokensPerSecond:generation.lastPromptRate, ...generation.usage});
       }
     }
     return rates.sort((first, second) => first.gpuSlot - second.gpuSlot);
@@ -1257,8 +1422,10 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     let slots;
     if (model.status.value === 'loaded') {
       // A client can disconnect before llama.cpp has actually stopped generating.
-      slots = await fetchJson(worker.port,
-        '/slots?model=' + encodeURIComponent(model.id) + '&autoload=false', headers()).catch(() => null);
+      const instance = strata?.lookup(worker,model.id);
+      slots = await fetchJson(instance?.port ?? worker.port,
+        '/slots?model=' + encodeURIComponent(model.id) + '&autoload=false',
+        instance ? {authorization:'Bearer ' + instance.key} : headers()).catch(() => null);
       if (!Array.isArray(slots) || !slots.length || slots.some(slot => typeof slot?.is_processing !== 'boolean')) {
         throw new MemoryAdmissionError('model_switch_idle_unknown',
           'Der Server konnte nicht bestätigen, dass das aktuelle Modell inaktiv ist.');
@@ -1280,7 +1447,8 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     unloadingWorkers.add(worker);
     try {
       try {
-        await fetchJson(worker.port, '/models/unload', headers(), {model:model.id});
+        if (strata?.lookup(worker,model.id)) await strata.stop();
+        else await fetchJson(worker.port, '/models/unload', headers(), {model:model.id});
       } catch (_) {
         throw new MemoryAdmissionError('model_switch_unload_failed', 'Das aktuelle Modell konnte nicht entladen werden.');
       }
@@ -1299,6 +1467,10 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     }
   }
 
+  async function loadStrata(worker, id, canceled, launch) {
+    await strata.load(worker,id,launch ?? strata.prepare(worker,id,strata.settingsFor(worker,id)),canceled);
+  }
+
   function loadShared(worker, id, canceled = () => false, progress = () => {}) {
     return exclusive(async () => {
       if (canceled()) return false;
@@ -1312,13 +1484,34 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
       }
       const profile = (sharedProfiles?.(worker) ?? (worker.runtimeOptions && worker.presetPath ? readProfiles(worker.presetPath) : budget?.(worker)))?.get(id.toLowerCase());
       const common = !!sharedProfiles || worker.mode==='shared' || !!(profile && runtimeProfile.needsMemoryAdmission(worker.root ?? '.',profile));
-      checkRuntimeProfile(worker,profile);
+      const strataProfile = strata?.settingsFor(worker,id);
+      let launch;
+      if (strataProfile) {
+        try {
+          launch = strata.prepare(worker,id,strataProfile);
+          await strata.verifyLaunch?.(launch,canceled);
+        }
+        catch (error) {
+          log('Strata-Konfiguration: ' + (error.code ?? error.message));
+          throw new RoutedRequestError(409,'strata_prepare_failed','Strata-Konfiguration oder Laufzeit ist für dieses Profil nicht verfügbar. Bitte Serverlogs prüfen.');
+        }
+      } else checkRuntimeProfile(worker,profile);
       const incumbent = models.find(model => model.id !== id && ['loaded','sleeping'].includes(model.status?.value));
-      if ((profile || !sharedProfiles) && incumbent) {
+      if ((launch || profile || !sharedProfiles) && incumbent) {
         progress('unloading');
         if (!await unloadIdle(worker, incumbent, canceled)) return false;
       }
       if (canceled()) return false;
+      if (launch) {
+        progress('loading');
+        try { await loadStrata(worker,id,canceled,launch); }
+        catch (error) {
+          log('Strata-Start: ' + (error.code ?? error.message));
+          if (canceled()) return false;
+          throw new RoutedRequestError(503,'strata_load_failed','Strata konnte das Modell nicht laden. Bitte Serverlogs prüfen.');
+        }
+        return true;
+      }
       progress('checking');
       const amount = await check(worker.root, profile,
         (root, item) => estimate(root,item,{...memoryOptions(worker),shared:common}), freeRam, common);
@@ -1654,7 +1847,10 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
             }
             if (presetSaved) replacePreset(file,original,{expected:updated});
             if (presetAttempted) await changePresets(original);
-            for (const {worker,model,context} of unloaded) await activateContext(worker,model.id,context);
+            for (const {worker,model,context} of unloaded) {
+              if (strata?.settingsFor(worker,model.id)) await loadStrata(worker,model.id,()=>false);
+              else await activateContext(worker,model.id,context);
+            }
           } catch {
             throw new ProfileError(503,'profile_restore_failed','Die vorherige Modellkonfiguration konnte nicht vollständig wiederhergestellt werden.');
           }
@@ -1871,7 +2067,15 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
         const metadata = {...(profileMetadata ? profileMetadata(worker,model,saved) : {}),
           ...(savedConfig && labels(savedConfig,model.id))};
         const runtimeSettings = runtimeProfiles?.get(model.id.toLowerCase());
-        if (runtimeSettings) {
+        if (model.nmsRuntime === "strata") {
+          metadata.nmsRuntime = "strata";
+          metadata.nmsOperations=strataOperations;
+          // llama.cpp probes and cache records do not describe the Strata engine.
+          for (const key of ['capabilities','generationDefaults','nmsReasoningSource','contextOptions','limits']) delete metadata[key];
+          const context = strata.settingsFor(worker,model.id)?.settings?.context;
+          if (context > 0) metadata.limits = {configuredContextTokens:context};
+        }
+        if (runtimeSettings && model.nmsRuntime !== "strata") {
           metadata.runtimeSettings = runtimeProfile.settingsForApi(runtimeSettings,worker.runtimeOptions,model.status?.value === 'loaded');
           const assigned=Number(runtimeSettings.get('# nms-gpu-slot'));
           if (assigned) {
@@ -1911,7 +2115,17 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
       }
       metadata.nmsGpuSlot=worker.slot;
       if (memory?.id===model.id) metadata.nmsLoadedMemory=memory.report;
-      if (enabled) metadata.nmsPromptCacheEnabled=enabled.has(model.id.toLowerCase());
+      if (local && model.nmsRuntime === 'strata' && model.status?.value === 'loaded') {
+        const instance = strata.lookup(worker,model.id);
+        if (Number.isSafeInteger(instance?.child?.pid) && instance.child.pid > 0) metadata.nmsStrataControlPid = instance.child.pid;
+        const sample = instance && await sampleStrata(instance, 4000);
+        if (sample?.placement) metadata.nmsStrataPlacement = sample.placement;
+        if (sample?.usageTotals) metadata.nmsUsage = sample.usageTotals;
+      } else if (local && ['loaded','sleeping'].includes(model.status?.value)) {
+        const session = modelSessions.get(worker)?.get(model.id);
+        if (session) metadata.nmsUsage = session.totals;
+      }
+      if (enabled && model.nmsRuntime !== "strata") metadata.nmsPromptCacheEnabled=enabled.has(model.id.toLowerCase());
       return local ? {...model,...metadata} : networkModel(model,metadata);
     }));
     return data;
@@ -1927,7 +2141,8 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
       if (retiredManagementPath(url.pathname)) return sendMissingRoute(req,res);
       const requestKeys = keys();
       const localCatalogue=privateCatalogueRequests.has(req);
-      if (!localCatalogue && !isAllowed(req, requestKeys)) {
+      const anthropic = [anthropicMessagesPath, '/v1/messages/count_tokens'].includes(url.pathname);
+      if (!localCatalogue && !isAllowed(req, requestKeys, anthropic)) {
         req.resume();
         return sendJson(res,401,{error:{code:'invalid_api_key',message:'Ein gültiger API-Schlüssel ist erforderlich.'}});
       }
@@ -1952,6 +2167,14 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
         req.url=url.pathname+url.search;
       }
       const readModelRequest=limit=>scopedModelRequest(req,pathModel,limit);
+      const isStrataRoute = id => {
+        const route = routes.get(id);
+        return route && strata?.settingsFor(route.worker,route.id);
+      };
+      const strataProfile = pathModel && isStrataRoute(pathModel);
+      if (strataProfile && [preflightPath, contextPath, cachePath, managePath, duplicatePath].includes(url.pathname)) {
+        throw new RoutedRequestError(501,'strata_profile_operation_unavailable','Diese Profiloperation ist mit Strata noch nicht verfügbar.');
+      }
       if (url.pathname === tokenPreflightPath && req.method !== 'POST') {
         req.resume();
         res.setHeader('Allow','POST');
@@ -1968,11 +2191,11 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
         return sendJson(res,403,{error:{code:'prompt_cache_managed',message:'Cache-Dateien werden von Nemory Model Server verwaltet.'}});
       }
       if (profileManagement && url.pathname === cachePath && promptCache) return await remoteCache(req,res,url,trace);
-      if ((profileManagement || canVerifyReasoning) && url.pathname === loadStatusPath && req.method==='GET') {
+      if ((strataProfile || profileManagement || canVerifyReasoning) && url.pathname === loadStatusPath && req.method==='GET') {
         const route=selectProfile(url.searchParams.get('model'));
         const model=(await list(route.worker)).data.find(model=>model.id===route.id);
         const phase=loadProgress.get(route.id);
-        const verification=canVerifyReasoning ? reasoningStatus(route.worker,route.id) : undefined;
+        const verification=strataProfile ? strataReasoningUnavailable : canVerifyReasoning ? reasoningStatus(route.worker,route.id) : undefined;
         res.setHeader('Cache-Control','no-store');
         return sendJson(res,200,{model:route.id,gpuSlot:route.worker.slot,state:model?.status?.value ?? 'unknown',
           ...(phase && (phase!=='loaded' || model?.status?.value==='loaded') && {phase}),
@@ -2050,6 +2273,10 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
         bytes=input.bytes;
         payload=input.payload;
         selected=input.model || selected;
+        if (explicitLoad && isStrataRoute(selected) &&
+            (Object.hasOwn(payload ?? {},'overrides') || Object.hasOwn(payload ?? {},'contextTokens'))) {
+          throw new RoutedRequestError(501,'strata_profile_operation_unavailable','Diese Profiloperation ist mit Strata noch nicht verfügbar.');
+        }
         if (explicitLoad && Object.hasOwn(payload ?? {},'verifyReasoning')) {
           if (typeof payload.verifyReasoning!=='boolean') {
             throw new RoutedRequestError(400,'invalid_model_request','verifyReasoning muss true oder false sein.');
@@ -2057,7 +2284,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           if (payload.verifyReasoning && (Object.hasOwn(payload,'overrides') || Object.hasOwn(payload,'contextTokens'))) {
             throw new RoutedRequestError(400,'invalid_model_request','Die Reasoning-Prüfung benötigt die gespeicherten Profileinstellungen.');
           }
-          if (payload.verifyReasoning && !canVerifyReasoning) {
+          if (payload.verifyReasoning && !canVerifyReasoning && !isStrataRoute(selected)) {
             throw new RoutedRequestError(501,'reasoning_verification_unavailable',reasoningErrors.unavailable);
           }
         }
@@ -2084,6 +2311,9 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
       markWorker(trace,worker);
       if (!workerAvailable(worker)) throw Error('GPU-Instanz ist beendet.');
       if (req.method==='GET' && url.searchParams.get('autoload')==='false' && ['/props','/slots'].includes(url.pathname)) {
+        if (route && strata?.settingsFor(worker,route.id) && !strata.lookup(worker,route.id)) {
+          throw new RoutedRequestError(409,'model_not_loaded','Das Strata-Modell ist nicht geladen.');
+        }
         // Status polling can run alongside verification without claiming the worker or waking the model.
         return proxyRequest(worker,req,res,bytes,url.pathname,route?.id);
       }
@@ -2099,6 +2329,9 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
             throw new RoutedRequestError(409,'model_not_loaded','Für die Tokenprüfung muss das Modell bereits geladen sein.');
           }
           if (res.destroyed) return;
+          if (strata?.settingsFor(worker,id) && url.pathname !== '/v1/messages/count_tokens') {
+            throw new RoutedRequestError(501,'strata_endpoint_unavailable','Diese API-Funktion ist für Strata in NMS noch nicht verfügbar.');
+          }
           trace.model = id;
           if (url.pathname === tokenPreflightPath) {
             const effective=applyReasoningDefault(worker,id,payload);
@@ -2116,13 +2349,28 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
             };
             res.once('finish',release);
             res.once('close',release);
-            proxyRequest(worker,req,res,bytes,url.pathname);
+            proxyRequest(worker,req,res,bytes,url.pathname,id);
           });
         });
       }
       const modelPost = req.method === 'POST' && !['/models/unload','/props'].includes(url.pathname);
       const canLoad = modelPost || (req.method === 'GET' && url.searchParams.has('model') && url.searchParams.get('autoload') !== 'false');
-      let cachesEnabled = promptCache && route && promptCache.enabledFor(worker);
+      const wantsStrata = route && strata?.settingsFor(worker,route.id);
+      if (wantsStrata && url.pathname === '/metrics' && !controlRequests.has(req)) {
+        return sendMissingRoute(req,res);
+      }
+      if (wantsStrata && url.pathname === '/models/unload' && !strata.lookup(worker,route.id)) {
+        return sendJson(res,200,{success:true});
+      }
+      if (wantsStrata && !['/models/load','/models/unload','/props','/slots','/metrics',
+        '/v1/messages/count_tokens',tokenPreflightPath,...strataGenerationPaths].includes(url.pathname)) {
+        throw new RoutedRequestError(501,'strata_endpoint_unavailable','Diese API-Funktion ist für Strata in NMS noch nicht verfügbar.');
+      }
+      if (!route && strata && modelPost && (strata.lookup(worker) ||
+          [...routes.values()].some(entry=>entry.worker===worker && strata.settingsFor(worker,entry.id)))) {
+        throw new RoutedRequestError(400,'model_required','Bitte die API-Modell-ID des Strata-Profils angeben.');
+      }
+      let cachesEnabled = !wantsStrata && promptCache && route && promptCache.enabledFor(worker);
       if (explicitLoad && payload?.verifyReasoning && route) {
         const existing=reasoningQueue.get(worker.slot);
         const status=existing?.id===route.id && reasoningStatus(worker,route.id);
@@ -2132,7 +2380,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           return sendJson(res,200,{success:true,reasoningVerification:status});
         }
       }
-      if ((sharedProfiles || cachesEnabled || contextConfiguration || profileManagement || canVerifyReasoning) && route) {
+      if ((wantsStrata || strata?.lookup(worker) || sharedProfiles || cachesEnabled || contextConfiguration || profileManagement || canVerifyReasoning) && route) {
         const canceled = () => res.destroyed;
         const locked = advancedIn(worker.slot) ? workers : [worker];
         const queuedAt = performance.now();
@@ -2155,7 +2403,11 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           if (explicitLoad) {
             if (temporaryContexts.has(worker.slot) && !await exclusive(()=>restoreTemporary(worker,canceled))) return;
             if (await trackedLoad(worker,route.id,canceled)) {
-              const verification=payload?.verifyReasoning ? queueReasoning(worker,route.id,trace.requestId) : undefined;
+              // Older Nemory Code clients request a verification for all profiles.
+              // Complete their load workflow, without publishing an unverified reasoning capability.
+              const verification=payload?.verifyReasoning ? wantsStrata
+                ? strataReasoningUnavailable
+                : queueReasoning(worker,route.id,trace.requestId) : undefined;
               sendJson(res,200,{success:true,...(verification && {reasoningVerification:verification})});
             }
             return;
@@ -2204,6 +2456,9 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           if (canceled()) return;
           // Claim the request before allowing another request on this worker to switch models.
           holdRequest(worker,res);
+          if (wantsStrata && !strata.lookup(worker,route.id)) {
+            throw new RoutedRequestError(409,'model_not_loaded','Das Strata-Modell ist nicht geladen.');
+          }
           proxyRequest(worker,req,res,bytes,url.pathname,route.id,payload);
         });
       } else if (!route && workers.length===1 && modelPost && inferenceEndpoints.has(url.pathname) &&
@@ -2457,7 +2712,7 @@ if (require.main===module) {
     const remember=makeRecorder(configDir);
     const gpu=managed ? require('./gpu-runtime.cjs') : null;
     let workers=[], servers=[], trackers=[], stopDiscovery=()=>{}, stopWatching=()=>{};
-    let stopping=false, lastTrackerWarning=0, customGuard;
+    let stopping=false, lastTrackerWarning=0, customGuard, strata;
     const stop=async()=>{
       if (stopping) return;
       stopping=true;
@@ -2466,7 +2721,8 @@ if (require.main===module) {
       stopDiscovery();
       trackers.forEach(stopTracker=>stopTracker());
       for (const server of servers) server.close();
-      if (gpu) await gpu.stopWorkers(workers,headers);
+      try { await strata?.stop(); }
+      finally { if (gpu) await gpu.stopWorkers(workers,headers); }
       logs?.close();
       process.exit(0);
     };
@@ -2484,7 +2740,8 @@ if (require.main===module) {
           platform:'Windows x64',api_base:'/v1',gpuMode:settings.mode,
           gpus:workers.flatMap(({devices,slot,build})=>devices.map(device=>({...device,build,workerSlot:slot})))};
         const profileMetadata=createProfileMetadata(root);
-        customGuard=await multiGpuHandler(workers,{keys,headers,info,fetchJson:gpu.jsonRequest,budget:w=>readBudgets(w.presetPath),localProfileRoot:root,
+        strata=require("./strata-runtime.cjs").createStrataRuntime(root,{request:gpu.jsonRequest,ownsListener:gpu.ownsListener});
+        customGuard=await multiGpuHandler(workers,{keys,headers,info,strata,fetchJson:gpu.jsonRequest,budget:w=>readBudgets(w.presetPath),localProfileRoot:root,
           contextConfiguration:createContextConfiguration(root,profileMetadata.modelLimit),
           authorizeManagement:req=>managementPermission(root,req.headers,keys()),
           authorizeAdvanced:req=>managementPermission(root,req.headers,keys(),'advanced-profile-management'),

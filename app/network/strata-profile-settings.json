@@ -1,0 +1,31 @@
+{
+  "sampling.temperature":{"label":"Temperatur","hint":"Niedrige Werte machen Antworten vorhersehbarer. Höhere Werte erhöhen die Vielfalt.","type":"number","min":0,"max":5,"presets":[0,0.2,0.7,1]},
+  "sampling.top_p":{"label":"Top-P","hint":"Begrenzt die Auswahl auf die wahrscheinlichsten Tokens bis zur eingestellten Gesamtwahrscheinlichkeit.","type":"number","min":0.001,"max":1,"presets":[0.8,0.9,0.95,1]},
+  "sampling.top_k":{"label":"Top-K","hint":"Begrenzt die Auswahl auf höchstens so viele der wahrscheinlichsten Tokens.","type":"integer","min":1,"max":64,"presets":[10,20,40,64]},
+  "sampling.min_p":{"label":"Min-P","hint":"Filtert unwahrscheinliche Tokens relativ zum wahrscheinlichsten Token. 0 schaltet den Filter aus.","type":"number","min":0,"max":1,"presets":[0,0.05,0.1]},
+  "reasoning_budget_tokens":{"label":"Reasoning-Budget (Token)","hint":"Legt fest, wie viele Tokens ein unterstütztes Modell fürs Nachdenken zur Verfügung hat.","type":"integer","min":0,"max":1048576,"presets":[512,1024,2048,4096]},
+  "fit_max_tokens":{"label":"Antwortlimit an den Kontext anpassen","hint":"Reduziert bei langen Eingaben die erlaubte Antwortlänge auf den verbleibenden Kontext.","type":"boolean"},
+  "automatic_context":{"label":"Kontext nach freiem Speicher wählen","hint":"Wählt bei jedem Modellstart die größte passende Kontextstufe bis zur eingestellten Obergrenze.","type":"boolean"},
+  "anthropic_thinking":{"label":"Nachdenken bei Anthropic-Anfragen","hint":"Gilt nur für die Anthropic-Schnittstelle. „Modellstandard“ übernimmt das Verhalten des Modells. „Nur auf Anfrage“ aktiviert Nachdenken, wenn der Client ausdrücklich danach fragt.","type":"select","values":["model","on_request"]},
+  "effort_position":{"label":"Position der Reasoning-Vorgabe","hint":"Setzt die Reasoning-Vorgabe an den Anfang oder ans Ende der Modellvorlage. Das kann die Wiederverwendung des Prompt-Caches beeinflussen.","type":"select","values":["start","end"]},
+  "slot_cache_mib":{"label":"Konversationscache im RAM (MiB)","hint":"Begrenzt den Arbeitsspeicher für zwischengespeicherte Gespräche, damit ähnliche Folgeanfragen weniger neu berechnen müssen.","type":"integer","min":0,"max":1048576,"presets":[0,256,512,1024,2048]},
+  "conversation_cache_gb":{"label":"Konversationscache auf SSD (GB)","hint":"Begrenzt den Speicherplatz für auf dem Laufwerk abgelegte Konversationszustände.","type":"number","min":0,"max":1024,"presets":[0,1,2,5,10]},
+  "mtp":{"label":"Multi-Token Prediction (MTP)","type":"boolean"},
+  "resource_profile":{"label":"Ressourcenprofil","type":"select","values":["work","performance"]},
+  "drafting":{
+    "label":"Vorausraten","type":"select","values":["auto","mtp","dflash2","off"],
+    "dflash2":{
+      "families":{"qwen4-35b-a3b":{"engines":["component:strata-q4-lite","component:strata-q4-lite/strata","component:strata-q4-lite/strata-q4-lite"],"tap":"block-input","window":5,"confidence":0.5,"packs":[
+        {"name":"qwen4-35b-a3b-dflash2.q4_0-selq4.pack","size":222655488,"sha256":"5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b"},
+        {"name":"qwen4-35b-a3b-dflash2.q4_0.pack","size":405419008,"sha256":"0396fbc9a0569ec33e3890408491ccb1dc7e5c2fc5e771a58763293beed21d29"}
+      ]}}
+    }
+  },
+  "loop":{"label":"Strata Loop","hint":"Lässt unterstützte Modelle zusätzliche Rechenschritte pro Token ausführen. Das braucht mehr Rechenzeit und kann die Antwort verbessern.","type":"boolean"},
+  "effort":{"label":"Standard-Reasoning (Strata)","hint":"Bestimmt die voreingestellte Nachdenkstufe. Höhere Stufen können mehr Token und Zeit benötigen.","type":"select","values":["off","low","high","xhigh"]},
+  "engine_silence_s":{"label":"Zeitlimit ohne Engine-Ausgabe (s)","hint":"Legt fest, wie lange Strata ohne Rückmeldung der Engine wartet.","type":"number","min":0,"max":3600,"presets":[30,60,120,300]},
+  "max_queue":{"label":"Maximale Warteschlange","hint":"Begrenzt die Zahl der Anfragen, die auf einen freien Platz warten dürfen. 0 erlaubt keine Warteschlange.","type":"integer","min":0,"max":4096,"presets":[0,4,8,16,32]},
+  "queue_timeout":{"label":"Wartezeit in der Warteschlange (s)","hint":"Begrenzt die Zeit bis zur Verarbeitung und setzt eine maximale Warteschlangenlänge voraus.","type":"number","min":0,"max":3600,"presets":[15,30,60,120]},
+  "batch_telemetry":{"label":"Batch-Telemetrie","hint":"Erfasst zusätzliche Messwerte zur Verarbeitung paralleler Anfragen.","type":"boolean"},
+  "batch_groups":{"label":"Batch-Gruppen","hint":"Steuert, wie die Engine parallele Anfragen gruppiert. Leeres Feld übernimmt den Modellstandard, auto lässt die Engine wählen.","type":"string"}
+}

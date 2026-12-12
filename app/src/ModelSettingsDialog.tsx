@@ -1,3 +1,4 @@
+import {StrataProfileSettings, type StrataSettings} from "./StrataProfileSettings";
 import { getAppLanguage, t } from "./language";
 import contextSettings from "../network/context-settings.json";
 import { useEffect, useRef, useState } from "react";
@@ -24,9 +25,11 @@ export type ProfileSettings = {gpuSlot?:number|null;context:number;gpuLayers:str
   ramBudgetMib: number | null;
   loadMode: string | null;
   tuning?: RuntimeTuning;
+  strata?: StrataSettings | null;
   gpuSplit?: Record<number,number> | null;
 };
-type Props = {serverRoot:string;offline?:boolean;gpuChoices?:GpuWorker[];sharedGpuChoices?:GpuWorker[];id:string;original:ProfileSettings;draft:ProfileSettings;busy:boolean;error:string;projectors:string[];modelContext:number|null;loadedContext:number|null;visionLikely:boolean;moe?:boolean;reasoningCapability?:ProfileReasoning;cachePath?:string|null;onChange:(settings:ProfileSettings)=>void;onSave:()=>void;onClose:()=>void};
+export type DraftPackProgress = { stage:"checking"|"downloading"|"packing"; completed?:number; total?:number };
+type Props = {serverRoot:string;offline?:boolean;gpuChoices?:GpuWorker[];sharedGpuChoices?:GpuWorker[];id:string;original:ProfileSettings;draft:ProfileSettings;busy:boolean;error:string;draftProgress?:DraftPackProgress|null;projectors:string[];modelContext:number|null;loadedContext:number|null;visionLikely:boolean;moe?:boolean;reasoningCapability?:ProfileReasoning;cachePath?:string|null;onChange:(settings:ProfileSettings)=>void;onSave:()=>void;onClose:()=>void};
 
 const loadModeLabels: Record<string,string> = {
   auto:"Automatisch", mmap:"Direkt aus Modelldatei (mmap)", none:"Datei vollständig laden",
@@ -46,12 +49,12 @@ function SamplingNumber({label, hint, value, min, max, step, disabled, onChange}
   </label>;
 }
 
-export function ModelSettingsDialog({serverRoot,offline,id,original,draft,busy,error,projectors,modelContext,loadedContext,visionLikely,moe,reasoningCapability,gpuChoices,sharedGpuChoices,cachePath,onChange,onSave,onClose}:Props){
+export function ModelSettingsDialog({serverRoot,offline,id,original,draft,busy,error,draftProgress,projectors,modelContext,loadedContext,visionLikely,moe,reasoningCapability,gpuChoices,sharedGpuChoices,cachePath,onChange,onSave,onClose}:Props){
  const ref=useRef<HTMLDialogElement>(null);const previousFocus=useRef<HTMLElement|null>(null);
  const [showVision,setShowVision]=useState(visionLikely||!!draft.projector);
  const [cacheControls,setCacheControls]=useState(0);
  const selectedSlot=draft.gpuSlot??gpuChoices?.[0]?.slot??1;
- const runtime=useRuntimeOptions(serverRoot,selectedSlot);
+ const runtime=useRuntimeOptions(draft.strata ? "" : serverRoot,selectedSlot);
  const sharedSlots=sharedGpuChoices?.map(gpuSlot)??[];
  const split=draft.gpuSplit && Object.keys(draft.gpuSplit).length===sharedSlots.length &&
    sharedSlots.every(slot=>draft.gpuSplit?.[slot]!=null) ? draft.gpuSplit : null;
@@ -63,7 +66,17 @@ export function ModelSettingsDialog({serverRoot,offline,id,original,draft,busy,e
  const toMib = (value: number | null) => value === null ? null : Math.round(value * 1024);
  const toGib = (value: number | null | undefined) => value == null ? null : value / 1024;
  const labeledContext=/(?:^|[-_])(\d+)k(?:$|[-_])/i.exec(id);const namedSize=labeledContext?Number(labeledContext[1])*1024:null;
- const contextMismatch=namedSize!==null&&draft.context!==namedSize;
+ const contextValue = draft.strata ? draft.strata.context ?? 0 : draft.context;
+ const draftProgressLabel = draftProgress ? t({
+   downloading:"DFlash2-Paket wird heruntergeladen …",
+   packing:"DFlash2-Paket wird vorbereitet …",
+   checking:"DFlash2-Paket wird geprüft …",
+ }[draftProgress.stage]) : undefined;
+ const contextMismatch=namedSize!==null&&contextValue!==namedSize;
+ const aboveModelContext = (size:number) => modelContext != null && modelContext > 0 && size > modelContext;
+ const updateContext = (context:number) => draft.strata
+   ? set({strata:{...draft.strata,context:context || undefined}})
+   : set({context});
  const formatTokens = (tokens: number) => tokens.toLocaleString(getAppLanguage() === "en" ? "en-US" : "de-DE");
  const projectorOptions=[...new Set([...projectors,...(draft.projector?[draft.projector]:[])])];
  const reasoningOptions = reasoningCapability && "parameter" in reasoningCapability ? reasoningCapability.options ?? [] : [];
@@ -71,6 +84,10 @@ export function ModelSettingsDialog({serverRoot,offline,id,original,draft,busy,e
  const cacheMode = draft.cacheTypeK === "q8_0" && draft.cacheTypeV === "q8_0" ? "q8"
    : draft.cacheTypeK || draft.cacheTypeV ? "custom" : "";
  const reset=()=>{
+   if (draft.strata) {
+     set({strata:{runConfig:draft.strata.runConfig,env:{},options:{}}});
+     return;
+   }
    setManualMemory(false);
    setCacheControls(previous=>previous+1);
    set({context:0,gpuLayers:"auto",temperature:null,maxTokens:null,reasoning:null,reasoningDefault:null,flashAttention:null,
@@ -83,23 +100,29 @@ export function ModelSettingsDialog({serverRoot,offline,id,original,draft,busy,e
   <div className="modal-head"><div className="modal-title-icon"><Settings size={19}/></div><div><div className="eyebrow">{t("MODELLPROFIL")}</div><h2 id="settings-title">{t("Modelleinstellungen")}</h2><div className="modal-model">{id}</div></div><button type="button" className="icon-button modal-close" aria-label={t("Modelleinstellungen schließen")} disabled={busy} onClick={onClose}><X size={19}/></button></div>
   <div className="modal-scroll"><p id="settings-description">{t("Die Werte gelten für diese API-Modell-ID. Andere Profile derselben Datei bleiben unverändert.")}</p>
    {error&&<div className="alert" role="alert">{error}</div>}
-   <ProfilePresets serverRoot={serverRoot} id={id} draft={draft} busy={busy} defaultGpuSlot={selectedSlot} onApply={set}/>
+   <div className="field"><span>{t("Laufzeit")}</span><b>{draft.strata ? "Strata" : "llama.cpp"}</b></div>
+   {!draft.strata && <ProfilePresets serverRoot={serverRoot} id={id} draft={draft} busy={busy} defaultGpuSlot={selectedSlot} onApply={set}/>}
    <h3>{t("Modell laden")}</h3><div className="settings-grid">
-    <div className="field">
+    <div className={draft.strata ? "field settings-wide" : "field"}>
       <label htmlFor="profile-context">{t("Kontextgröße in Token")}</label>
-      <input id="profile-context" type="number" min={0} max={contextSettings.maximum} step={512} value={draft.context}
-        disabled={busy} onChange={e=>set({context:Number(e.target.value)})}/>
+      <input id="profile-context" type="number" min={0} max={contextSettings.maximum} step={512} value={contextValue}
+        disabled={busy} onChange={e=>updateContext(Number(e.target.value))}/>
       <div className="buttons context-presets" role="group" aria-label={t("Kontext-Schnellauswahl")}>
         {contextSettings.presets.map(size => <button type="button" className="button" key={size}
-          aria-pressed={draft.context === size} disabled={busy} onClick={() => set({context: size})}>
-          {size ? (size / 1024) + "K" : t("Standard")}
+          aria-pressed={contextValue === size} data-above-model={aboveModelContext(size) || undefined}
+          aria-describedby={aboveModelContext(size) ? "profile-context-preset-hint" : undefined}
+          title={size ? t("{0} Token", [formatTokens(size)]) : undefined} disabled={busy} onClick={() => updateContext(size)}>
+          {size === 1048576 ? t("1 Mio.") : size ? (size / 1024) + "K" : t("Standard")}
         </button>)}
       </div>
       <small>{t("Platz für Eingabe, Chatverlauf und Ausgabe zusammen. Größere Werte brauchen mehr Speicher. 0 übernimmt den Standard.")}</small>
       {modelContext != null && <small>{t("Modellangabe: {0} Token.", [formatTokens(modelContext)])}</small>}
+      {aboveModelContext(contextSettings.maximum) && <small id="profile-context-preset-hint">
+        {t("Gestrichelte Stufen liegen über der Modellangabe. Ob sie funktionieren, hängt von der Laufzeit und dem verfügbaren Speicher ab.")}
+      </small>}
       {loadedContext != null && <small>{t("Aktuell geladen: {0} Token.", [formatTokens(loadedContext)])}</small>}
     </div>
-    {!!gpuChoices?.length && <label className="field">{t("Grafikkarte für dieses Profil")}
+    {!draft.strata && !!gpuChoices?.length && <label className="field">{t("Grafikkarte für dieses Profil")}
       <select value={selectedSlot} disabled={busy} onChange={event=>set({gpuSlot:Number(event.target.value)})}>
         {!gpuChoices.some((worker,index)=>gpuSlot(worker,index)===selectedSlot) &&
           <option value={selectedSlot} disabled>{t("GPU {0}",[selectedSlot])} · {t("Nicht verfügbar")}</option>}
@@ -108,6 +131,7 @@ export function ModelSettingsDialog({serverRoot,offline,id,original,draft,busy,e
       <small>{t("Dieses Profil läuft auf der gewählten GPU. Die API-Modell-ID bleibt gleich.")}</small>
     </label>}
    </div>
+   {draft.strata ? <StrataProfileSettings serverRoot={serverRoot} value={draft.strata} disabled={busy} onChange={strata=>set({strata})}/> : <>
    <h3>{t("Speicher")}</h3>
    <div className="settings-grid">
     <label className="field">{t("Speicherverwaltung")}
@@ -249,9 +273,16 @@ export function ModelSettingsDialog({serverRoot,offline,id,original,draft,busy,e
      </div>
      <RuntimeProfileSettings options={runtime} tuning={draft.tuning??{}} disabled={busy} moe={moe} onChange={tuning=>set({tuning})}/>
      {!showVision&&!draft.projector&&<button type="button" className="text-button" onClick={()=>setShowVision(true)}>{t("Vision-Zusatzdatei konfigurieren")}</button>}</details>
+   </>}
    <p className="modal-note">{t(offline?"Die Einstellungen werden beim nächsten Serverstart übernommen.":"Beim Speichern wird nur dieses Profil aktualisiert. Ist es geladen, wird es entladen und verwendet beim nächsten Laden die neuen Einstellungen. Laufende Anfragen an dieses Profil müssen zuerst abgeschlossen sein.")}</p><p className="hint">{t("„Auf Modell-/Serverstandard setzen“ setzt Kontext und GPU-Nutzung auf Standard und entfernt eigene Vorgaben für Antworten, Kontextspeicher und Flash Attention. Die Vision-Datei bleibt zugeordnet. Mit „Speichern“ wird die Änderung übernommen.")}</p>
    {JSON.stringify(draft)!==JSON.stringify(original)&&<p className="hint">{t("Nicht gespeicherte Änderungen.")}</p>}
-   {busy&&<p role="status">{t("Einstellungen werden übernommen …")}</p>}
-  </div><div className="modal-actions"><button type="button" className="text-button reset-settings" disabled={busy} onClick={reset}>{t("Auf Modell-/Serverstandard setzen")}</button><span/><button type="button" className="button" disabled={busy} onClick={onClose}>{t("Abbrechen")}</button><button type="button" className="primary" disabled={busy} onClick={onSave}>{t("Speichern")}</button></div>
+   {busy&&!draftProgress&&<p role="status">{t("Einstellungen werden übernommen …")}</p>}
+  </div>
+  {draftProgress && <div className="runtime-install-progress model-draft-progress">
+    <p role="status">{draftProgressLabel}</p>
+    <progress aria-label={draftProgressLabel} max={draftProgress.total}
+      value={draftProgress.stage==="downloading" ? draftProgress.completed : undefined}/>
+  </div>}
+  <div className="modal-actions"><button type="button" className="text-button reset-settings" disabled={busy} onClick={reset}>{t("Auf Modell-/Serverstandard setzen")}</button><span/><button type="button" className="button" disabled={busy} onClick={onClose}>{t("Abbrechen")}</button><button type="button" className="primary" disabled={busy} onClick={onSave}>{t("Speichern")}</button></div>
  </dialog>
 }

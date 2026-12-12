@@ -1,0 +1,5 @@
+- Strata is available as an additional runtime for supported profiles on systems with one NVIDIA CUDA GPU. NMS manages the Strata installation and serves requests through the same NMS API.
+- The model catalog and local import support verified Strata packages and matching companion files. Compatible Qwen4 profiles include settings for DFlash2, MTP, context, and memory reserves.
+- Monitoring shows separate prompt and output speeds, model and GPU memory, and individual request details. The request overview shows the ten latest completed operations. Prompt cache statistics show reported token reuse since the model was loaded.
+- Runtime update checks recognize GitHub rate limits and wait before another request.
+- Manual refresh reloads the visible monitoring data immediately. The icon spins while the refresh is in progress.

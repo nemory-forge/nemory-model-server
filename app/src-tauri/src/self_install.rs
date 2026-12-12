@@ -480,8 +480,8 @@ mod tests {
     #[test]
     #[ignore = "validates the locally staged 1.5 GB runtime test bundle"]
     fn validates_full_real_runtime_bundle() {
-        let path = Path::new(r"E:\Development\Tools\NemoryModelServer\self-installer-runtime-test-20261119.nmspkg");
-        let files = validate_bundle(path).unwrap();
+        let path = crate::test_paths::tool(r"self-installer-runtime-test-20261119.nmspkg");
+        let files = validate_bundle(&path).unwrap();
         assert!(files.len() >= 40);
         assert!(files.iter().any(|f| f.relative == PathBuf::from("bin/llama-server.exe")));
         assert!(files.iter().any(|f| f.relative == PathBuf::from("runtime/node.exe")));
@@ -489,7 +489,7 @@ mod tests {
     #[test]
     #[ignore = "extracts and removes a locally staged 1.5 GB runtime in a unique test folder"]
     fn installs_and_removes_full_runtime_in_isolation() {
-        let base = Path::new(r"E:\Development\Tools\NemoryModelServer");
+        let base = Path::new(crate::test_paths::TOOLS.as_str());
         let bundle = base.join("self-installer-runtime-test-20261119.nmspkg");
         let target = base.join(format!("self-installer-fixture-{}-{}", std::process::id(), getrandom::u64().unwrap()));
         assert!(!target.exists());

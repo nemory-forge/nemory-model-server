@@ -106,9 +106,9 @@ fn show_setup_error(message:&str){use windows_sys::Win32::UI::WindowsAndMessagin
   let key=r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\NMS Setup Test Intern";
   let exists=||crate::background_command("reg.exe").args(["query",key]).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success();
   assert!(!exists(),"the internal prototype is already registered; refusing to alter it");
-  let source=Path::new(r"E:\Development\Tools\NemoryModelServer\installer-build\release\bundle\nsis\NMS Setup Test Intern_0.1.0_x64-setup.exe");assert!(source.is_file());
+  let source=crate::test_paths::tool(r"installer-build\release\bundle\nsis\NMS Setup Test Intern_0.1.0_x64-setup.exe");assert!(source.is_file());
   let base=Path::new(env!("CARGO_MANIFEST_DIR")).join("target");let dir=base.join(format!("wizard-install-test-{}",std::process::id()));fs::create_dir(&dir).unwrap();let target=dir.join("Install mit Leerzeichen");let keep=dir.join("test-user-model.gguf");fs::write(&keep,b"keep").unwrap();
-  perform_install(source,&target.to_string_lossy()).unwrap();assert!(target.join("ANLEITUNG.html").is_file());assert_eq!(fs::read(&keep).unwrap(),b"keep");
+  perform_install(&source,&target.to_string_lossy()).unwrap();assert!(target.join("ANLEITUNG.html").is_file());assert_eq!(fs::read(&keep).unwrap(),b"keep");
   let uninstaller=dir.join("worker.exe");fs::copy(target.join("uninstall.exe"),&uninstaller).unwrap();perform_uninstall(&uninstaller,&target).unwrap();for _ in 0..300{if !exists()&&!target.join("app.exe").exists(){break}std::thread::sleep(Duration::from_millis(100));}assert!(!exists());assert!(!target.join("app.exe").exists());assert_eq!(fs::read(&keep).unwrap(),b"keep");
   let actual=dunce::canonicalize(&dir).unwrap();assert_eq!(actual.parent(),Some(dunce::canonicalize(base).unwrap().as_path()));fs::remove_dir_all(dir).unwrap();
  }

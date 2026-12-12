@@ -96,7 +96,10 @@ function splitPresets(text, selection, sharedDevices=[]) {
   for (const entry of sections) {
     const slot = slots.length === 1 || !slots.includes(entry.slot) ? slots[0] : entry.slot;
     const part=parts[slots.indexOf(slot)];
-    part.push('', ...entry.lines);
+    const isStrata = entry.lines.some(line => /^\s*#\s*nms-strata\s*=/.test(line));
+    const profileLines = isStrata ? entry.lines.filter(line => !/^\s*load-on-startup\s*=/i.test(line)) : entry.lines;
+    part.push('', ...profileLines);
+    if (isStrata) part.push('load-on-startup = false');
     const weights=splitWeights(entry.lines,sharedDevices);
     if (weights) part.push('tensor-split = '+weights);
     if (entry.lines.some(line=>/^\s*(?:spec-draft-model|model-draft)\s*=/.test(line))) {
@@ -355,4 +358,4 @@ function watchStop(root, stop) {
 }
 
 
-module.exports = {readConfig, workerDirectory, workerPlan, splitPresets, deviceListed, jsonRequest, startWorkers, stopWorkers, reloadWorkers, watchStop};
+module.exports = {readConfig, workerDirectory, workerPlan, splitPresets, deviceListed, jsonRequest, ownsListener, startWorkers, stopWorkers, reloadWorkers, watchStop};

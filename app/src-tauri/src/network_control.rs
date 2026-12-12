@@ -5,15 +5,20 @@ use std::{fs,net::Ipv4Addr,path::{Path,PathBuf},process::Stdio};
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(rename_all="camelCase")]
 pub struct NetworkSettings {pub local_enabled:bool,pub lan_enabled:bool,pub lan_address:String,pub http_port:u16,pub https_port:u16,pub internal_port:u16}
-impl Default for NetworkSettings {fn default()->Self{Self{local_enabled:true,lan_enabled:true,lan_address:"192.168.178.10".into(),http_port:11111,https_port:11112,internal_port:11113}}}
+impl Default for NetworkSettings {fn default()->Self{Self{local_enabled:true,lan_enabled:false,lan_address:String::new(),http_port:11111,https_port:11112,internal_port:11113}}}
 fn file(root:&str)->PathBuf {Path::new(root).join("config/api-network.json")}
 pub(crate) fn node_path(root:&str)->PathBuf {let bundled=Path::new(root).join("runtime/node.exe");if bundled.is_file()||Path::new(root).join("config/managed-runtime").is_file(){bundled}else{PathBuf::from(r"C:\Program Files\nodejs\node.exe")}}
 pub fn read(root:&str)->Result<Option<NetworkSettings>,String>{let p=file(root);if !p.exists(){return Ok(None)};let c=serde_json::from_slice(&fs::read(p).map_err(|e|e.to_string())?).map_err(|_|"Ungültige Netzwerkkonfiguration.".to_owned())?;Ok(Some(c))}
 #[tauri::command]
 pub fn get_network_settings(server_root:String)->Result<NetworkSettings,String>{Ok(read(&server_root)?.unwrap_or_default())}
 fn validate_network_fields(c: &NetworkSettings) -> Result<Ipv4Addr, String> {
- let ip:Ipv4Addr=c.lan_address.parse().map_err(|_|"Bitte eine gültige IPv4-Adresse eingeben.".to_owned())?;
- if ip.is_loopback()||ip.is_unspecified()||ip.is_multicast()||ip.is_broadcast(){return Err("Bitte eine konkrete IPv4-Netzwerkadresse dieses PCs eingeben.".into());}
+ let ip = if !c.lan_enabled && c.lan_address.is_empty() {
+  Ipv4Addr::LOCALHOST
+ } else {
+  let ip:Ipv4Addr=c.lan_address.parse().map_err(|_|"Bitte eine gültige IPv4-Adresse eingeben.".to_owned())?;
+  if ip.is_loopback()||ip.is_unspecified()||ip.is_multicast()||ip.is_broadcast(){return Err("Bitte eine konkrete IPv4-Netzwerkadresse dieses PCs eingeben.".into());}
+  ip
+ };
  if c.internal_port<1024 || c.http_port<1024 || c.https_port<1024 || c.http_port==c.https_port || c.http_port==c.internal_port || c.https_port==c.internal_port{return Err("HTTP, HTTPS und interner Port müssen unterschiedlich sein und mindestens 1024 betragen.".into())}
  Ok(ip)
 }
@@ -67,6 +72,7 @@ pub(crate) fn install(root:&str)->Result<(),String>{
  fs::write(p.join("model-memory.cjs"),include_str!("../../network/model-memory.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("runtime-profile.cjs"),include_str!("../../network/runtime-profile.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("runtime-profile-settings.json"),include_str!("../../network/runtime-profile-settings.json")).map_err(|e|e.to_string())?;
+ fs::write(p.join("strata-profile-settings.json"),include_str!("../../network/strata-profile-settings.json")).map_err(|e|e.to_string())?;
  fs::write(p.join("profile-metadata.cjs"),include_str!("../../network/profile-metadata.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("check-profile-capabilities.cjs"),include_str!("../../network/check-profile-capabilities.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("profile-context.cjs"),include_str!("../../network/profile-context.cjs")).map_err(|e|e.to_string())?;
@@ -74,6 +80,8 @@ pub(crate) fn install(root:&str)->Result<(),String>{
  fs::write(p.join("context-settings.json"),include_str!("../../network/context-settings.json")).map_err(|e|e.to_string())?;
  fs::write(p.join("network-gateway.cjs"),gateway_script()).map_err(|e|e.to_string())?;
  fs::write(p.join("gpu-runtime.cjs"),include_str!("../../network/gpu-runtime.cjs")).map_err(|e|e.to_string())?;
+ fs::write(p.join("strata-runtime.cjs"),include_str!("../../network/strata-runtime.cjs")).map_err(|e|e.to_string())?;
+ fs::write(p.join("strata-qwen4-memory.py"),include_str!("../../network/strata-qwen4-memory.py")).map_err(|e|e.to_string())?;
  fs::write(p.join("log-retention.cjs"),include_str!("../../network/log-retention.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("prompt-cache.cjs"),include_str!("../../network/prompt-cache.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("config/firewall-helper.ps1"),include_str!("../../network/firewall-helper.ps1")).map_err(|e|e.to_string())?;
@@ -110,6 +118,7 @@ pub(crate) fn sync_discovery(root:&str,replace_helper:bool)->Result<(),String>{
   ("model-memory.cjs",include_bytes!("../../network/model-memory.cjs").as_slice()),
   ("runtime-profile.cjs",include_bytes!("../../network/runtime-profile.cjs").as_slice()),
   ("runtime-profile-settings.json",include_bytes!("../../network/runtime-profile-settings.json").as_slice()),
+  ("strata-profile-settings.json",include_bytes!("../../network/strata-profile-settings.json").as_slice()),
   ("profile-metadata.cjs",include_bytes!("../../network/profile-metadata.cjs").as_slice()),
   ("check-profile-capabilities.cjs",include_bytes!("../../network/check-profile-capabilities.cjs").as_slice()),
   ("profile-context.cjs",include_bytes!("../../network/profile-context.cjs").as_slice()),
@@ -118,6 +127,8 @@ pub(crate) fn sync_discovery(root:&str,replace_helper:bool)->Result<(),String>{
   ("model-startup.cjs",include_bytes!("../../network/model-startup.cjs").as_slice()),
   ("network-gateway.cjs",gateway.as_bytes()),
   ("gpu-runtime.cjs",include_bytes!("../../network/gpu-runtime.cjs").as_slice()),
+  ("strata-runtime.cjs",include_bytes!("../../network/strata-runtime.cjs").as_slice()),
+  ("strata-qwen4-memory.py",include_bytes!("../../network/strata-qwen4-memory.py").as_slice()),
   ("log-retention.cjs",include_bytes!("../../network/log-retention.cjs").as_slice()),
   ("prompt-cache.cjs",include_bytes!("../../network/prompt-cache.cjs").as_slice()),
   ("config/firewall-helper.ps1",include_bytes!("../../network/firewall-helper.ps1").as_slice()),
@@ -298,8 +309,10 @@ mod tests {
  }
  #[test]
  fn invalid_ports_and_addresses_are_rejected_before_any_changes(){
-  let mut c=NetworkSettings::default();c.http_port=c.https_port;assert!(validate(&c,r"D:\AI\Server").is_err());
-  c=NetworkSettings::default();c.lan_address="0.0.0.0".into();assert!(validate(&c,r"D:\AI\Server").is_err());
-  c=NetworkSettings::default();c.lan_address="192.168.178.11".into();assert!(validate(&c,r"D:\AI\Server").unwrap_err().contains("Zertifikat"));
+  let mut c=NetworkSettings::default();c.http_port=c.https_port;assert!(validate(&c,r"D:\NMS-Fixture\Server").is_err());
+  c=NetworkSettings::default();c.lan_address="0.0.0.0".into();assert!(validate(&c,r"D:\NMS-Fixture\Server").is_err());
+  c=NetworkSettings::default();c.lan_enabled=true;assert!(validate_network_fields(&c).is_err());
+  c.lan_enabled=false;assert_eq!(validate_network_fields(&c).unwrap(),Ipv4Addr::LOCALHOST);
+  c.lan_enabled=true;c.lan_address="192.0.2.11".into();assert!(validate(&c,r"D:\NMS-Fixture\Server").unwrap_err().contains("Zertifikat"));
  }
 }

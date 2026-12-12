@@ -1,15 +1,15 @@
 # Nemory Model Server
 
-Nemory Model Server is a Windows desktop app for running local GGUF models with llama.cpp. It can serve models to Nemory, a self-hosted second brain, and other OpenAI-compatible clients.
+Nemory Model Server is a Windows desktop app for running local models with llama.cpp or Strata. It can serve models to Nemory, a self-hosted second brain, and other OpenAI-compatible clients.
 
 - Start, stop, and restart the server. Monitor generation speed, live GPU status, per-model memory placement, and API activity.
-- Import existing GGUF files or download models from the Hugging Face catalog.
+- Import existing GGUF or Strata files or download models from the Hugging Face catalog.
 - Configure model profiles with separate API model IDs, context sizes, and GPU and memory settings.
 - Use the local HTTP or HTTPS API. Private LAN access and API keys are configurable. LAN endpoints are discoverable via DNS-SD.
 - Export the public HTTPS certificate for certificate verification on a client such as Nemory.
 - Search API activity by request ID and limit how long log archives stay on disk.
 
-Chat, streaming, tool calls, reasoning, and structured output depend on the selected model, its template, and the installed llama.cpp build. The client executes tools.
+Chat, streaming, tool calls, reasoning, and structured output depend on the selected model, its template, and the installed runtime. The client executes tools.
 
 ![Windows server overview showing the system status and a Qwen model shared across two GPUs](docs/images/windows-overview.png)
 
@@ -23,6 +23,10 @@ The screenshot shows a test instance with custom ports. Use the addresses shown 
 4. Copy the base URL ending in `/v1` from **API & access** into the client. For HTTPS, import the exported public certificate into that client. If API keys are enabled, configure a bearer key in the client.
 
 The app and installer support English and German. The app includes the manual, also available in [English](app/ANLEITUNG.en.html) and [German](app/ANLEITUNG.html).
+
+Install Strata under **Settings → Runtime updates** to run a compatible model on one NVIDIA GPU via the same NMS API. Select **Check for Strata** on a local model or request a Strata profile in the catalog. See [Strata setup and supported features](docs/strata-integration.md).
+
+Open **Monitoring → Live** for prompt and output speeds, model memory, context usage, and cache totals since the model loaded. **Requests & logs** lets you inspect individual requests.
 
 ## Connecting Nemory
 
@@ -71,7 +75,7 @@ See the [profile and context API](docs/PROFILE-CONTEXT-API.md) for context limit
 
 ## Request diagnostics
 
-Each HTTP response has a server-generated UUID in `X-Request-ID`. Send an optional UUID in `X-Correlation-ID` to link related requests in Activity. Use a separate value for `X-NMS-Cache-Session`. The app can search active and archived logs by full request ID.
+Each HTTP response has a server-generated UUID in `X-Request-ID`. Send an optional UUID in `X-Correlation-ID` to link related requests in **Monitoring → Requests & logs**. Use a separate value for `X-NMS-Cache-Session`. The app can search active and archived logs by full request ID.
 
 `GET /v1/server` reports the running NMS gateway's SemVer as `version` and the associated Windows app build as `appVersion` when available. `software` and `build` identify the llama.cpp backend. Use `capabilities.apiDiagnostics.requestIdHeader`, `correlationIdHeader`, and `errorRequestIdPath` to discover the diagnostic contract. Older servers may omit these values.
 
@@ -95,7 +99,7 @@ The app checks GitHub Releases for signed updates starting with version 1.0.21. 
 
 ## Development
 
-The UI uses React, TypeScript, and Vite. Tauri 2 and Rust handle the Windows desktop integration. A Node.js gateway serves the local and LAN API and forwards requests to llama.cpp. The standalone Rust helper announces LAN endpoints via mDNS.
+The UI uses React, TypeScript, and Vite. Tauri 2 and Rust handle the Windows desktop integration. A Node.js gateway serves the local and LAN API and forwards requests to the selected runtime. The standalone Rust helper announces LAN endpoints via mDNS.
 
 See [Windows development and packaging](docs/BUILD.md) for prerequisites, tests, and how to build the installer.
 

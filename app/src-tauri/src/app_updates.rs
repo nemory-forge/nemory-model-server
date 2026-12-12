@@ -223,8 +223,8 @@ pub(crate) fn verify_tauri_signature(mut file:impl std::io::Read, public_key:&st
 #[test]
 #[ignore = "reads a 1.6 GiB locally signed test installer; no installation or network"]
 fn verify_full_local_test_installer_and_reject_altered_signature(){
- use std::path::Path;use base64::Engine;
- let root=Path::new(r"E:\Development\Tools\NemoryModelServer\nms-signed-update-test");
+ use base64::Engine;
+ let root=crate::test_paths::tool(r"nms-signed-update-test");
  let key=include_str!("../tests/fixtures/update-test.pub");
  let sig=std::fs::read_to_string(root.join("nemory-model-server_x64-setup.exe.sig")).unwrap();
  let exe=root.join("nemory-model-server_x64-setup.exe");

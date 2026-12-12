@@ -1,0 +1,5 @@
+- Strata ist als zusätzliche Laufzeit für geeignete Profile auf Systemen mit einer NVIDIA-CUDA-GPU verfügbar. NMS verwaltet die Strata-Installation und verwendet weiterhin dieselbe NMS-API.
+- Der Modellkatalog und der lokale Import unterstützen geprüfte Strata-Pakete und passende Zusatzdateien. Kompatible Qwen4-Profile erhalten Einstellungen für DFlash2, MTP, Kontext und Speicherreserven.
+- Monitoring zeigt Promptverarbeitung und Ausgabe getrennt, den Modell- und Grafikspeicher sowie einzelne Anfragen mit ihren Details. Die Anfrageübersicht umfasst die letzten zehn abgeschlossenen Vorgänge. Die Prompt-Cache-Statistik zeigt die gemeldete Wiederverwendung von Tokens seit dem Laden des Modells.
+- Laufzeit-Updates erkennen GitHubs Anfragelimit und warten vor einer erneuten Abfrage.
+- Die manuelle Aktualisierung ruft die sichtbaren Monitoring-Daten sofort neu ab. Das Symbol dreht sich während der Aktualisierung.

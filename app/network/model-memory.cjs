@@ -8,7 +8,7 @@ const {promisify} = require('node:util');
 const tuning = typeof runtimeTuning !== 'undefined' ? runtimeTuning : require('./runtime-profile.cjs');
 
 const budgetKey = '# nms-ram-budget-mib';
-const profileComments = new Set([budgetKey, '# nms-save-prompt-cache', '# nms-prompt-cache-limit-mib', '# nms-reasoning-default', '# nms-gpu-slot', '# nms-gpu-split']);
+const profileComments = new Set([budgetKey, '# nms-save-prompt-cache', '# nms-prompt-cache-limit-mib', '# nms-reasoning-default', '# nms-gpu-slot', '# nms-gpu-split', '# nms-strata']);
 const MiB = 1024 * 1024;
 const sharedRamFloorMiB = 1536;
 const sharedLoadOverheadMiB = 256;
@@ -59,7 +59,7 @@ function parseProfiles(text, {globalOnly=false}={}) {
     const setting = line.slice(separator + 1);
     // Keep comment characters inside paths and chat templates.
     if (key === 'ple') key = 'shard';
-    const opaque = ['model','mmproj','shard','spec-draft-model','override-tensor','chat-template','chat-template-file','chat-template-kwargs'].includes(key);
+    const opaque = ['model','mmproj','shard','spec-draft-model','override-tensor','chat-template','chat-template-file','chat-template-kwargs','# nms-strata'].includes(key);
     const value = (opaque ? setting : setting.split(/[;#]/,1)[0]).trim();
     section.set(key, value);
   }

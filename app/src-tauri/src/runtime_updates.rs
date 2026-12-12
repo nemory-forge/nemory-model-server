@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::ipc::Channel;
 
@@ -23,7 +23,7 @@ const BUILTIN_CUDA_HASHES: [&str; 3] = [
 ];
 const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
     draft: bool,
@@ -32,7 +32,7 @@ struct GitHubRelease {
     assets: Vec<GitHubAsset>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct GitHubAsset {
     name: String,
     size: u64,
@@ -40,10 +40,10 @@ struct GitHubAsset {
 }
 
 #[derive(Debug)]
-struct Asset {
-    name: String,
-    size: u64,
-    sha256: String,
+pub(crate) struct Asset {
+    pub(crate) name: String,
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
 }
 
 #[derive(Debug)]
@@ -60,6 +60,7 @@ pub enum RuntimeComponent {
     Llama,
     Cuda,
     Vulkan,
+    Strata,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -194,17 +195,61 @@ fn client() -> Result<reqwest::Client, String> {
         .map_err(|_| "Updateverbindung konnte nicht vorbereitet werden.".into())
 }
 
+#[derive(Default)]
+struct ReleaseCache {
+    releases: Option<(Instant, Vec<GitHubRelease>)>,
+    retry_at: Option<Instant>,
+}
+
+static RELEASE_CACHE: tokio::sync::Mutex<ReleaseCache> =
+    tokio::sync::Mutex::const_new(ReleaseCache { releases: None, retry_at: None });
+const RATE_LIMIT_MESSAGE: &str =
+    "GitHub hat das Anfragelimit für Laufzeit-Updates erreicht. Bitte später erneut prüfen.";
+
+fn release_retry_delay(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap, now: u64) -> Option<Duration> {
+    let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    let remaining_exhausted = header("x-ratelimit-remaining") == Some("0");
+    let retry_after = header("retry-after").and_then(|value| value.parse::<u64>().ok());
+    if status != reqwest::StatusCode::TOO_MANY_REQUESTS
+        && !(status == reqwest::StatusCode::FORBIDDEN && (remaining_exhausted || retry_after.is_some()))
+    {
+        return None;
+    }
+    let reset = header("x-ratelimit-reset").and_then(|value| value.parse::<u64>().ok())
+        .filter(|_| remaining_exhausted).map(|time| time.saturating_sub(now));
+    Some(Duration::from_secs(retry_after.into_iter().chain(reset).max().unwrap_or(60).clamp(1, 3600)))
+}
+
 async fn releases(client: &reqwest::Client) -> Result<Vec<GitHubRelease>, String> {
+    let mut cache = RELEASE_CACHE.lock().await;
+    let now = Instant::now();
+    if let Some((expires, releases)) = &cache.releases {
+        if *expires > now {
+            return Ok(releases.clone());
+        }
+    }
+    if cache.retry_at.is_some_and(|retry_at| retry_at > now) {
+        return Err(RATE_LIMIT_MESSAGE.into());
+    }
     let response = client
         .get(RELEASES)
         .timeout(Duration::from_secs(25))
         .send()
         .await
         .map_err(|_| "Die offizielle Updatequelle ist nicht erreichbar.")?;
-    if !response.status().is_success() {
-        return Err(format!("Die offizielle Updatequelle antwortet mit HTTP {}.", response.status().as_u16()));
+    let status = response.status();
+    if !status.is_success() {
+        let unix_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        if let Some(delay) = release_retry_delay(status, response.headers(), unix_now) {
+            cache.retry_at = Some(Instant::now() + delay);
+            return Err(RATE_LIMIT_MESSAGE.into());
+        }
+        return Err(format!("Die offizielle Updatequelle antwortet mit HTTP {}.", status.as_u16()));
     }
-    response.json().await.map_err(|_| "Die Antwort der Updatequelle ist ungültig.".into())
+    let releases: Vec<GitHubRelease> = response.json().await.map_err(|_| "Die Antwort der Updatequelle ist ungültig.")?;
+    cache.releases = Some((Instant::now() + Duration::from_secs(120), releases.clone()));
+    cache.retry_at = None;
+    Ok(releases)
 }
 
 async fn latest(client: &reqwest::Client) -> Result<Release, String> {
@@ -347,7 +392,7 @@ async fn download(
     save_download(response, asset, target, report_bytes).await
 }
 
-async fn save_download(
+pub(crate) async fn save_download(
     mut response: reqwest::Response, asset: &Asset, target: &Path, report_bytes: impl Fn(u64),
 ) -> Result<(), String> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(target).map_err(|e| e.to_string())?;
@@ -535,8 +580,10 @@ async fn install(
     report: impl Fn(RuntimeProgress) + Send + Sync + 'static,
 ) -> Result<RuntimeStatus, String> {
     let _operation = crate::OperationGuard::acquire()?;
-    if component == RuntimeComponent::Vulkan {
-        return Err("Verwende die Vulkan-Installation für AMD.".into());
+    match component {
+        RuntimeComponent::Vulkan => return Err("Verwende die Vulkan-Installation für AMD.".into()),
+        RuntimeComponent::Strata => return Err("Verwende die Strata-Installation unter Laufzeiten & Updates.".into()),
+        _ => {}
     }
     report(RuntimeProgress::Checking);
     let root = self::server_root(server_root)?;
@@ -672,6 +719,18 @@ mod tests {
                 { "name": CUDA_ARCHIVE, "size": 100, "digest": format!("sha256:{BUILTIN_CUDA_DIGEST}") }
             ]
         })
+    }
+
+    #[test]
+    fn distinguishes_github_rate_limiting_from_a_plain_forbidden_response() {
+        use reqwest::{StatusCode, header::HeaderMap};
+        let mut headers = HeaderMap::new();
+        assert_eq!(release_retry_delay(StatusCode::FORBIDDEN, &headers, 100), None);
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        headers.insert("x-ratelimit-reset", "145".parse().unwrap());
+        assert_eq!(release_retry_delay(StatusCode::FORBIDDEN, &headers, 100), Some(Duration::from_secs(45)));
+        headers.insert("retry-after", "75".parse().unwrap());
+        assert_eq!(release_retry_delay(StatusCode::TOO_MANY_REQUESTS, &headers, 100), Some(Duration::from_secs(75)));
     }
 
     #[test]

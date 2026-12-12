@@ -6,6 +6,8 @@ pub(crate) struct File {
     pub path: String,
     pub size: u64,
     pub sha256: String,
+    #[serde(default, rename = "strataBackends")]
+    pub strata_backends: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -14,6 +16,27 @@ pub(crate) struct Recipe {
     pub revision: String,
     pub models: Vec<File>,
     pub alternatives: Vec<File>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct StrataRecipe {
+    pub repo: String,
+    pub family: String,
+    pub models: Vec<File>,
+    pub alternatives: Vec<File>,
+    pub optional: Vec<File>,
+}
+
+pub(crate) static STRATA_RECIPES: LazyLock<Vec<StrataRecipe>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../src/strata-packages.json")).expect("valid Strata package recipes")
+});
+
+pub(crate) fn strata_optional_file(path: &str) -> bool {
+    STRATA_RECIPES.iter().any(|recipe| recipe.optional.iter().any(|file| file.path == path))
+}
+
+pub(crate) fn strata_local_recipe(family: &str) -> Option<&'static StrataRecipe> {
+    STRATA_RECIPES.iter().find(|recipe| recipe.family == family)
 }
 
 pub(crate) static RECIPE: LazyLock<Recipe> = LazyLock::new(|| {
@@ -38,7 +61,10 @@ fn locate(main: &Path) -> Result<(PathBuf, &'static File), String> {
     let mut candidates = Vec::new();
     for file in &RECIPE.alternatives {
         let name = file.path.rsplit('/').next().unwrap();
-        for path in [parent.join(&file.path), parent.join(name), alias.clone()] {
+        let canonical = parent.join(&file.path);
+        let q8_alias = (name == "Qwen4-35B-A3B-ngram-Q8_0.gguf")
+            .then(|| parent.join("Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"));
+        for path in [canonical, parent.join(name), alias.clone()].into_iter().chain(q8_alias) {
             if path.symlink_metadata().is_ok_and(|info| info.is_file() && info.len() == file.size)
                 && dunce::canonicalize(&path).is_ok_and(|path| path.starts_with(&canonical_parent))
             {
@@ -49,6 +75,7 @@ fn locate(main: &Path) -> Result<(PathBuf, &'static File), String> {
     if let Some(position) = candidates.iter().position(|(path, _)| path == &alias) {
         return Ok(candidates.swap_remove(position));
     }
+    candidates.dedup_by(|(_,first),(_,second)| first.sha256 == second.sha256);
     if candidates.len() > 1 {
         return Err("Mehrere n-Gram-Dateien gefunden. Wähle die gewünschte Datei beim manuellen Hinzufügen aus.".into());
     }
@@ -98,4 +125,14 @@ pub(crate) fn split_parts(name: &str) -> Result<Option<Vec<String>>, String> {
     let total = total.filter(|_| valid_count && index == "00001" && extension.eq_ignore_ascii_case("gguf"))
         .ok_or("Bitte den ersten Teil eines vollständigen Modells auswählen.")?;
     Ok(Some((1..=total).map(|part| format!("{prefix}-{part:05}-of-{total:05}.{extension}")).collect()))
+}
+
+pub(crate) fn native_strata(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("strata"))
+}
+
+pub(crate) fn auxiliary_strata(path: &str) -> bool {
+    if !native_strata(path) { return false; }
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+    name.split(['-', '_', '.']).any(|token| matches!(token,"mtp"|"vision"|"mmproj"|"draft"|"engram"|"ple"|"loop"|"tokenizer"))
 }

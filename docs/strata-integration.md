@@ -1,0 +1,35 @@
+# Strata in Nemory Model Server
+
+Nemory Model Server unterstützt vorbereitete Strata-Profile auf Windows mit einer einzelnen NVIDIA-GPU und dem verwalteten NMS-Gateway. Ein Modell kann als llama.cpp-Profil und als Strata-Profil geführt werden. Die Auswahl der Laufzeit und Stratas Überschreibungen sind je Profil gespeichert.
+
+## Verzeichnis für eine isolierte Installation
+
+Unter dem NMS-Serverordner erwartet das Gateway:
+
+- Strata Control und die von NMS installierten NVIDIA-CUDA-Engines in versionierten Ordnern unter `strata/managed`
+- einen Zeiger auf die aktive, vollständig geprüfte Installation in `strata/nms-strata-active.json`
+- eine von Strata Control erzeugte JSON-Konfiguration je Strata-Profil unter `strata/profiles` und gegebenenfalls vorbereitete Dateien unter `strata/prepared`
+
+NMS startet seinen eigenen lokalen Strata-Prozess erst beim Laden eines Strata-Profils. Externe Strata-Installationen werden dabei nicht übernommen. Die Strata-Startkonfiguration wird aus dem vorbereiteten Profil und seinen NMS-Überschreibungen erzeugt. Die ursprüngliche Profildatei und die Modelldateien bleiben erhalten. NMS verwaltet den API-Schlüssel, Port und Prozess. Strata erhält keine öffentliche Schnittstelle.
+
+## Modelleinstellungen
+
+In den **Modelleinstellungen** eines Strata-Profils lassen sich Kontext, Parallelität, Vision, KV-Format, Expert-Cache, Prefill, Speicherreserven und der Drafting-Modus einstellen. Bei geeigneten Qwen4-Profilen gibt es eine RAM-/VRAM-Schätzung, eine automatische Kontextwahl beim Laden und die Wahl des Vision-Geräts. Die eingestellte Kontextgröße dient bei aktiver Automatik als Obergrenze. Die Vorschau arbeitet mit dem aktuell freien Speicher. Beim Laden wird der freie Speicher erneut ermittelt.
+
+Für kompatible Qwen4-Profile lädt NMS fehlende DFlash2-Gewichte beim Speichern herunter und prüft deren SHA-256-Summe. DFlash2 verwendet einen Anfrageplatz und schaltet Strata Loop aus. Die Zahl der Draft-Schritte und das Mindestvertrauen lassen sich pro Profil einstellen.
+
+Die Suche liest das Register aus der installierten Strata-Control-Version und bietet dokumentierte, für CUDA oder die CPU relevante Einstellungen an. Ein Treffer im Register belegt keine Unterstützung durch die gewählte Modell- und Engine-Kombination. Die Startkonfiguration aus Strata Control bestimmt die Modell- und Hardwarebasis.
+
+Unter **Laufzeiten & Updates → Auf Updates prüfen** fragt NMS die signierte Strata-Release-Quelle ab. Ein Update wird erst nach Prüfung des Feeds, der Größen und Prüfsummen sowie der Engine-Dateilisten aktiviert. Fehlen Dateien einer verwalteten Version, bietet NMS eine Reparatur an. Die Verwaltung umfasst Strata Control, die allgemeine Strata-CUDA-Engine und die Qwen4-CUDA-Engine.
+
+Im **Modellkatalog** findet der Formatfilter „Strata“ entsprechend gekennzeichnete Repositories. Mit der vollständigen Repository-ID öffnet NMS auch Pakete ohne Format-Tag. Bei der Paketwahl lässt sich ein Strata-Profil anfordern. Unter **Meine Modelle** prüft **Für Strata prüfen** vorhandene Dateien mit Strata Controls lesendem Importplan. **Strata-Profil einrichten** bereitet ein passendes Paket ohne Modellstart vor.
+
+Bei Qwen4-GSQ-RCO enthält das Katalogpaket eine Hauptdatei und eine geprüfte PLE-Tabelle. Die kompatible Q8-Tabelle hat Vorrang vor BF16. Beim lokalen Import erkennt NMS dieselbe Tabelle auch unter Stratas Q6-Dateinamen und bindet den ermittelten Pfad in die Startkonfiguration ein. Die von Strata vorbereiteten Kopien liegen im Test- beziehungsweise Serverordner. Die gezeigte Strata-Kompatibilität hängt von der installierten Engine ab. Die GSQ-RCO-Q2_K_XL-Variante kann als GGUF-Paket heruntergeladen werden. Die Einrichtung für Strata erfordert dafür ein von Strata unterstütztes Backend.
+
+Über die bestehende NMS-Adresse und den NMS-API-Schlüssel laufen Chat Completions, zustandslose Responses und Anthropic Messages einschließlich deren Tokenzählung. `GET /v1/models` führt die Operationen unter `nmsOperations` am Profil auf. Ein Modellwechsel mit `verifyReasoning` kann ein Strata-Profil laden und meldet dafür den Prüfstatus `unsupported`. Die exakte Chat-Token-Vorabprüfung, Embeddings und die NMS-Promptcache-Verwaltung sind für Strata-Profile als nicht verfügbar gekennzeichnet. Die Hardware- und Modellabnahme ist separat erforderlich.
+
+## Monitoring
+
+Unter **Monitoring → Live** stehen der Modellstatus, gemeldete Prompt- und Ausgaberaten sowie der Kontextfüllstand. Der Prompt-Cache zeigt die gemeldete Wiederverwendung des geladenen Profils. Die Detailansicht zeigt die letzten zehn abgeschlossenen Anfragen.
+
+Im Modellspeicher zeigt NMS den gemessenen VRAM und physischen RAM des Strata-Prozesses. Aufgeschlüsselte Cache- und Expertenwerte hängen von der installierten Engine ab. Dateizugriffe beziehen sich auf die letzte gemeldete Anfrage. Bei mehreren GPUs zeigt der Systemstatus jede erkannte Karte. Die llama.cpp-Profile können je nach GPU-Betriebsmodus getrennt oder gemeinsam auf mehreren GPUs laufen.

@@ -7,6 +7,7 @@ export type ApiEvent = {
   time: string; endpoint: string; route?: string | null; state: "started" | "finished" | "aborted";
   protocol: "HTTP" | "HTTPS"; status: number | null; durationMs: number;
   model?: string | null; inputTokens?: number | null; outputTokens?: number | null;
+  cachedInputTokens?: number | null; promptTokensPerSecond?: number | null; tokensPerSecond?: number | null;
   gpuSlot?: number | null; gpuDevice?: string | null;
   requestId?: string | null; correlationId?: string | null; startedAt?: string | null; upstreamStatus?: number | null;
   workerWaitMs?: number | null; modelLoadMs?: number | null; upstreamHeadersAtMs?: number | null; firstSseAtMs?: number | null;
@@ -17,12 +18,32 @@ export type ApiEvent = {
   toolResults?: number | null; unmatchedToolResults?: number | null;
 };
 
+export type ApiRequestRow = { key: string | number; event: ApiEvent };
+
+export function apiRequestRows(events: ApiEvent[]): ApiRequestRow[] {
+  const rows = new Map<string | number, ApiEvent>();
+  for (const [index, event] of events.entries()) {
+    const key = event.requestId?.toLowerCase() ?? index;
+    const prior = rows.get(key);
+    if (prior && prior.state !== "started" && event.state === "started") continue;
+    rows.set(key, prior ? {...prior, ...event} : event);
+  }
+  return Array.from(rows, ([key, event]) => ({key, event}));
+}
+
+export function latestCompletedRequests(rows: ApiRequestRow[]): ApiRequestRow[] {
+  return rows.filter(({event}) => event.state !== "started")
+    .sort((left, right) => Date.parse(right.event.time) - Date.parse(left.event.time))
+    .slice(0, 10);
+}
+
 const operationNames: Record<string, string> = {
   "/health": "Serverstatus prüfen", "/server-info.json": "Serverinformationen",
   "/v1/models": "Modellliste", "/v1/models/{id}": "Modelldetails", "/models": "Modellliste",
   "/v1/chat/completions": "Chat", "/chat/completions": "Chat",
   "/v1/completions": "Textgenerierung", "/completions": "Textgenerierung", "/completion": "Textgenerierung",
   "/v1/embeddings": "Embeddings", "/embeddings": "Embeddings",
+  "/v1/messages": "Nachrichten", "/v1/rerank": "Reranking", "/rerank": "Reranking", "/reranking": "Reranking",
   "/v1/responses": "Responses", "/responses": "Responses",
   "/nms/models/token-preflight": "Tokenprüfung", "/tokenize": "Tokenprüfung",
   "/nms/models/preflight": "Ladeprüfung", "/nms/models/load-status": "Ladezustand",
@@ -42,6 +63,10 @@ const formatMs = (value?: number | null) => value == null ? undefined : t("{0} m
 const route = (event: ApiEvent) => event.route ?? (event.endpoint === "/other" ? undefined : event.endpoint);
 const method = (event: ApiEvent) => event.method === "OTHER" ? undefined : event.method;
 const operation = (event: ApiEvent) => operationNames[event.route ?? ""] ?? operationNames[event.endpoint];
+export function apiEventOperation(event: ApiEvent) {
+  const name = operation(event);
+  return name ? t(name) : route(event) ?? t("Sonstige Anfrage");
+}
 const localTime = (event: ApiEvent) => new Date(event.time).toLocaleTimeString(getAppLanguage());
 const gpu = (event: ApiEvent) => event.gpuSlot != null
   ? t("GPU {0}", [event.gpuSlot]) + (event.gpuDevice ? ` (${event.gpuDevice})` : "") : undefined;
@@ -74,8 +99,7 @@ function modelDetails(event: ApiEvent) {
 }
 
 export function apiEventText(event: ApiEvent) {
-  const name = operation(event);
-  return [localTime(event), name ? t(name) : route(event) ?? t("Sonstige Anfrage"), event.protocol,
+  return [localTime(event), apiEventOperation(event), event.protocol,
     outcome(event), duration(event), modelDetails(event),
   ].filter(Boolean).join(" · ");
 }
@@ -108,6 +132,9 @@ function ApiLogEntry({ event, open }: { event: ApiEvent; open: boolean }) {
       ["Dauer", event.state === "started" ? undefined : formatMs(event.durationMs)],
       ["Wartezeit auf GPU-Platz", formatMs(event.workerWaitMs)], ["Modellladezeit", formatMs(event.modelLoadMs)],
       ["Zeit bis Backend-Header", formatMs(event.upstreamHeadersAtMs)], ["Zeit bis erstes SSE-Ereignis", formatMs(event.firstSseAtMs)],
+      ["Wiederverwendete Eingabe-Token", event.cachedInputTokens],
+      ["Promptverarbeitung", event.promptTokensPerSecond == null ? undefined : t("{0} Tok/s", [formatNumber(event.promptTokensPerSecond)])],
+      ["Ausgabe", event.tokensPerSecond == null ? undefined : t("{0} Tok/s", [formatNumber(event.tokensPerSecond)])],
       ["llama.cpp-Build", event.backendBuild],
     ]],
     ["Antwort und Fehler", [
@@ -156,8 +183,8 @@ function ApiLogEntry({ event, open }: { event: ApiEvent; open: boolean }) {
 
 const fullRequestId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
-export function ApiRequestLog({ events, serverRoot }: { events: ApiEvent[]; serverRoot: string }) {
-  const [query, setQuery] = useState("");
+export function ApiRequestLog({ events, serverRoot, initialQuery = "" }: { events: ApiEvent[]; serverRoot: string; initialQuery?: string }) {
+  const [query, setQuery] = useState(initialQuery);
   const inputRef = useRef<HTMLInputElement>(null);
   const inputId = useId();
   const requestId = query.trim().toLowerCase();

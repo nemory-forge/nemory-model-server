@@ -66,7 +66,7 @@ test('reads configured limits, GGUF, revision and confirmed metadata; drops stal
     assert.deepEqual(metadata(f.worker,model),{
       displayName:'Test Model 9B',type:'llm',revision:f.revision,quantization:'Q4_K_M',
       limits:{contextTokens:8192,maxOutputTokens:2048},modalities:{input:['text'],output:['text']},
-      contextOptions:{configuredTokens:8192,presets:[0,4096,8192,16384],custom:{minimumTokens:512,maximumTokens:1048576}},
+      contextOptions:{configuredTokens:8192,presets:[0,4096,8192,16384,32768,65536,131072,262144,524288,1048576],custom:{minimumTokens:512,maximumTokens:1048576}},
       generationDefaults:{max_tokens:2048},
       capabilities:{streaming:true,toolCalls:true,reasoning:boolReasoning},
       nmsReasoningSource:'runtime_probe',

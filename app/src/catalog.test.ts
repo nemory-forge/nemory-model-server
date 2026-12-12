@@ -154,7 +154,11 @@ describe('Modellkatalog: nachvollziehbare Kennzeichnung', () => {
     const variants = modelVariants(files, istaPackage.repo, istaPackage.revision);
     expect(variants).toHaveLength(1);
     expect(variants[0]).toMatchObject({complete: true, files: [main, table], size: main.size + table.size});
-    expect(modelVariants([main, alternative], istaPackage.repo, istaPackage.revision)[0].complete).toBe(false);
+    expect(modelVariants([main, alternative], istaPackage.repo, istaPackage.revision)[0])
+      .toMatchObject({complete:true,files:[main,alternative]});
+    expect(modelVariants(files, istaPackage.repo, "f".repeat(40))[0])
+      .toMatchObject({complete:true,files:[main,table]});
+    expect(modelVariants([main, {...table, sha256:"f".repeat(64)}], istaPackage.repo, istaPackage.revision)[0].complete).toBe(false);
     expect(modelVariants(files, "someone/else", istaPackage.revision)[0].complete).toBe(false);
   });
   it('schlägt nur eine vollständige Variante vor und fasst ihre Teile zusammen',()=>{

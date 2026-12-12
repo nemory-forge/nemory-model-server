@@ -71,11 +71,11 @@ pub(crate) fn set_model_lifecycle(server_root:String,settings:ModelLifecycle)->R
     #[test] #[ignore="isolated launcher and router with CPU model; no changes to the user's server"]
     fn lifecycle_starts_last_sleeps_wakes_and_can_start_empty(){
         use std::{net::{Ipv4Addr,TcpListener},time::Duration};
-        let model=Path::new(r"D:\AI\Models\Qwen\Qwen2.5-0.5B-Instruct-GGUF\qwen2.5-0.5b-instruct-q4_k_m.gguf");assert!(model.is_file());
+        let model=Path::new(crate::test_paths::MODELS.as_str()).join("Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf");assert!(model.is_file());
         let root=std::env::temp_dir().join(format!("nms-model-life-e2e-{}-{}",std::process::id(),getrandom::u64().unwrap()));fs::create_dir(&root).unwrap();
         for dir in ["bin","runtime","config","logs","security","cache"]{fs::create_dir(root.join(dir)).unwrap()}
         let bin=Path::new(env!("CARGO_MANIFEST_DIR")).join("../installer/payload/bin");for entry in fs::read_dir(bin).unwrap(){let entry=entry.unwrap();if entry.file_type().unwrap().is_file(){fs::hard_link(entry.path(),root.join("bin").join(entry.file_name())).unwrap()}}
-        fs::hard_link(r"E:\Development\Tools\NemoryModelServer\node-v24.22.3\node-v24.22.3-win-x64\node.exe",root.join("runtime/node.exe")).unwrap();
+        fs::hard_link(crate::test_paths::tool(r"node-v24.22.3\node-v24.22.3-win-x64\node.exe"),root.join("runtime/node.exe")).unwrap();
         let sockets:Vec<_>=(0..3).map(|_|TcpListener::bind("127.0.0.1:0").unwrap()).collect();let ports:Vec<_>=sockets.iter().map(|s|s.local_addr().unwrap().port()).collect();drop(sockets);
         fs::write(root.join("config/api-network.json"),serde_json::json!({"localEnabled":true,"lanEnabled":false,"lanAddress":"192.168.1.1","httpPort":ports[1],"httpsPort":ports[2],"internalPort":ports[0]}).to_string()).unwrap();
         fs::write(root.join("config/server-access.json"),br#"{"apiKeyEnabled":false}"#).unwrap();

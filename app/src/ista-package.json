@@ -32,7 +32,8 @@
     {
       "path": "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf",
       "sha256": "a8b4b6a39d44fb17547b1fecf2882d59cd9b49de3c2c67ac666c2cbccfc28de8",
-      "size": 14462927136
+      "size": 14462927136,
+      "strataBackends": ["sycl"]
     }
   ]
 }

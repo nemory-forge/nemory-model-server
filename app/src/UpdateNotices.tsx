@@ -1,7 +1,7 @@
 import { t } from "./language";
 import { useState } from "react";
 import { StatusToast } from "./StatusToast";
-import type { RuntimeUpdate } from "./UpdateSettings";
+import type { RuntimeUpdate, StrataUpdate } from "./UpdateSettings";
 
 const ignoredUpdatesKey = "nmsIgnoredUpdates";
 
@@ -17,11 +17,13 @@ function readIgnoredUpdates(): string[] {
   return legacyVersion ? ["app:" + legacyVersion] : [];
 }
 
-export function UpdateNotices({ appVersion, runtime, appReminder, runtimeReminder }: {
+export function UpdateNotices({ appVersion, runtime, strata, appReminder, runtimeReminder, strataReminder }: {
   appVersion: string | null;
   runtime: RuntimeUpdate | null;
+  strata: StrataUpdate | null;
   appReminder: number;
   runtimeReminder: number;
+  strataReminder: number;
 }) {
   const [ignored, setIgnored] = useState(readIgnoredUpdates);
   const offers: { id: string; message: string; reminder: number }[] = [];
@@ -45,6 +47,11 @@ export function UpdateNotices({ appVersion, runtime, appReminder, runtimeReminde
     id: "vulkan:b" + runtime.vulkan.latestBuild,
     message: t("Ein Update für AMD/Vulkan ist verfügbar."),
     reminder: runtimeReminder,
+  });
+  if (strata?.installed && strata.updateAvailable && !strata.repairRequired) offers.push({
+    id: ["strata",strata.controlVersion,strata.engineVersion,strata.qwen4Version].join(":"),
+    message: t("Ein Update für Strata ist verfügbar."),
+    reminder: strataReminder,
   });
 
   return offers.filter(offer => !ignored.includes(offer.id)).map(offer => (

@@ -5,7 +5,7 @@ import { SystemStatus } from "./OverviewStatus";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
-test("shows real samples, distinguishes unavailable counters from zero and updates the history", async () => {
+test("shows real samples, distinguishes unavailable counters from zero and updates the utilization bars", async () => {
   localStorage.clear();
   vi.useFakeTimers();
   try {
@@ -29,11 +29,30 @@ test("shows real samples, distinguishes unavailable counters from zero and updat
     await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
     expect(status.getByText("25 %")).toBeTruthy();
     expect(status.getByText("Lesen 3 MB/s")).toBeTruthy();
-    expect(view.container.querySelectorAll(".overview-sparkline path")).toHaveLength(2);
+    expect(Array.from(view.container.querySelectorAll<HTMLElement>(".overview-stat-plot .overview-meter span"),
+      fill => Number.parseFloat(fill.style.width))).toEqual([25, 68.75, 50]);
     view.unmount();
     await vi.advanceTimersByTimeAsync(5000);
     expect(invoke).toHaveBeenCalledTimes(3);
   } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("live hardware sampling is bounded to one call per second and pauses when hidden", async () => {
+  vi.useFakeTimers();
+  vi.mocked(invoke).mockClear().mockResolvedValue(null);
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  try {
+    const view = render(<SystemStatus modelRoot="D:\\Models" live/>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(invoke).toHaveBeenCalledTimes(4);
+    hidden.mockReturnValue(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
+    expect(invoke).toHaveBeenCalledTimes(4);
+    view.unmount();
+  } finally {
+    hidden.mockRestore();
     vi.useRealTimers();
   }
 });

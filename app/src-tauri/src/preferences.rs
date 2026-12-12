@@ -73,14 +73,14 @@ pub fn remove_hf_token(server_root:String)->Result<(),String>{let file=config_di
  #[test]fn autostart_argument_preserves_unicode_and_spaces(){let root="D:\\Mein Server\\模型";assert_eq!(decode_root_arg(root_arg(root).split_whitespace().nth(1).unwrap()).as_deref(),Some(root));}
  #[test] #[ignore="creates and removes a uniquely named temporary task for this Windows user"]
  fn isolated_windows_task_registration_roundtrip(){
-  let name=format!("Nemory Model Server Test {}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let exe=std::env::current_exe().unwrap();let root=r"D:\AI\Server";
-  struct Cleanup{n:String,e:std::path::PathBuf}impl Drop for Cleanup{fn drop(&mut self){let _=scheduler(&self.n,"delete",&self.e,r"D:\AI\Server");}}
+  let name=format!("Nemory Model Server Test {}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let exe=std::env::current_exe().unwrap();let root=r"D:\NMS-Fixture\Server";
+  struct Cleanup{n:String,e:std::path::PathBuf}impl Drop for Cleanup{fn drop(&mut self){let _=scheduler(&self.n,"delete",&self.e,r"D:\NMS-Fixture\Server");}}
   let _cleanup=Cleanup{n:name.clone(),e:exe.clone()};assert_eq!(scheduler(&name,"status",&exe,root).unwrap(),"absent");scheduler(&name,"create",&exe,root).unwrap();assert_eq!(scheduler(&name,"status",&exe,root).unwrap(),"registered");scheduler(&name,"delete",&exe,root).unwrap();assert_eq!(scheduler(&name,"status",&exe,root).unwrap(),"absent");
  }
  #[test] #[ignore="creates and removes a uniquely named Windows task to test the uninstall hook"]
  fn uninstall_removes_only_matching_managed_task(){
-  let name=format!("Nemory Model Server Uninstall Test {}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let exe=std::env::current_exe().unwrap();let root=r"D:\AI\Server";
-  struct Cleanup{n:String,e:std::path::PathBuf}impl Drop for Cleanup{fn drop(&mut self){let _=scheduler(&self.n,"delete",&self.e,r"D:\AI\Server");}}
+  let name=format!("Nemory Model Server Uninstall Test {}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let exe=std::env::current_exe().unwrap();let root=r"D:\NMS-Fixture\Server";
+  struct Cleanup{n:String,e:std::path::PathBuf}impl Drop for Cleanup{fn drop(&mut self){let _=scheduler(&self.n,"delete",&self.e,r"D:\NMS-Fixture\Server");}}
   let _cleanup=Cleanup{n:name.clone(),e:exe.clone()};scheduler(&name,"create",&exe,root).unwrap();
   let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../installer/uninstall-autostart.ps1");
   let call=|path:&Path|crate::background_command("powershell.exe").args(["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File"]).arg(&script).arg("-ExecutablePath").arg(path).arg("-TaskName").arg(&name).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();

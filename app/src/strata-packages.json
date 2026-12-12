@@ -1,0 +1,20 @@
+[
+  {
+    "repo": "strata-engine/Qwen4-35B-A3B-Strata",
+    "family": "qwen4-35b-a3b",
+    "models": [
+      {"path":"Qwen4-35B-A3B-Compact.strata","size":11489329152,"sha256":"57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829"},
+      {"path":"Qwen4-35B-A3B-Balanced.strata","size":22636199936,"sha256":"8f2ee55fe78b42653909e2d21caa8a120e7e9cf055b4af30506b2beca1340be7"},
+      {"path":"Qwen4-35B-A3B-Ultra.strata","size":28078309376,"sha256":"63c6473c4e561457590e9b209ad6b0366011a60fdec12f6d74781e2bb2205438"}
+    ],
+    "alternatives": [
+      {"path":"Qwen4-35B-A3B-PLE-Q4.gguf","size":11520226288,"sha256":"2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60"},
+      {"path":"Qwen4-35B-A3B-PLE-Q8_0.gguf","size":21760423792,"sha256":"d40e5a44c5859d1a9c215c219feb1108d212898f8f3b74565703e3147d7bbf56"}
+    ],
+    "optional": [
+      {"path":"Qwen4-35B-A3B-MTP.strata","size":375226368,"sha256":"a88c15d27b271bb379ff03755c49bea761d5c17ec55ddb0b3ef36e1a3eebcbc2"},
+      {"path":"Qwen4-35B-A3B-Vision.strata","size":893190144,"sha256":"950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0"},
+      {"path":"Qwen4-35B-A3B-Loop.safetensors","size":147355424,"sha256":"072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2"}
+    ]
+  }
+]

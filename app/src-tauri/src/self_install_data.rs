@@ -285,13 +285,13 @@ fn disjoint_roots(server:&Path,models:&Path)->Result<(),String>{
  #[test]#[ignore="starts and stops an isolated fake gateway"]fn live_gateway_blocks_data_removal(){
   use std::process::Stdio;
   let root=std::env::temp_dir().join(format!("nms-running-fixture-{}-{}",std::process::id(),getrandom::u64().unwrap()));std::fs::create_dir(&root).unwrap();let script=root.join("network-gateway.cjs");std::fs::write(&script,"setInterval(()=>{},1000)").unwrap();
-  let node=r"E:\Development\Tools\NemoryModelServer\node-v24.22.3\node-v24.22.3-win-x64\node.exe";
-  let mut child=crate::background_command(node).arg(&script).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+  let node=crate::test_paths::tool(r"node-v24.22.3\node-v24.22.3-win-x64\node.exe");
+  let mut child=crate::background_command(node.to_str().unwrap()).arg(&script).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
   let result=ensure_servers_stopped(&[root.to_string_lossy().into()]);let _=child.kill();let _=child.wait();std::fs::remove_file(script).unwrap();std::fs::remove_dir(root).unwrap();assert!(result.unwrap_err().contains("Bitte zuerst"));
  }
  #[test]fn running_detection_is_scoped_to_the_reviewed_server(){
-  let p=serde_json::json!([{ "name":"llama-server.exe","pid":10,"exe":"D:\\AI\\Server\\bin\\llama-server.exe","args":""},{"name":"node.exe","pid":11,"exe":"C:\\node.exe","args":"node D:\\AI\\Server\\network-gateway.cjs"},{"name":"node.exe","pid":12,"exe":"C:\\node.exe","args":"unrelated"}]);
-  assert_eq!(running_matches(&p,&[r"D:\AI\Server".into()]).unwrap(),vec![10,11]);assert!(running_matches(&p,&[r"D:\Other".into()]).unwrap().is_empty());assert!(running_matches(&serde_json::json!([{"name":"node.exe","pid":1}]),&[r"D:\AI\Server".into()]).is_err());
+  let p=serde_json::json!([{ "name":"llama-server.exe","pid":10,"exe":"D:\\NMS-Fixture\\Server\\bin\\llama-server.exe","args":""},{"name":"node.exe","pid":11,"exe":"C:\\node.exe","args":"node D:\\NMS-Fixture\\Server\\network-gateway.cjs"},{"name":"node.exe","pid":12,"exe":"C:\\node.exe","args":"unrelated"}]);
+  assert_eq!(running_matches(&p,&[r"D:\NMS-Fixture\Server".into()]).unwrap(),vec![10,11]);assert!(running_matches(&p,&[r"D:\Other".into()]).unwrap().is_empty());assert!(running_matches(&serde_json::json!([{"name":"node.exe","pid":1}]),&[r"D:\NMS-Fixture\Server".into()]).is_err());
  }
  #[test]fn changed_server_stops_before_any_model_is_removed(){
   let base=std::env::temp_dir().join(format!("nms-stale-plan-{}-{}",std::process::id(),getrandom::u64().unwrap()));std::fs::create_dir(&base).unwrap();let program=base.join("program");let server=base.join("server");let models=base.join("models");for p in [&program,&server,&models]{std::fs::create_dir(p).unwrap()}std::fs::write(server.join("launcher.ps1"),b"server").unwrap();std::fs::write(models.join("model.gguf"),b"model").unwrap();
@@ -324,5 +324,5 @@ fn disjoint_roots(server:&Path,models:&Path)->Result<(),String>{
   assert!(validate_test_root(&root, &[]).is_ok());
   std::fs::remove_dir(root).unwrap();
  }
- #[test]fn discovery_rejects_relative_paths_and_reads_only_the_selected_installation(){let registry=RegKey::predef(HKEY_CURRENT_USER);let name=format!("Software\\NmsDataTest-{}-{}",std::process::id(),getrandom::u64().unwrap());let(parent,created)=registry.create_subkey_with_flags(&name,KEY_ALL_ACCESS).unwrap();assert_eq!(created,REG_CREATED_NEW_KEY);let(key,_)=parent.create_subkey("ab-12").unwrap();key.set_value("ServerRoots",&r#"["D:\\AI\\Server"]"#).unwrap();key.set_value("ModelRoots",&r#"["D:\\AI\\Models"]"#).unwrap();assert_eq!(load(&parent,"ab-12").unwrap().model_roots.len(),1);assert!(load(&parent,"other").is_err());key.set_value("ModelRoots",&r#"["../escape"]"#).unwrap();assert!(load(&parent,"ab-12").is_err());drop(key);parent.delete_subkey("ab-12").unwrap();drop(parent);registry.delete_subkey(name).unwrap();}
+ #[test]fn discovery_rejects_relative_paths_and_reads_only_the_selected_installation(){let registry=RegKey::predef(HKEY_CURRENT_USER);let name=format!("Software\\NmsDataTest-{}-{}",std::process::id(),getrandom::u64().unwrap());let(parent,created)=registry.create_subkey_with_flags(&name,KEY_ALL_ACCESS).unwrap();assert_eq!(created,REG_CREATED_NEW_KEY);let(key,_)=parent.create_subkey("ab-12").unwrap();key.set_value("ServerRoots",&r#"["D:\\NMS-Fixture\\Server"]"#).unwrap();key.set_value("ModelRoots",&r#"["D:\\NMS-Fixture\\Models"]"#).unwrap();assert_eq!(load(&parent,"ab-12").unwrap().model_roots.len(),1);assert!(load(&parent,"other").is_err());key.set_value("ModelRoots",&r#"["../escape"]"#).unwrap();assert!(load(&parent,"ab-12").is_err());drop(key);parent.delete_subkey("ab-12").unwrap();drop(parent);registry.delete_subkey(name).unwrap();}
 }

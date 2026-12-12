@@ -96,7 +96,7 @@ mod tests {
 
     #[test]
     fn advertises_two_distinct_endpoints_with_only_the_required_txt() {
-        let services = entries(&["192.168.178.10", "http:18141", "https:18142"]).unwrap();
+        let services = entries(&["192.0.2.10", "http:18141", "https:18142"]).unwrap();
         assert_ne!(services[0].get_fullname(), services[1].get_fullname());
         for (service, scheme, port) in [(&services[0], "http", 18141), (&services[1], "https", 18142)] {
             assert_eq!(service.get_type(), SERVICE_TYPE);
@@ -113,9 +113,9 @@ mod tests {
         for args in [
             &["127.0.0.1", "http:18141"][..],
             &["0.0.0.0", "http:18141"],
-            &["192.168.178.10", "https:0"],
-            &["192.168.178.10", "ftp:18142"],
-            &["192.168.178.10", "http:18141", "http:18142"],
+            &["192.0.2.10", "https:0"],
+            &["192.0.2.10", "ftp:18142"],
+            &["192.0.2.10", "http:18141", "http:18142"],
         ] {
             assert!(entries(args).is_err(), "{args:?}");
         }

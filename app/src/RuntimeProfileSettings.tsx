@@ -18,6 +18,7 @@ export function useRuntimeOptions(serverRoot: string, gpuSlot: number) {
   const key = JSON.stringify([serverRoot, gpuSlot]);
   const [response, setResponse] = useState<{key:string; options:RuntimeOptions|null}>();
   useEffect(()=>{
+    if (!serverRoot) return;
     let active = true;
     void invoke<RuntimeOptions>("get_profile_runtime_options",{serverRoot,gpuSlot}).then(
       options=>{ if (active) setResponse({key,options:options ?? null}); },

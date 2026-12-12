@@ -56,7 +56,10 @@ fn make_plan(text:&str,root:&Path,id:&str)->Result<(RemovalPlan,String),String>{
  let parts=sections(text)?;
  let selected=parts.iter().find(|(name,_)|name.as_deref().is_some_and(|n|n.eq_ignore_ascii_case(id))).ok_or("Das Modellprofil wurde nicht gefunden.")?;
  let model=section_model(&selected.1)?.ok_or("Das Profil enthält keine Modelldatei.")?;
- let model_path=Path::new(&model);if !model_path.is_absolute()||!model.to_ascii_lowercase().ends_with(".gguf"){return Err("Modelldatei muss ein absoluter GGUF-Pfad sein.".into())}
+ let model_path=Path::new(&model);
+ let native=crate::model_package_recipe::native_strata(&model)
+     && selected.1.lines().any(|line|line.split_once('=').is_some_and(|(key,_)|key.trim().eq_ignore_ascii_case("# nms-strata")));
+ if !model_path.is_absolute()||(!model.to_ascii_lowercase().ends_with(".gguf")&&!native){return Err("Modelldatei muss einen absoluten GGUF- oder Strata-Pfad haben.".into())}
  if is_missing_model(model_path,&root)? {
   let selected=selected.0.clone().ok_or("Das Modellprofil wurde nicht gefunden.")?;
   let updated=parts.into_iter().filter(|(name,_)|name.as_deref()!=Some(selected.as_str())).map(|(_,section)|section).collect();
@@ -77,7 +80,7 @@ fn make_plan(text:&str,root:&Path,id:&str)->Result<(RemovalPlan,String),String>{
  if ids.is_empty(){return Err("Keine zugehörigen Profile gefunden.".into())}
  let mut files=vec![main.clone()];
  let filename=main.file_name().and_then(|v|v.to_str()).ok_or("Ungültiger Dateiname.")?;
- if let Some((left,right))=filename.rsplit_once("-of-"){
+ if !native && let Some((left,right))=filename.rsplit_once("-of-"){
   let (prefix,index)=left.rsplit_once('-').ok_or("Ungültiger Dateiteilname.")?;
   let count=right.strip_suffix(".gguf").or_else(||right.strip_suffix(".GGUF")).and_then(|s|s.parse::<u32>().ok()).ok_or("Ungültige Dateiteilanzahl.")?;
   if index!="00001"||!(2..=256).contains(&count){return Err("Mehrteiliges Modell ist nicht eindeutig.".into())}
@@ -162,7 +165,7 @@ pub async fn remove_model(server_root:String,model_root:String,id:String,expecte
  }
  #[test] #[ignore="reads the existing Windows Qwen configuration without changing it"]
  fn live_preview_identifies_shared_qwen_profiles_without_deleting(){
-  let plan=prepare_model_removal(r"D:\AI\Server".into(),r"D:\AI\Models".into(),"qwen3.8-27b-8k".into()).unwrap();
+  let plan=prepare_model_removal(crate::test_paths::SERVER.as_str().into(),crate::test_paths::MODELS.as_str().into(),"qwen3.8-27b-8k".into()).unwrap();
   assert!(plan.profiles.iter().any(|p|p=="qwen3.8-27b-8k"));assert!(plan.profiles.iter().any(|p|p=="qwen3.8-27b-16k"));assert!(Path::new(&plan.model_path).is_file());
  }
  #[test]

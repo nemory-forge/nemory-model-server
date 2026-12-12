@@ -145,7 +145,7 @@ pub(crate) async fn reload_added_profiles(server_root:&str,ids:&[String])->Resul
   use std::{net::TcpListener,process::{Child,Stdio},time::Duration};
   struct Guard(Child);impl Drop for Guard{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
   let source=std::env::var_os("NMS_TEST_BULK_MODEL").map(PathBuf::from)
-   .unwrap_or_else(||PathBuf::from(r"D:\AI\Models\Qwen\Qwen2.5-0.5B-Instruct-GGUF\qwen2.5-0.5b-instruct-q4_k_m.gguf"));
+   .unwrap_or_else(||Path::new(crate::test_paths::MODELS.as_str()).join("Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf"));
   assert!(source.is_file());
   let root=std::env::temp_dir().join(format!("nms-bulk-router-{}-{}",std::process::id(),getrandom::u64().unwrap()));
   fs::create_dir(&root).unwrap();for name in ["config","models","bin"]{fs::create_dir(root.join(name)).unwrap()}
@@ -221,8 +221,8 @@ pub(crate) async fn reload_added_profiles(server_root:&str,ids:&[String])->Resul
   fs::remove_file(&backups[0]).unwrap();fs::remove_file(file).unwrap();fs::remove_dir(root).unwrap();
  } #[test] #[ignore="read-only scan of the existing local model library and configuration"]
  fn plans_existing_library_without_writing(){
-  let text=fs::read_to_string(r"D:\AI\Server\config\models.ini").unwrap();
-  let result=plan(&text,Path::new(r"D:\AI\Models")).unwrap();
+  let text=fs::read_to_string(Path::new(crate::test_paths::SERVER.as_str()).join("config/models.ini")).unwrap();
+  let result=plan(&text,Path::new(crate::test_paths::MODELS.as_str())).unwrap();
   println!("Nicht zugeordnete Modelle: {}; übersprungene Dateien: {}",result.add.len(),result.skipped.len());
   assert!(result.add.iter().all(|entry|!entry.id.is_empty()));
  } #[test] fn allocates_distinct_ids_and_rejects_truncated_gguf_headers(){

@@ -78,6 +78,8 @@ fn provision(payload:&Path,server:&Path,models:&Path,ip:Ipv4Addr)->Result<(),Str
   write_new(target.join("launcher-v2.ps1"),include_str!("../../network/launcher-v2.ps1")).map_err(|e|e.to_string())?;
   write_new(target.join("network-gateway.cjs"),&crate::network_control::gateway_script()).map_err(|e|e.to_string())?;
   write_new(target.join("gpu-runtime.cjs"),include_str!("../../network/gpu-runtime.cjs")).map_err(|e|e.to_string())?;
+  write_new(target.join("strata-runtime.cjs"),include_str!("../../network/strata-runtime.cjs")).map_err(|e|e.to_string())?;
+  write_new(target.join("strata-qwen4-memory.py"),include_str!("../../network/strata-qwen4-memory.py")).map_err(|e|e.to_string())?;
   write_new(target.join("log-retention.cjs"),include_str!("../../network/log-retention.cjs")).map_err(|e|e.to_string())?;
   write_new(target.join("prompt-cache.cjs"),include_str!("../../network/prompt-cache.cjs")).map_err(|e|e.to_string())?;
   write_new(target.join("model-tracker.cjs"),include_str!("../../network/model-tracker.cjs")).map_err(|e|e.to_string())?;
@@ -85,6 +87,7 @@ fn provision(payload:&Path,server:&Path,models:&Path,ip:Ipv4Addr)->Result<(),Str
   write_new(target.join("model-memory.cjs"),include_str!("../../network/model-memory.cjs")).map_err(|e|e.to_string())?;
   write_new(target.join("runtime-profile.cjs"),include_str!("../../network/runtime-profile.cjs")).map_err(|e|e.to_string())?;
   write_new(target.join("runtime-profile-settings.json"),include_str!("../../network/runtime-profile-settings.json")).map_err(|e|e.to_string())?;
+  write_new(target.join("strata-profile-settings.json"),include_str!("../../network/strata-profile-settings.json")).map_err(|e|e.to_string())?;
   write_new(target.join("profile-metadata.cjs"),include_str!("../../network/profile-metadata.cjs")).map_err(|e|e.to_string())?;
   write_new(target.join("check-profile-capabilities.cjs"),include_str!("../../network/check-profile-capabilities.cjs")).map_err(|e|e.to_string())?;
   write_new(target.join("profile-context.cjs"),include_str!("../../network/profile-context.cjs")).map_err(|e|e.to_string())?;
@@ -160,7 +163,7 @@ fn remembered_locations_include_previous_server_and_model_folders(){
  use winreg::{enums::{HKEY_CURRENT_USER,KEY_ALL_ACCESS,REG_CREATED_NEW_KEY},RegKey};
  let root=RegKey::predef(HKEY_CURRENT_USER);let path=format!("Software\\NmsLocationTest-{}-{}",std::process::id(),getrandom::u64().unwrap());
  let (key,created)=root.create_subkey_with_flags(&path,KEY_ALL_ACCESS).unwrap();assert_eq!(created,REG_CREATED_NEW_KEY);
- record_locations(&key,Some(r"D:\AI\Server".into()),r"D:\AI\Models".into()).unwrap();
+ record_locations(&key,Some(r"D:\NMS-Fixture\Server".into()),r"D:\NMS-Fixture\Models".into()).unwrap();
  record_locations(&key,Some(r"E:\Server".into()),r"E:\Models".into()).unwrap();
  record_locations(&key,Some(r"e:/server/".into()),r"e:/models/".into()).unwrap();
  let servers:Vec<String>=serde_json::from_str(&key.get_value::<String,_>("ServerRoots").unwrap()).unwrap();let models:Vec<String>=serde_json::from_str(&key.get_value::<String,_>("ModelRoots").unwrap()).unwrap();
@@ -173,6 +176,153 @@ fn remembered_locations_include_previous_server_and_model_folders(){
 
 #[cfg(test)] mod tests{
  use super::*;
+ #[test]
+ #[ignore="downloads signed Strata runtime components and uses a free NVIDIA GPU with a local Qwen4 model"]
+ fn isolated_strata_serves_a_real_model_over_nms() {
+  use std::{net::TcpListener,time::Duration};
+  struct Stop(String);
+  impl Drop for Stop {fn drop(&mut self){let _=crate::launcher(&self.0,"stop");}}
+  let base=Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+  let payload=PathBuf::from(std::env::var_os("NMS_STRATA_TEST_PAYLOAD").unwrap());
+  let model=dunce::canonicalize(std::env::var_os("NMS_STRATA_TEST_MODEL").unwrap()).unwrap();
+  let models=std::env::var_os("NMS_STRATA_TEST_MODEL_ROOT").map(PathBuf::from)
+   .unwrap_or_else(||model.parent().unwrap().to_owned());
+  let test=base.join(format!("strata-live-acceptance-{:016x}",getrandom::u64().unwrap()));
+  let id=test.to_string_lossy().into_owned();
+  provision(&payload,&test,&models,"192.0.2.31".parse().unwrap()).unwrap();
+  let listeners=(0..3).map(|_|TcpListener::bind("127.0.0.1:0").unwrap()).collect::<Vec<_>>();
+  let ports=listeners.iter().map(|listener|listener.local_addr().unwrap().port()).collect::<Vec<_>>();
+  fs::write(test.join("config/api-network.json"),json!({"localEnabled":true,"lanEnabled":false,"lanAddress":"192.0.2.31",
+    "httpPort":ports[0],"httpsPort":ports[1],"internalPort":ports[2]}).to_string()).unwrap();
+  fs::write(test.join("config/gpu-runtime.json"),br#"{"mode":"single","workers":[{"slot":1,"backend":"cuda","device":"CUDA0"}]}"#).unwrap();
+  let key=format!("{:016x}{:016x}{:016x}{:016x}",getrandom::u64().unwrap(),getrandom::u64().unwrap(),getrandom::u64().unwrap(),getrandom::u64().unwrap());
+  fs::write(test.join("security/api-key.txt"),&key).unwrap();
+  fs::write(test.join("config/server-access.json"),br#"{"apiKeyEnabled":true}"#).unwrap();
+  let direct=format!("http://127.0.0.1:{}",ports[0]);
+  let secure=format!("https://127.0.0.1:{}",ports[1]);
+  drop(listeners);
+  tauri::async_runtime::block_on(async {
+   let offer=crate::strata_updates::check_strata_update(id.clone()).await.expect("signed Strata offer");
+   let version=serde_json::to_value(&offer).unwrap();
+   eprintln!("Strata release offer: {version}");
+   let sequence=version["sequence"].as_u64().unwrap();
+   let last_bytes=std::cell::Cell::new(0);
+   let last_phase=std::cell::RefCell::new(String::new());
+   let installed=crate::strata_updates::install(&id,sequence,|event|{
+    let event=serde_json::to_value(event).unwrap();
+    let step=event["phase"].as_str().unwrap_or("");
+    let bytes=event["downloadedBytes"].as_u64().unwrap_or(0);
+    if step!=last_phase.borrow().as_str() || bytes.saturating_sub(last_bytes.get())>64*1024*1024 {
+     eprintln!("Strata updater: {event}");
+     last_phase.replace(step.to_owned());
+     last_bytes.set(bytes);
+    }
+   }).await.expect("signed Strata installation");
+   assert_eq!(serde_json::to_value(installed).unwrap()["installed"],true);
+   let current=serde_json::to_value(crate::strata_updates::check_strata_update(id.clone()).await.unwrap()).unwrap();
+   assert_eq!(current["updateAvailable"],false);
+   let version_file=crate::strata_updates::control_dir(&test.join("strata")).join("VERSION");
+   let version=fs::read(&version_file).unwrap();
+   fs::write(&version_file,b"fixture-incomplete").unwrap();
+   let repair=crate::strata_updates::check_strata_update(id.clone()).await;
+   fs::write(&version_file,version).unwrap();
+   assert_eq!(serde_json::to_value(repair.unwrap()).unwrap()["repairRequired"],true);
+   eprintln!("Signed runtime installed, checked current, and detected a damaged marker.");
+
+   let model_root=models.to_string_lossy().into_owned();
+   let model_file=model.to_string_lossy().into_owned();
+   let plan=crate::strata_import::inspect_strata_model(id.clone(),model_root.clone(),model_file.clone()).await.unwrap();
+   assert_eq!(serde_json::to_value(plan).unwrap()["canPrepare"],true);
+   let profile=crate::strata_import::prepare_strata_model(id.clone(),model_root.clone(),model_file.clone(),None).await.expect("Strata model preparation");
+   let repeat=crate::strata_import::prepare_strata_model(id.clone(),model_root.clone(),model_file,None).await.unwrap();
+   assert_eq!(profile,repeat);
+   let original=crate::profiles::get_profile_settings(id.clone(),profile.clone()).unwrap();
+   let mut settings=serde_json::to_value(&original).unwrap();
+   settings["strata"]["context"]=json!(4096);
+   settings["strata"]["server"]=json!({"effort":"off"});
+   crate::profiles::set_profile_settings(id.clone(),profile.clone(),model_root,original,serde_json::from_value(settings).unwrap()).await.unwrap();
+   eprintln!("Strata profile prepared: {profile}");
+   let llama=std::env::var_os("NMS_STRATA_TEST_LLAMA_MODEL").map(PathBuf::from);
+   if let Some(model)=&llama {
+    let path=dunce::canonicalize(model).unwrap();
+    assert!(path.starts_with(dunce::canonicalize(&models).unwrap()));
+    let settings=test.join("config/models.ini");
+    let source=fs::read_to_string(&settings).unwrap();
+    if !source.contains("[strata-test-llama]") {
+     let path=path.to_string_lossy().replace('\\',"/");
+     fs::write(settings,format!("{source}\n[strata-test-llama]\nmodel = {path}\nctx-size = 4096\nn-gpu-layers = all\nload-on-startup = false\n")).unwrap();
+    }
+   }
+   let _stop=Stop(id.clone());
+   crate::server_action(id.clone(),"start".into()).await.expect("NMS test server start");
+   let cert=reqwest::Certificate::from_pem(&fs::read(test.join("security/server-cert.pem")).unwrap()).unwrap();
+   let client=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(340)).add_root_certificate(cert).build().unwrap();
+   let unauthorized=client.get(format!("{direct}/v1/models")).send().await.unwrap();
+   assert_eq!(unauthorized.status().as_u16(),401);
+   let models:Value=client.get(format!("{secure}/v1/models")).bearer_auth(&key).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+   assert!(models["data"].as_array().unwrap().iter().any(|entry|entry["id"]==profile && entry["nmsRuntime"]=="strata"));
+   let send=|base:&str,route:&str,payload:Value| client.post(format!("{base}{route}")).bearer_auth(&key).json(&payload).send();
+   let load=send(&secure,&format!("/v1/profiles/{profile}/load"),json!({"verifyReasoning":true})).await.unwrap();
+   let status=load.status();
+   let loaded:Value=load.json().await.unwrap();
+   assert!(status.is_success(),"real Strata load HTTP {status}: {loaded}");
+   assert_eq!(loaded["reasoningVerification"]["outcome"],"unsupported");
+   eprintln!("Real model loaded over the protected NMS API.");
+   let messages=json!([{"role":"user","content":"Reply with the single word HELLO."}]);
+   for (base,route,body,terminal) in [
+    (&secure,"/v1/chat/completions",json!({"model":profile,"messages":messages,"stream":true,"reasoning_effort":"none","max_tokens":32}),"[DONE]"),
+    (&direct,"/v1/responses",json!({"model":profile,"input":"Reply with the single word HELLO.","stream":true,"max_output_tokens":128}),"response.completed"),
+    (&secure,"/v1/messages",json!({"model":profile,"messages":messages,"stream":true,"max_tokens":96}),"message_stop"),
+   ] {
+    let answer=send(base,route,body).await.unwrap();
+    let status=answer.status();
+    let request_id=answer.headers().get("x-request-id").cloned();
+    let body=answer.text().await.unwrap();
+    assert!(status.is_success() && body.contains(terminal),"failed {route}: {status} {body}");
+    assert!(request_id.is_some());
+    eprintln!("Real model completed {route}.");
+   }
+   let count:Value=client.post(format!("{secure}/v1/messages/count_tokens")).header("x-api-key",&key)
+    .json(&json!({"model":profile,"messages":messages})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+   assert!(count["input_tokens"].as_u64().is_some_and(|tokens|tokens>0));
+   eprintln!("Anthropic token count: {}", count["input_tokens"]);
+   let features=crate::profiles::prepared_strata_features(id.clone(),profile.clone()).unwrap();
+   eprintln!("Prepared assets: Vision {}, MTP {}, Loop {}",features["vision"],features["mtp"],features["loop"]);
+   if features["vision"]==true {
+    use base64::Engine as _;
+    let image=base64::engine::general_purpose::STANDARD.encode(include_bytes!("../icons/32x32.png"));
+    let response=send(&secure,"/v1/chat/completions",json!({"model":profile,"reasoning_effort":"none","max_tokens":32,
+     "messages":[{"role":"user","content":[{"type":"text","text":"Describe the image in one sentence."},
+      {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{image}")}}]}]})).await.unwrap();
+    let status=response.status();
+    let body:Value=response.json().await.unwrap();
+    assert!(status.is_success() && body.pointer("/choices/0/message/content").and_then(Value::as_str).is_some_and(|text| !text.is_empty()),
+     "real Strata vision request HTTP {status}: {body}");
+    eprintln!("Strata processed an image through the NMS API.");
+   }
+   if llama.is_some() {
+    let response=send(&secure,"/v1/chat/completions",json!({"model":"strata-test-llama","messages":messages,"max_tokens":16})).await.unwrap();
+    let status=response.status();
+    let body:Value=response.json().await.unwrap();
+    assert!(status.is_success() && body["model"]=="strata-test-llama","real switch to llama.cpp HTTP {status}: {body}");
+    let state:Value=client.get(format!("{secure}/v1/profiles/{profile}/load-status")).bearer_auth(&key)
+     .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(state["state"],"unloaded");
+    let response=send(&secure,"/v1/chat/completions",json!({"model":profile,"messages":messages,
+      "reasoning_effort":"none","max_tokens":16})).await.unwrap();
+    let status=response.status();
+    let body:Value=response.json().await.unwrap();
+    assert!(status.is_success() && body["model"]==profile,"real switch back to Strata HTTP {status}: {body}");
+    eprintln!("The same API switched from Strata to llama.cpp and back.");
+   }
+   send(&secure,&format!("/v1/profiles/{profile}/unload"),json!({})).await.unwrap().error_for_status().unwrap();
+   let state:Value=client.get(format!("{secure}/v1/profiles/{profile}/load-status")).bearer_auth(&key)
+    .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+   assert_eq!(state["state"],"unloaded");
+   eprintln!("Real Strata model unloaded.");
+  });
+ }
+
  #[test] fn new_installation_preserves_existing_files_and_has_unique_protected_certificate(){
   let base=Path::new(env!("CARGO_MANIFEST_DIR")).join("target");let test=base.join(format!("setup-fixture-{}",std::process::id()));
   fs::create_dir(&test).unwrap();let payload=test.join("payload");let bin=payload.join("bin");let runtime=payload.join("runtime");fs::create_dir_all(&bin).unwrap();fs::create_dir_all(&runtime).unwrap();fs::write(bin.join("llama-server.exe"),b"fixture").unwrap();fs::write(runtime.join("node.exe"),b"fixture").unwrap();

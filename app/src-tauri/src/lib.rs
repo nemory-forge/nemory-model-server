@@ -1,5 +1,22 @@
 mod folder_picker;
 mod localization;
+#[cfg(test)]
+mod test_paths {
+    use std::{path::PathBuf, sync::LazyLock};
+
+    fn configured(name: &str) -> String {
+        std::env::var(name).unwrap_or_else(|_| panic!("Set {name} for this opt-in test"))
+    }
+
+    pub static SERVER: LazyLock<String> = LazyLock::new(|| configured("NMS_TEST_SERVER_ROOT"));
+    pub static MODELS: LazyLock<String> = LazyLock::new(|| configured("NMS_TEST_MODEL_ROOT"));
+    pub static LAN: LazyLock<String> = LazyLock::new(|| configured("NMS_TEST_LAN_ADDRESS"));
+    pub static TOOLS: LazyLock<String> = LazyLock::new(|| configured("NMS_TEST_TOOLS_ROOT"));
+
+    pub fn tool(path: &str) -> PathBuf {
+        PathBuf::from(TOOLS.as_str()).join(path)
+    }
+}
 #[cfg(any(test, feature = "self-installer"))]
 mod self_install;
 #[cfg(any(test, feature = "self-installer"))]
@@ -43,6 +60,8 @@ mod setup_update;
 mod ownership;
 mod provisioning;
 mod runtime_updates;
+mod strata_updates;
+mod strata_import;
 mod gpu_runtime;
 mod gpu_monitor;
 mod system_monitor;
@@ -144,6 +163,98 @@ async fn get_json(c: &reqwest::Client, url: &str, token: &Option<String>) -> Res
     if !status.is_success() { return Err(format!("HTTP {status}")); }
     response.json().await.map_err(|e| e.to_string())
 }
+
+fn merge_strata_metrics(placement: &mut Option<Value>, usage: &mut Option<Value>, metrics: &Value, id: &str) -> Option<bool> {
+    let engine = &metrics["engine"];
+    if !engine["model"].as_str().is_some_and(|model| model.eq_ignore_ascii_case(id)) {
+        return None;
+    }
+
+    let cache = &metrics["conversation_cache"];
+    let number = |value: &Value| value.as_f64().filter(|value| value.is_finite() && *value >= 0.0);
+    let mut measurements = serde_json::Map::new();
+    for (name, value) in [
+        ("gpuExpertSlots", engine["expert_slots_primary"].as_u64().or_else(|| engine["expert_slots"].as_u64())),
+        ("totalExperts", engine["experts"].as_u64()),
+        ("gpuExperts", engine["vram_experts"].as_u64()),
+        ("hostExperts", engine["host_experts"].as_u64()),
+        ("conversationCacheSlots", cache["slots"].as_u64().or_else(|| engine["conversation_cache_slots"].as_u64())),
+    ] {
+        if let Some(value) = value {
+            measurements.insert(name.into(), json!(value));
+        }
+    }
+    for (name, value) in [
+        ("expertCacheMiB", number(&engine["expert_cache_mib"])),
+        ("conversationCacheMiB", number(&cache["budget_mib"])
+            .or_else(|| number(&engine["conversation_cache_mib"]))
+            .or_else(|| number(&engine["slot_cache_mib"]))),
+        ("conversationCacheDiskMiB", number(&cache["disk_mib"])),
+        ("conversationCacheDiskLimitMiB", number(&cache["disk_cap_mib"])),
+    ] {
+        if let Some(value) = value {
+            measurements.insert(name.into(), json!(value));
+        }
+    }
+    for (name, value) in [
+        ("conversationCacheEnabled", cache["enabled"].as_bool()),
+        ("conversationCacheDiskEnabled", cache["disk_on"].as_bool()),
+    ] {
+        if let Some(value) = value {
+            measurements.insert(name.into(), json!(value));
+        }
+    }
+    if !measurements.is_empty() {
+        let current = placement.get_or_insert_with(|| json!({}));
+        if let Some(fields) = current.as_object_mut() {
+            for (name, value) in measurements {
+                fields.entry(name).or_insert(value);
+            }
+        }
+    }
+    let totals = &metrics["totals"];
+    if let (Some(requests), Some(input), Some(output)) = (
+        totals["requests"].as_u64(), totals["prompt_tokens"].as_u64(), totals["output_tokens"].as_u64(),
+    ) {
+        let mut counters = json!({"requests":requests,"inputTokens":input,"outputTokens":output});
+        if let Some(reused) = totals["reused"].as_u64() { counters["cachedInputTokens"] = json!(reused); }
+        if let Some(reused) = metrics.pointer("/requests/0/reused").and_then(Value::as_u64) {
+            counters["lastCachedInputTokens"] = json!(reused);
+        }
+        *usage = Some(counters);
+    }
+    match metrics["live"]["state"].as_str() {
+        Some("reading" | "generating") => Some(true),
+        Some("idle") => Some(false),
+        _ => None,
+    }
+}
+
+#[test]
+fn merges_running_strata_cache_metrics_without_exposing_request_data() {
+    let mut placement = Some(json!({"fileReadMb":0}));
+    let mut usage = None;
+    let metrics = json!({
+        "engine":{"model":"qwen4","expert_slots_primary":5076,"expert_cache_mib":5723,"experts":10240},
+        "conversation_cache":{"enabled":false,"budget_mib":0,"slots":4,"disk_on":false},
+        "live":{"state":"generating"},
+        "totals":{"requests":42,"prompt_tokens":2500,"output_tokens":1475,"reused":2300},
+        "requests":[{"prompt":"private prompt","reused":210}],
+    });
+    assert_eq!(merge_strata_metrics(&mut placement, &mut usage, &metrics, "different-model"), None);
+    assert_eq!(placement, Some(json!({"fileReadMb":0})));
+    assert!(usage.is_none());
+    assert_eq!(merge_strata_metrics(&mut placement, &mut usage, &metrics, "qwen4"), Some(true));
+    assert_eq!(usage, Some(json!({"requests":42,"inputTokens":2500,"outputTokens":1475,
+        "cachedInputTokens":2300,"lastCachedInputTokens":210})));
+    let placement = placement.unwrap();
+    assert_eq!(placement["fileReadMb"], json!(0));
+    assert_eq!(placement["expertCacheMiB"].as_f64(), Some(5723.0));
+    assert_eq!(placement["gpuExpertSlots"], json!(5076));
+    assert_eq!(placement["conversationCacheMiB"].as_f64(), Some(0.0));
+    assert_eq!(placement["conversationCacheEnabled"], json!(false));
+    assert!(!placement.to_string().contains("private prompt"));
+}
 #[tauri::command]
 async fn local_model_activity(server_root: String, include_token_rate: Option<bool>) -> Option<Value> {
     static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
@@ -160,11 +271,18 @@ async fn local_model_activity(server_root: String, include_token_rate: Option<bo
     let working = activity.get("working")?.as_bool()?;
     let rates: Vec<_> = activity["rates"].as_array().into_iter().flatten().take(5).filter_map(|entry| {
         let slot = entry["gpuSlot"].as_u64().filter(|slot| *slot > 0 && *slot <= u32::MAX.into())?;
-        let rate = entry["tokensPerSecond"].as_f64().filter(|rate| rate.is_finite() && *rate > 0.0);
+        let rate = entry["tokensPerSecond"].as_f64().filter(|rate| rate.is_finite() && *rate >= 0.0);
+        let prompt_rate = entry["promptTokensPerSecond"].as_f64().filter(|rate| rate.is_finite() && *rate >= 0.0);
+        let last_prompt = entry["lastPromptTokensPerSecond"].as_f64().filter(|rate| rate.is_finite() && *rate >= 0.0);
+        let phase = entry["phase"].as_str().filter(|phase| matches!(*phase,"prefill"|"decode"));
         let usage = entry["inputTokens"].as_u64().zip(entry["outputTokens"].as_u64());
-        if rate.is_none() && usage.is_none() { return None; }
+        if rate.is_none() && prompt_rate.is_none() && usage.is_none() && phase.is_none() { return None; }
         let mut sample = json!({"gpuSlot":slot});
+        if let Some(at) = entry["sampledAt"].as_u64() { sample["sampledAt"] = json!(at); }
+        if let Some(phase) = phase { sample["phase"] = json!(phase); }
         if let Some(rate) = rate { sample["tokensPerSecond"] = json!(rate); }
+        if let Some(rate) = prompt_rate { sample["promptTokensPerSecond"] = json!(rate); }
+        if let Some(rate) = last_prompt { sample["lastPromptTokensPerSecond"] = json!(rate); }
         if let Some((input,output)) = usage {
             sample["inputTokens"] = json!(input);
             sample["outputTokens"] = json!(output);
@@ -219,11 +337,15 @@ fn configured_profiles(root: &Path, state: &str) -> Result<Vec<Value>, String> {
         let size = fs::metadata(&path).ok().filter(|stat| stat.is_file()).map(|stat| stat.len());
         let missing = fs::symlink_metadata(&path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
         let assigned = option("# nms-gpu-slot").and_then(|value|value.parse::<u32>().ok());
+        let strata = option("# nms-strata").and_then(|value|serde_json::from_str::<Value>(value).ok())
+            .filter(Value::is_object);
         profiles.push(json!({
             "id": id, "path": path, "state": state, "size": size, "fileMissing": missing,
             "displayName": option("# nms-display-name"),
+            "runtime": if strata.is_some() { "strata" } else { "llama" },
             "reasoningDefault": option("# nms-reasoning-default").and_then(|value|serde_json::from_str::<Value>(value).ok()),
-            "configuredContext": option("ctx-size").and_then(|value| value.parse::<u64>().ok()),
+            "configuredContext": if let Some(strata) = strata { strata.get("context").and_then(Value::as_u64) }
+                else { option("ctx-size").and_then(|value| value.parse::<u64>().ok()) },
             "gpuSlot": assigned,
             "gpuAssignmentMissing": gpu.mode()==gpu_runtime::Mode::Separate && assigned.is_some_and(|slot|!active_slots.contains(&slot)),
             "configuredProjector": option("mmproj"),
@@ -327,6 +449,13 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
                 fs::symlink_metadata(path).is_err_and(|error| error.kind()==std::io::ErrorKind::NotFound));
             let id = m.get("id").and_then(Value::as_str).unwrap_or("");
             let state = m.pointer("/status/value").and_then(Value::as_str).unwrap_or("unknown");
+            let is_strata = m["nmsRuntime"] == "strata";
+            let mut strata_placement = m.get("nmsStrataPlacement").cloned().filter(Value::is_object);
+            let mut model_usage = m.get("nmsUsage").cloned().filter(Value::is_object);
+            // An older running gateway still exposes Strata metrics on the authenticated model route.
+            let needs_strata_metrics = is_strata && !id.is_empty() && (model_usage.is_none() || strata_placement.as_ref().is_none_or(|placement|
+                placement["expertCacheMiB"].is_null()
+                || placement["conversationCacheMiB"].is_null() && placement["conversationCacheEnabled"].is_null()));
             let mut loaded_memory = if state=="loaded" { m.get("nmsLoadedMemory").cloned().filter(Value::is_object) } else { None };
             if let Some(memory) = loaded_memory.as_mut()
                 && memory["mapped"] == true
@@ -341,11 +470,17 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
             let context=props.as_ref().and_then(|p|p.pointer("/default_generation_settings/n_ctx").cloned());
             let reported = props.as_ref().map(reported_capabilities);
             let slot_busy=if state=="sleeping" {Some(false)} else if state=="loaded" {
-                let metrics=if ownership.metrics {
+                let metrics=if ownership.metrics || needs_strata_metrics {
                     let mut url=reqwest::Url::parse(&format!("{control}/metrics")).map_err(|e|e.to_string())?;
                     url.query_pairs_mut().append_pair("model",id).append_pair("autoload","false");
                     let mut request=c.get(url);if let Some(token)=&auth{request=request.bearer_auth(token)}
-                    match request.send().await {Ok(response) if response.status().is_success()=>response.text().await.ok().and_then(|body|model_metrics::busy(&body)),_=>None}
+                    if is_strata { request=request.timeout(Duration::from_millis(1000)); }
+                    match request.send().await {
+                        Ok(response) if response.status().is_success() && is_strata => response.json::<Value>().await.ok()
+                            .and_then(|body| merge_strata_metrics(&mut strata_placement, &mut model_usage, &body, id)),
+                        Ok(response) if response.status().is_success() => response.text().await.ok().and_then(|body|model_metrics::busy(&body)),
+                        _ => None,
+                    }
                 }else{None};
                 if metrics.is_some()||ownership.idle_sleep {metrics} else {
                     let mut url=reqwest::Url::parse(&format!("{control}/slots")).map_err(|e|e.to_string())?;
@@ -359,7 +494,9 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
             profiles.push(json!({"id": id, "state":state,"path":model_path,"size":bytes,"fileMissing":file_missing,"gpuSlot":m.get("nmsGpuSlot"),
                "gpuAssignmentMissing":m["nmsGpuAssignmentMissing"].as_bool().unwrap_or(false),
                "displayName":m.get("displayName"),"quantization":m.get("quantization"),
-              "configuredContext":get_arg("--ctx-size").and_then(|n|n.parse::<u64>().ok()),"gpuLayers":get_arg("--n-gpu-layers"),"configuredTemperature":get_arg("--temp").or_else(||get_arg("--temperature")),"configuredMaxTokens":get_arg("--n-predict").or_else(||get_arg("--predict")),"configuredReasoning":get_arg("--reasoning"),"configuredFlash":get_arg("--flash-attn"),"configuredProjector":get_arg("--mmproj"),
+              "configuredContext":if is_strata {
+                  m.pointer("/limits/configuredContextTokens").and_then(Value::as_u64)
+              } else {get_arg("--ctx-size").and_then(|n|n.parse::<u64>().ok())},"gpuLayers":get_arg("--n-gpu-layers"),"configuredTemperature":get_arg("--temp").or_else(||get_arg("--temperature")),"configuredMaxTokens":get_arg("--n-predict").or_else(||get_arg("--predict")),"configuredReasoning":get_arg("--reasoning"),"configuredFlash":get_arg("--flash-attn"),"configuredProjector":get_arg("--mmproj"),
               "configuredProjectorPresent": configured_projector_present(root, get_arg("--mmproj").as_deref()),
               "configuredOptions": {
                 "topP": get_arg("--top-p"), "topK": get_arg("--top-k"), "minP": get_arg("--min-p"),
@@ -368,9 +505,12 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
                 "promptCacheMib": get_arg("--cache-ram"),
                 "fitTargetMib": get_arg("--fit-target"), "loadMode": get_arg("--load-mode")
               },
-               "loadedContext":context,"modelContext":m.get("context_length"),"meta":m.get("meta"),"reported":reported,
+               "runtime":m.get("nmsRuntime"),"loadedContext":context,"modelContext":m.get("context_length"),"meta":m.get("meta"),"reported":reported,
                "confirmedCapabilities":confirmed_profile_capabilities(m),"reasoningDefault":m.pointer("/generationDefaults/reasoning"),
                "embeddedTemplate":embedded_template,"slotBusy":slot_busy,"loadedMemory":loaded_memory,
+               "strataPlacement":strata_placement,
+               "modelUsage":model_usage,
+               "strataControlPid":m["nmsStrataControlPid"].as_u64().filter(|pid| *pid>0 && *pid<=u32::MAX.into()),
                "promptCacheOnDisk":m["nmsPromptCacheEnabled"].as_bool()}));
         }
     } else {
@@ -385,7 +525,7 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
             Err(_) => false,
         }, Err(_) => false,
     }};
-    Ok(json!({"http":health,"https":https,"routerAvailable":router_health,"apiKeyEnabled":access,"apiAvailable":models.as_ref().and_then(|value| value.get("data")).is_some_and(Value::is_array),"keyExists":root.join("security/api-key.txt").is_file(),"info":info,"profiles":profiles}))
+    Ok(json!({"http":health,"https":https,"routerAvailable":router_health,"apiKeyEnabled":access,"apiAvailable":models.as_ref().and_then(|value| value.get("data")).is_some_and(Value::is_array),"keyExists":root.join("security/api-key.txt").is_file(),"info":info,"profiles":profiles,"gatewayStartedAt":ownership.gateway_started_at}))
 }
 #[tauri::command]
 async fn server_action(server_root: String, action: String) -> Result<String, String> {
@@ -431,7 +571,8 @@ async fn model_action(server_root: String, model: String, action: String) -> Res
     let _guard=OperationGuard::acquire()?;
     if action != "load" && action != "unload" {return Err("Ungültige Aktion".into());}
     ownership::require_router(&server_root).await?;
-    let c=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(120)).build().map_err(|e|e.to_string())?;let token=key(&server_root);
+    let timeout = if action == "load" && profiles::uses_strata(&server_root, &model) { 360 } else { 120 };
+    let c=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(timeout)).build().map_err(|e|e.to_string())?;let token=key(&server_root);
     let port=network_control::read(&server_root)?.as_ref().map(|n|n.internal_port).unwrap_or(11111);let base=format!("http://127.0.0.1:{port}");
     let gpus=gpu_runtime::read(Path::new(&server_root))?;
     if action=="load" && !gpus.managed() {
@@ -713,6 +854,9 @@ fn api_activity_value(value: &Value) -> Option<Value> {
                 matches!(*method, "GET" | "HEAD" | "POST" | "OPTIONS" | "PUT" | "PATCH" | "DELETE" | "OTHER")),
             "status":status, "durationMs":duration, "model":model,
             "inputTokens":value["inputTokens"].as_u64(), "outputTokens":value["outputTokens"].as_u64(),
+            "cachedInputTokens":value["cachedInputTokens"].as_u64(),
+            "promptTokensPerSecond":value["promptTokensPerSecond"].as_f64().filter(|n| n.is_finite() && *n > 0.0),
+            "tokensPerSecond":value["tokensPerSecond"].as_f64().filter(|n| n.is_finite() && *n > 0.0),
             "gpuSlot":value["gpuSlot"].as_u64().filter(|slot| *slot>0&&*slot<=u32::MAX.into()),
             "gpuDevice":value["gpuDevice"].as_str().filter(|device| crate::gpu_runtime::device_id_is_valid(device)),
             "requestId":diagnostic_uuid(&value["requestId"]),
@@ -1049,16 +1193,37 @@ async fn gpu_activity()->Result<Value,String>{
         assert!(result[0]["model"].is_string());
     }
     #[test] #[ignore="queries the local NVIDIA GPU"] fn live_gpu_activity_is_available(){tauri::async_runtime::block_on(async{let v=super::gpu_activity().await.unwrap();assert!(v["gpuPercent"].as_u64().unwrap()<=100);assert!(v["vramTotalMiB"].as_u64().unwrap()>0)})}
-    #[test] #[ignore="reads the local gateway activity log"] fn live_api_activity_is_parsed(){let events=super::read_api_activity(std::path::Path::new(r"D:\AI\Server"),None).unwrap();assert!(events.iter().any(|e|e["state"]=="finished"&&e["protocol"]=="HTTPS"&&e["status"]==200));}
-    #[test] #[ignore="reads the running server and its loaded model slot without changing it"] fn live_loaded_slot_reports_busy_state(){tauri::async_runtime::block_on(async{let s=super::server_snapshot(r"D:\AI\Server".into()).await.unwrap();let loaded=s["profiles"].as_array().unwrap().iter().find(|p|p["state"]=="loaded").expect("no loaded model");assert!(loaded["slotBusy"].is_boolean());})}
+    #[test] #[ignore="reads the local gateway activity log"] fn live_api_activity_is_parsed(){let events=super::read_api_activity(std::path::Path::new(crate::test_paths::SERVER.as_str()),None).unwrap();assert!(events.iter().any(|e|e["state"]=="finished"&&e["protocol"]=="HTTPS"&&e["status"]==200));}
+    #[test] #[ignore="reads the running server and its loaded model slot without changing it"] fn live_loaded_slot_reports_busy_state(){tauri::async_runtime::block_on(async{let s=super::server_snapshot(crate::test_paths::SERVER.as_str().into()).await.unwrap();let loaded=s["profiles"].as_array().unwrap().iter().find(|p|p["state"]=="loaded").expect("no loaded model");assert!(loaded["slotBusy"].is_boolean());})}
 }
 #[tauri::command]
 async fn search_huggingface(query: String, task: Option<String>, author: Option<String>, sort: Option<String>, cursor: Option<String>) -> Result<Value, String> {
+    search_hub_models(query, task, author, sort, cursor, "gguf").await
+}
+
+#[tauri::command]
+async fn search_strata_catalogue(query: String, author: Option<String>, sort: Option<String>, cursor: Option<String>) -> Result<Value, String> {
+    search_hub_models(query, None, author, sort, cursor, "strata").await
+}
+
+fn catalogue_model(model: &mut Value) {
+    if let Some(base) = hub::declared_base_model(model).map(str::to_owned) {
+        model["baseModelRepo"] = json!(base);
+    }
+    model["hubTemplate"] = hub::gguf_template_hints(model);
+    model["tags"] = json!(hub::model_tags(model));
+    if let Some(task) = hub::model_pipeline(model).map(str::to_owned) {model["pipeline_tag"]=json!(task); }
+    if let Some(fields)=model.as_object_mut() {
+        for field in ["gguf", "cardData", "siblings"] { fields.remove(field); }
+    }
+}
+
+async fn search_hub_models(query: String, task: Option<String>, author: Option<String>, sort: Option<String>, cursor: Option<String>, format: &str) -> Result<Value, String> {
     if query.trim().len() < 2 {return Err("Bitte mindestens zwei Zeichen eingeben.".into());}
     let sort=sort.as_deref().unwrap_or("downloads");
     if !["downloads","likes","lastModified","createdAt"].contains(&sort){return Err("Unbekannte Sortierung.".into());}
     let mut url=reqwest::Url::parse("https://huggingface.co/api/models").map_err(|e|e.to_string())?;
-    url.query_pairs_mut().append_pair("search",query.trim()).append_pair("filter","gguf").append_pair("limit","30").append_pair("sort",sort).append_pair("direction","-1");
+    url.query_pairs_mut().append_pair("search",query.trim()).append_pair("filter",format).append_pair("limit","30").append_pair("sort",sort).append_pair("direction","-1");
     for field in ["sha","downloads","likes","tags","pipeline_tag","cardData","gguf"] {
         url.query_pairs_mut().append_pair("expand",field);
     }
@@ -1066,22 +1231,29 @@ async fn search_huggingface(query: String, task: Option<String>, author: Option<
     if let Some(author)=author.as_deref().map(str::trim).filter(|s|!s.is_empty()) {if author.len()>96 || !author.chars().all(|c|c.is_ascii_alphanumeric()||"-_.".contains(c)){return Err("Bitte einen gültigen Hugging-Face-Herausgeber eingeben.".into())}url.query_pairs_mut().append_pair("author",author);}
     if let Some(task)=task.as_deref().filter(|s|!s.is_empty()) {if !["text-generation","image-text-to-text","feature-extraction","sentence-similarity","automatic-speech-recognition","text-to-audio","text-to-image"].contains(&task){return Err("Unbekannter Modellfilter.".into())}url.query_pairs_mut().append_pair("pipeline_tag",task);}
     let c=reqwest::Client::builder().timeout(Duration::from_secs(20)).build().map_err(|e|e.to_string())?;
+    // An exact repository ID can resolve by its file list even when the Hub
+    // has not indexed a file-format tag for that repository.
+    let exact = query.trim();
+    if cursor.is_none() && hub::repository(exact).is_ok()
+        && author.as_deref().is_none_or(|author| exact.split('/').next().is_some_and(|owner| owner.eq_ignore_ascii_case(author.trim())))
+        && let Ok(mut model) = hub::response_json(&c, hub::url(exact, "metadata", None, None)?).await
+        && model["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(exact))
+        && model["siblings"].as_array().is_some_and(|files| files.iter().any(|file| file["rfilename"].as_str().is_some_and(|name|
+            if crate::model_package_recipe::native_strata(name) {
+                !crate::model_package_recipe::auxiliary_strata(name)
+            } else {
+                format == "gguf" && name.to_ascii_lowercase().ends_with(".gguf")
+            })))
+        && task.as_deref().is_none_or(|task| hub::model_pipeline(&model) == Some(task)) {
+        catalogue_model(&mut model);
+        return Ok(json!({"models":[model],"nextCursor":null}));
+    }
+
     let r=c.get(url).header("User-Agent","Nemory-Model-Server/0.1").send().await.map_err(|e|format!("Hugging Face nicht erreichbar: {e}"))?;
     if !r.status().is_success(){return Err(format!("Hugging Face meldet HTTP {}",r.status()));}
     let next=r.headers().get(reqwest::header::LINK).and_then(|v|v.to_str().ok()).and_then(|links|links.split(',').find(|part|part.contains("rel=\"next\""))).and_then(|part|part.split('<').nth(1)).and_then(|part|part.split('>').next()).and_then(|link|reqwest::Url::parse(link).ok()).filter(|u|u.scheme()=="https"&&u.host_str()==Some("huggingface.co")&&u.path()=="/api/models").and_then(|u|u.query_pairs().find(|(k,_)|k=="cursor").map(|(_,v)|v.into_owned()));
     let mut models:Vec<Value>=r.json().await.map_err(|e|e.to_string())?;
-    for model in &mut models {
-        if let Some(base) = hub::declared_base_model(model).map(str::to_owned) {
-            model["baseModelRepo"] = json!(base);
-        }
-        model["hubTemplate"] = hub::gguf_template_hints(model);
-        model["tags"] = json!(hub::model_tags(model));
-        if let Some(task) = hub::model_pipeline(model).map(str::to_owned) {model["pipeline_tag"]=json!(task); }
-        if let Some(fields)=model.as_object_mut() {
-            fields.remove("gguf");
-            fields.remove("cardData");
-        }
-    }
+    for model in &mut models { catalogue_model(model); }
     Ok(json!({"models":models,"nextCursor":next}))
 }
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1105,7 +1277,7 @@ pub fn run() {
         #[cfg(feature = "local-update-test")]
         let window=if let Some(args)=localization::test_browser_args(){window.additional_browser_args(&args)}else{window};
         window.build()?;}tray::setup(app)}).on_window_event(tray::on_window_event)
-      .invoke_handler(tauri::generate_handler![folder_picker::select_folder,provisioning::setup_options,provisioning::setup_new_instance,provisioning::record_install_locations,runtime_updates::check_runtime_update,runtime_updates::install_runtime_update,runtime_updates::install_vulkan_runtime,gpu_runtime::get_gpu_configuration,gpu_runtime::set_gpu_configuration,app_updates::check_app_update,app_updates::install_app_update,app_updates::confirm_app_update_restart,certificate::certificate_fingerprint,certificate::export_certificate,keys::list_api_keys,keys::change_api_key,model_lifecycle::get_model_lifecycle,model_lifecycle::set_model_lifecycle,startup_model::get_startup_model,startup_model::set_startup_model,server_snapshot,local_model_activity,server_action,model_action,access_action,network_diagnostics,server_activity,api_activity,copy_request_id,gpu_activity,gpu_monitor::gpu_adapters_activity,system_monitor::system_activity,search_huggingface,storage::model_storage,removal::prepare_model_removal,removal::remove_model,preferences::get_startup_preferences,preferences::set_startup_preferences,preferences::get_hf_token,preferences::save_hf_token,preferences::remove_hf_token,tray::set_tray_root,tray::set_tray_language,tray::take_tray_error,tray::take_tray_stop,tray::get_launch_context,network_control::get_network_settings,network_control::set_network_settings,network_control::renew_network_certificate,network_control::ensure_firewall_rules,gguf_metadata::model_metadata,hub::hub_details,hub::hub_capability_cards,hub::start_download,package::start_package_download,package::package_status,package::pause_package,package::dismiss_package,hub::download_status,hub::pause_download,hub::cancel_download,hub::discard_download,hub::pending_downloads,hub::reconcile_auto_models,hub::scan_model_files,bulk_planner::preview_bulk_models,bulk_planner::add_bulk_models,profiles::create_download_profile,profiles::create_local_profile,profiles::add_local_model,profiles::get_profile_settings,profile_presets::suggest_profile_presets,profiles::set_profile_settings,runtime_profile::get_profile_runtime_options,runtime_profile::get_ram_reserve,runtime_profile::set_ram_reserve,prompt_cache::prompt_cache_action,log_retention::get_log_retention,log_retention::set_log_retention,log_retention::clear_log_archives])
+      .invoke_handler(tauri::generate_handler![folder_picker::select_folder,provisioning::setup_options,provisioning::setup_new_instance,provisioning::record_install_locations,runtime_updates::check_runtime_update,runtime_updates::install_runtime_update,runtime_updates::install_vulkan_runtime,gpu_runtime::get_gpu_configuration,gpu_runtime::set_gpu_configuration,app_updates::check_app_update,app_updates::install_app_update,app_updates::confirm_app_update_restart,certificate::certificate_fingerprint,certificate::export_certificate,keys::list_api_keys,keys::change_api_key,model_lifecycle::get_model_lifecycle,model_lifecycle::set_model_lifecycle,startup_model::get_startup_model,startup_model::set_startup_model,server_snapshot,local_model_activity,server_action,model_action,access_action,network_diagnostics,server_activity,api_activity,copy_request_id,gpu_activity,gpu_monitor::gpu_adapters_activity,system_monitor::system_activity,search_huggingface,search_strata_catalogue,storage::model_storage,removal::prepare_model_removal,removal::remove_model,preferences::get_startup_preferences,preferences::set_startup_preferences,preferences::get_hf_token,preferences::save_hf_token,preferences::remove_hf_token,tray::set_tray_root,tray::set_tray_language,tray::take_tray_error,tray::take_tray_stop,tray::get_launch_context,network_control::get_network_settings,network_control::set_network_settings,network_control::renew_network_certificate,network_control::ensure_firewall_rules,gguf_metadata::model_metadata,hub::hub_details,hub::hub_capability_cards,hub::start_download,package::start_package_download,package::package_status,package::pause_package,package::dismiss_package,hub::download_status,hub::pause_download,hub::cancel_download,hub::discard_download,hub::pending_downloads,hub::reconcile_auto_models,hub::scan_model_files,bulk_planner::preview_bulk_models,bulk_planner::add_bulk_models,profiles::create_download_profile,profiles::create_local_profile,profiles::add_local_model,profiles::get_profile_settings,profiles::get_strata_runtime_status,strata_updates::check_strata_update,strata_updates::install_strata_update,strata_import::inspect_strata_model,strata_import::strata_model_metadata,strata_import::prepare_strata_model,strata_import::prepare_strata_dflash2,strata_import::strata_profile_features,strata_import::estimate_strata_memory,strata_import::search_strata_settings,profiles::prepared_strata_features,profile_presets::suggest_profile_presets,profiles::set_profile_settings,runtime_profile::get_profile_runtime_options,runtime_profile::get_ram_reserve,runtime_profile::set_ram_reserve,prompt_cache::prompt_cache_action,log_retention::get_log_retention,log_retention::set_log_retention,log_retention::clear_log_archives])
       .run(context).expect("error while running tauri application");
 }
 #[cfg(test)]
@@ -1192,6 +1364,22 @@ mod integration_tests {
     impl Drop for TempDir {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     fn test_network(root:&Path){let sockets:Vec<_>=(0..3).map(|_|std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect();let p:Vec<_>=sockets.iter().map(|s|s.local_addr().unwrap().port()).collect();fs::write(root.join("config/api-network.json"),json!({"localEnabled":true,"lanEnabled":false,"lanAddress":"192.168.1.1","httpPort":p[0],"httpsPort":p[1],"internalPort":p[2]}).to_string()).unwrap();}
     #[test]
+    fn configured_profiles_reports_runtime_and_its_context_without_a_server() {
+        let root = std::env::temp_dir().join(format!("nms-profile-runtime-{}", getrandom::u64().unwrap()));
+        fs::create_dir_all(root.join("config")).unwrap();
+        let _cleanup = TempDir(root.clone());
+        let model = root.join("model.gguf");
+        let text = format!("version = 1\n[llama-profile]\nmodel = {}\nctx-size = 8192\n[strata-profile]\nmodel = {}\nctx-size = 4096\n# nms-strata = {}\n",
+            model.display(), model.display(), json!({"runConfig":"D:/preview.json","context":2048}));
+        fs::write(root.join("config/models.ini"), text).unwrap();
+
+        let profiles = configured_profiles(&root, "unloaded").unwrap();
+        assert_eq!(profiles[0]["runtime"], "llama");
+        assert_eq!(profiles[0]["configuredContext"], 8192);
+        assert_eq!(profiles[1]["runtime"], "strata");
+        assert_eq!(profiles[1]["configuredContext"], 2048);
+    }
+    #[test]
     fn stopped_server_lists_edits_and_removes_only_missing_test_profiles() {
         let root=std::env::temp_dir().join(format!("nms-offline-{}",getrandom::u64().unwrap()));
         fs::create_dir_all(root.join("config")).unwrap();
@@ -1253,7 +1441,7 @@ mod integration_tests {
     #[test]
     #[ignore = "temporarily unloads and changes the live local model profile"]
     fn live_model_controls_load_unload_and_restore() {
-        let root=r"D:\AI\Server".to_owned();
+        let root=crate::test_paths::SERVER.as_str().to_owned();
         let test=std::panic::catch_unwind(|| tauri::async_runtime::block_on(async {
             let snap=server_snapshot(root.clone()).await.unwrap();
             assert_eq!(snap["profiles"].as_array().unwrap().iter().find(|p|p["id"]=="qwen3.8-27b-8k").unwrap()["state"],"loaded");
@@ -1288,7 +1476,7 @@ mod integration_tests {
     #[test]
     #[ignore = "temporarily changes local gateway configuration; restores legacy server"]
     fn live_local_gateway_migration_and_restore() {
-        let root=r"D:\AI\Server";let path=Path::new(root).join("config/api-network.json");assert!(!path.exists(),"Refusing to replace an existing network configuration");
+        let root=crate::test_paths::SERVER.as_str();let path=Path::new(root).join("config/api-network.json");assert!(!path.exists(),"Refusing to replace an existing network configuration");
         let original=fs::read(Path::new(root).join("launcher.ps1")).unwrap();
         struct RestoreNetwork {root:String,original:Vec<u8>}
         impl Drop for RestoreNetwork {fn drop(&mut self){let _=launcher(&self.root,"stop");let p=Path::new(&self.root).join("config/api-network.json");if p.exists(){let _=fs::remove_file(p);}let _=fs::write(Path::new(&self.root).join("launcher.ps1"),&self.original);let _=launcher(&self.root,"start");}}
@@ -1296,7 +1484,7 @@ mod integration_tests {
         let result=std::panic::catch_unwind(|| tauri::async_runtime::block_on(async {
             let c=network_control::NetworkSettings{local_enabled:true,lan_enabled:false,..Default::default()};network_control::apply(root,c.clone()).unwrap();
             let snap=server_snapshot(root.into()).await.unwrap();assert_eq!(snap["routerAvailable"],true);assert_eq!(snap["http"],true);assert_eq!(snap["https"],true);assert_eq!(snap["apiAvailable"],true);
-            let client=client().unwrap();assert!(get_json(&client,"http://192.168.178.10:11111/health",&None).await.is_err());
+            let client=client().unwrap();assert!(get_json(&client,&format!("http://{}:11111/health",crate::test_paths::LAN.as_str()),&None).await.is_err());
             let mut both_off=c;both_off.local_enabled=false;network_control::apply(root,both_off).unwrap();
             let snap=server_snapshot(root.into()).await.unwrap();assert_eq!(snap["routerAvailable"],true);assert_eq!(snap["http"],false);assert_eq!(snap["https"],false);assert_eq!(snap["apiAvailable"],true);
             assert!(get_json(&client,"http://127.0.0.1:11111/health",&None).await.is_err());
@@ -1308,20 +1496,20 @@ mod integration_tests {
     #[test]
     #[ignore = "shows a Windows administrator prompt to configure the requested LAN rules"]
     fn live_network_uac_and_independent_access() {
-        let root=r"D:\AI\Server";let path=Path::new(root).join("config/api-network.json");assert!(!path.exists(),"Refusing to replace an existing network configuration");
+        let root=crate::test_paths::SERVER.as_str();let path=Path::new(root).join("config/api-network.json");assert!(!path.exists(),"Refusing to replace an existing network configuration");
         let original=fs::read(Path::new(root).join("launcher.ps1")).unwrap();
         struct Restore {root:String,original:Vec<u8>,commit:bool}
         impl Drop for Restore {fn drop(&mut self){if !self.commit{let _=launcher(&self.root,"stop");let p=Path::new(&self.root).join("config/api-network.json");if p.exists(){let _=fs::remove_file(p);}let _=fs::write(Path::new(&self.root).join("launcher.ps1"),&self.original);let _=launcher(&self.root,"start");}}}
         let mut restore=Restore{root:root.into(),original,commit:false};
         tauri::async_runtime::block_on(async {
-            let both=network_control::NetworkSettings::default();network_control::apply(root,both.clone()).unwrap();
+            let both=network_control::NetworkSettings{lan_enabled:true,lan_address:crate::test_paths::LAN.to_string(),..Default::default()};network_control::apply(root,both.clone()).unwrap();
             let snap=server_snapshot(root.into()).await.unwrap();assert_eq!(snap["routerAvailable"],true);assert_eq!(snap["http"],true);assert_eq!(snap["https"],true);
             let http=client().unwrap();let cert=reqwest::Certificate::from_pem(&fs::read(Path::new(root).join("security/server-cert.pem")).unwrap()).unwrap();
             let tls=reqwest::Client::builder().no_proxy().add_root_certificate(cert).timeout(Duration::from_secs(5)).build().unwrap();
-            for host in ["127.0.0.1","192.168.178.10"] {assert!(get_json(&http,&format!("http://{host}:11111/health"),&None).await.is_ok());assert!(get_json(&tls,&format!("https://{host}:11112/health"),&None).await.is_ok());}
+            for host in ["127.0.0.1",crate::test_paths::LAN.as_str()] {assert!(get_json(&http,&format!("http://{host}:11111/health"),&None).await.is_ok());assert!(get_json(&tls,&format!("https://{host}:11112/health"),&None).await.is_ok());}
             let mut network_only=both.clone();network_only.local_enabled=false;network_control::apply(root,network_only).unwrap();
-            assert!(get_json(&http,"http://127.0.0.1:11111/health",&None).await.is_err());assert!(get_json(&http,"http://192.168.178.10:11111/health",&None).await.is_ok());
-            assert!(get_json(&tls,"https://127.0.0.1:11112/health",&None).await.is_err());assert!(get_json(&tls,"https://192.168.178.10:11112/health",&None).await.is_ok());
+            assert!(get_json(&http,"http://127.0.0.1:11111/health",&None).await.is_err());assert!(get_json(&http,&format!("http://{}:11111/health",crate::test_paths::LAN.as_str()),&None).await.is_ok());
+            assert!(get_json(&tls,"https://127.0.0.1:11112/health",&None).await.is_err());assert!(get_json(&tls,&format!("https://{}:11112/health",crate::test_paths::LAN.as_str()),&None).await.is_ok());
             network_control::apply(root,both).unwrap();
             let snap=server_snapshot(root.into()).await.unwrap();assert_eq!(snap["routerAvailable"],true);assert_eq!(snap["http"],true);assert_eq!(snap["https"],true);assert_eq!(snap["apiAvailable"],true);
         });
@@ -1330,7 +1518,7 @@ mod integration_tests {
     #[test]
     #[ignore = "temporarily changes live external ports and restores them"]
     fn live_custom_ports_then_restore() {
-        let root=r"D:\AI\Server";let original=network_control::read(root).unwrap().expect("network gateway must already be configured");
+        let root=crate::test_paths::SERVER.as_str();let original=network_control::read(root).unwrap().expect("network gateway must already be configured");
         struct RestorePorts {root:String,settings:network_control::NetworkSettings}
         impl Drop for RestorePorts {fn drop(&mut self){let _=network_control::apply(&self.root,self.settings.clone());}}
         let restore=RestorePorts{root:root.into(),settings:original.clone()};
@@ -1357,15 +1545,15 @@ mod integration_tests {
        let body=json!({"model":"qwen3.8-27b-8k","messages":[{"role":"user","content":"Write a numbered list of two hundred cities."}],"reasoning_effort":"none","temperature":0,"max_tokens":256,"stream":true});
        let mut response=c.post("http://127.0.0.1:11111/v1/chat/completions").json(&body).send().await.unwrap();assert!(response.status().is_success());
        let mut output=String::new();for _ in 0..20{let chunk=response.chunk().await.unwrap().unwrap();output.push_str(&String::from_utf8_lossy(&chunk));if output.contains("content"){break}}
-       let err=model_action(r"D:\AI\Server".into(),"qwen3.8-27b-16k".into(),"load".into()).await.unwrap_err();assert!(err.contains("bearbeitet gerade"),"unexpected message: {err}");
+       let err=model_action(crate::test_paths::SERVER.as_str().into(),"qwen3.8-27b-16k".into(),"load".into()).await.unwrap_err();assert!(err.contains("bearbeitet gerade"),"unexpected message: {err}");
        while let Some(chunk)=response.chunk().await.unwrap(){output.push_str(&String::from_utf8_lossy(&chunk));}assert!(output.contains("[DONE]"));
-       let snapshot=server_snapshot(r"D:\AI\Server".into()).await.unwrap();assert!(snapshot["profiles"].as_array().unwrap().iter().any(|p|p["id"]=="qwen3.8-27b-8k"&&p["state"]=="loaded"));
+       let snapshot=server_snapshot(crate::test_paths::SERVER.as_str().into()).await.unwrap();assert!(snapshot["profiles"].as_array().unwrap().iter().any(|p|p["id"]=="qwen3.8-27b-8k"&&p["state"]=="loaded"));
       });
     }
     #[test]
     #[ignore = "reads the running server and its loaded profile"]
     fn live_loaded_profile_reports_actual_context_and_server_capabilities(){
-      let snap=tauri::async_runtime::block_on(server_snapshot(r"D:\AI\Server".into())).unwrap();
+      let snap=tauri::async_runtime::block_on(server_snapshot(crate::test_paths::SERVER.as_str().into())).unwrap();
       let loaded=snap["profiles"].as_array().unwrap().iter().find(|p|p["id"]=="qwen3.8-27b-8k").unwrap();
       assert_eq!(loaded["state"],"loaded");assert_eq!(loaded["loadedContext"],8192);assert!(loaded["reported"]["vision"].is_boolean());assert!(loaded["reported"]["tools"].is_boolean());
     }
@@ -1375,7 +1563,7 @@ mod integration_tests {
     #[ignore = "modifies live local server and temporarily enables authentication"]
     fn live_server_controls_and_http_https_authentication() {
         tauri::async_runtime::block_on(async {
-            let root=r"D:\AI\Server".to_owned();
+            let root=crate::test_paths::SERVER.as_str().to_owned();
             let original=access_settings(&root).unwrap()["apiKeyEnabled"].as_bool().unwrap();
             assert!(!original,"Live test expects Nemory key mode off");
             let _restore=RestoreMode{root:root.clone(),enabled:original};

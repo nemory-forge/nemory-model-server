@@ -81,7 +81,7 @@ pub(crate) fn stage_signed_reporting(source:&Path,parent:&Directory,parent_path:
 fn staged_signed_installer_is_read_from_the_same_locked_handle(){
  let base=std::env::temp_dir().join(format!("nms-signed-bundle-{}-{}",std::process::id(),getrandom::u64().unwrap()));
  fs::create_dir(&base).unwrap();let parent=Directory::open_root(&base).unwrap();let resolved=dunce::canonicalize(&base).unwrap();
- let test=Path::new(r"E:\Development\Tools\NemoryModelServer\nms-signed-update-test");
+ let test=crate::test_paths::tool(r"nms-signed-update-test");
  let input=test.join("nemory-model-server_x64-setup.exe");let sig=fs::read_to_string(test.join("nemory-model-server_x64-setup.exe.sig")).unwrap();let key=include_str!("../tests/fixtures/update-test.pub");
  assert!(stage_signed(&input,&parent,&resolved,key,"invalid","0.1.0").is_err());assert_eq!(fs::read_dir(&base).unwrap().count(),0);
  let staged=stage_signed(&input,&parent,&resolved,key,&sig,"0.1.0").unwrap();

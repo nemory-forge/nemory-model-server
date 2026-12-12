@@ -8,28 +8,30 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Activity, BookOpen, Boxes, ChevronRight, Download, ExternalLink, Globe2, KeyRound, LayoutGrid, LoaderCircle, LockKeyhole, Play, Plus, RefreshCw, Server, Settings, Square } from "lucide-react";
 import "./App.css";
-import { ModelSettingsDialog, type ProfileSettings } from "./ModelSettingsDialog";
+import { ModelSettingsDialog, type DraftPackProgress, type ProfileSettings } from "./ModelSettingsDialog";
 import {CacheLimitSelect, cacheSize, totalCachePresets} from "./CacheLimitSelect";
 import { SetupDialog, type SetupOptions } from "./SetupDialog";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ApiKeySettingsDialog } from "./ApiKeySettingsDialog";
 import { StatusToast } from "./StatusToast";
 import { UpdateNotices } from "./UpdateNotices";
-import { AppUpdateSettings, RuntimeUpdateSettings, localizedUpdateNotes, runtimeUpdateQueue, type AppUpdate, type AppUpdateProgress, type RuntimeComponent, type RuntimeProgress, type RuntimeUpdate, type VulkanUpdate } from "./UpdateSettings";
-import { gpuLabel, gpuMode, gpuModeNames, GpuLiveOverview, GpuMetrics, GpuModePicker, GpuModeSettings, GpuOverview, type GpuMode, type ActiveGpu, type GpuAdapterActivity, type GpuConfiguration, type GpuSettings } from "./GpuSettings";
-import { ModelMemoryOverview, SystemStatus, type LoadedMemory } from "./OverviewStatus";
+import { AppUpdateSettings, RuntimeUpdateSettings, localizedUpdateNotes, runtimeUpdateQueue, type AppUpdate, type AppUpdateProgress, type RuntimeComponent, type RuntimeProgress, type RuntimeUpdate, type StrataUpdate, type VulkanUpdate } from "./UpdateSettings";
+import { gpuLabel, gpuMode, gpuModeNames, GpuModePicker, GpuModeSettings, GpuOverview, type GpuMode, type ActiveGpu, type GpuAdapterActivity, type GpuConfiguration, type GpuSettings } from "./GpuSettings";
+import type { LoadedMemory, StrataPlacement, StrataProcessActivity } from "./OverviewStatus";
+import { Monitoring, MonitoringCache, MonitoringModelStatus, type LiveRate, type ModelUsage } from "./Monitoring";
+import { MonitoringRequests } from "./MonitoringRequests";
 import { ModelPackagePicker } from "./ModelPackagePicker";
 import { PublisherFilter } from "./PublisherFilter";
 import { ToggleSwitch } from "./ToggleSwitch";
-import { ApiRequestLog, apiEventText, type ApiEvent } from "./ApiRequestLog";
-import { modelType, fileBadges, quantizationHint, catalogCapabilities, catalogCardEvidence, catalogModelType, modelDetailBadges, canAutoChat, canChat, isAuxiliaryModelFile, isVisionProjector, modelVariants, projectorFiles, profileDisplayLabel, reasoningSummary, type ReasoningValue, type Badge, type CatalogCapability, type ConfirmedCapabilities, type HubCard, type ReportedCapabilities } from "./catalog";
+import { ApiRequestLog, type ApiEvent } from "./ApiRequestLog";
+import { modelType, fileBadges, quantizationHint, catalogCapabilities, catalogCardEvidence, catalogModelType, modelDetailBadges, canAutoChat, canChat, isAuxiliaryModelFile, isNativeStrata, isVisionProjector, modelVariants, projectorFiles, profileDisplayLabel, profileRuntimeName, reasoningSummary, type ProfileRuntime, type ReasoningValue, type Badge, type CatalogCapability, type ConfirmedCapabilities, type HubCard, type ReportedCapabilities } from "./catalog";
 
 const OfflineGuide = lazy(() => import("./OfflineGuide"));
 type ApiKeyEntry = {id:string;name:string;profileManagement?:boolean;advancedProfileManagement?:boolean};
-type Profile = { embeddedTemplate?:boolean; gpuSlot?:number|null; gpuAssignmentMissing?:boolean; slotBusy?:boolean|null; id: string; displayName?: string | null; quantization?: string | null; state: string; path: string | null; size: number | null; fileMissing?: boolean; configuredContext: number | null; loadedContext: number | null; modelContext: number | null; meta: { n_params?: number; ftype?: string } | null; reported?: ReportedCapabilities | null; confirmedCapabilities?: ConfirmedCapabilities | null; reasoningDefault?: ReasoningValue | null; configuredProjectorPresent?:boolean|null;configuredProjector?: string | null; loadedMemory?: LoadedMemory | null; promptCacheOnDisk?: boolean | null };
+type Profile = { runtime?: ProfileRuntime | null; embeddedTemplate?:boolean; gpuSlot?:number|null; gpuAssignmentMissing?:boolean; slotBusy?:boolean|null; id: string; displayName?: string | null; quantization?: string | null; state: string; path: string | null; size: number | null; fileMissing?: boolean; configuredContext: number | null; loadedContext: number | null; modelContext: number | null; meta: { n_params?: number; ftype?: string } | null; reported?: ReportedCapabilities | null; confirmedCapabilities?: ConfirmedCapabilities | null; reasoningDefault?: ReasoningValue | null; configuredProjectorPresent?:boolean|null;configuredProjector?: string | null; loadedMemory?: LoadedMemory | null; modelUsage?: ModelUsage | null; strataPlacement?: StrataPlacement | null; strataControlPid?: number | null; promptCacheOnDisk?: boolean | null };
 type GpuActivity = {gpuPercent:number;vramUsedMiB:number;vramTotalMiB:number};
 type ModelPhase = "loading" | "unloading";
-type ModelActivity = {working:boolean; phase?:ModelPhase; rates:{gpuSlot:number; tokensPerSecond?:number; inputTokens?:number; outputTokens?:number}[]};
+type ModelActivity = {working:boolean; phase?:ModelPhase; rates:LiveRate[]};
 
 function sameModelActivity(previous: ModelActivity | null, current: ModelActivity | null): boolean {
   if (!previous || !current) return previous === current;
@@ -37,18 +39,20 @@ function sameModelActivity(previous: ModelActivity | null, current: ModelActivit
     previous.rates.length === current.rates.length && previous.rates.every((sample, index) => {
       const next = current.rates[index];
       return sample.gpuSlot === next.gpuSlot && sample.tokensPerSecond === next.tokensPerSecond &&
+        sample.promptTokensPerSecond === next.promptTokensPerSecond && sample.lastPromptTokensPerSecond === next.lastPromptTokensPerSecond &&
+        sample.phase === next.phase && sample.sampledAt === next.sampledAt &&
         sample.inputTokens === next.inputTokens && sample.outputTokens === next.outputTokens;
     });
 }
 type StartupSettings = {taskPresent?:boolean;configAvailable?:boolean;appStart:boolean;serverStart:boolean;taskRegistered:boolean};
 type NetworkSettings = { localEnabled: boolean; lanEnabled: boolean; lanAddress: string; httpPort: number; httpsPort: number; internalPort: number };
-type Snapshot = { http: boolean; https: boolean; routerAvailable: boolean; runtimeMissing?: boolean; apiKeyEnabled: boolean | null; apiAvailable: boolean; keyExists: boolean; info: { version?: string; build?: string; gpus?: ActiveGpu[]; gpuMode?: GpuMode; capabilities?: {schemaVersion?: number} } | null; profiles: Profile[]; portConflict?:string|null };
+type Snapshot = { http: boolean; https: boolean; routerAvailable: boolean; runtimeMissing?: boolean; apiKeyEnabled: boolean | null; apiAvailable: boolean; keyExists: boolean; info: { version?: string; build?: string; gpus?: ActiveGpu[]; gpuMode?: GpuMode; capabilities?: {schemaVersion?: number} } | null; profiles: Profile[]; portConflict?:string|null; gatewayStartedAt?: string | null };
 type Network = { ips: string[]; rules: { name: string; enabled: boolean; direction: string; action: string; profile: string; port: string; remote: string[] }[] };
-type LocalMetadata = {gguf:Record<string,string|number>;template?:Partial<Record<CatalogCapability, boolean>>;source:{repo:string;pipeline:string|null;revision:string;tags?:string[]}|null};
+type LocalMetadata = {strata?:{family:string|null; model:string|null}|null;gguf:Record<string,string|number>;template?:Partial<Record<CatalogCapability, boolean>>;source:{repo:string;pipeline:string|null;revision:string;tags?:string[]}|null};
 type HubFile = {path:string;size:number;sha256:string|null};
 type HubDetail = HubCard & {id:string;revision:string;gated:boolean|string|null;pipeline:string|null;card:Record<string,unknown>|null;tags:string[]|null;gguf:{architecture:string|null;total:number|null;context_length:number|null}|null;files:HubFile[];limitReached:boolean};
-type PackagePlan = {repo:string;revision:string;modelFile:string;projectorFile:string|null;externalWeights?:string[];modelRoot:string;serverRoot:string};
-type PackageJob = {id:string;modelRoot:string;transferId:string|null;repo:string;revision:string;modelFile:string;projectorFile:string|null;externalWeights?:string[];status:string;currentFile:string|null;completed:number;total:number;message:string;verificationRead?:number;verificationTotal?:number;verificationBytesPerSecond?:number|null};
+type PackagePlan = {repo:string;revision:string;modelFile:string;projectorFile:string|null;externalWeights?:string[];strataProfile?:boolean;modelRoot:string;serverRoot:string};
+type PackageJob = {id:string;modelRoot:string;transferId:string|null;repo:string;revision:string;modelFile:string;projectorFile:string|null;externalWeights?:string[];strataProfile?:boolean;status:string;currentFile:string|null;completed:number;total:number;message:string;verificationRead?:number;verificationTotal?:number;verificationBytesPerSecond?:number|null};
 type BulkPreview = {configSha256:string;plan:{add:{path:string;id:string;typeUnknown:boolean}[];skipped:{path:string;reason:string}[]}};
 type PromptCacheStatus = {limitMiB:number;totalBytes:number;profileCount:number;profiles:{id:string;bytes:number;path:string|null}[]};
 type PendingDownload = {repo:string;revision:string;file:string;target:string;downloaded:number;total:number};
@@ -58,19 +62,22 @@ const pathKey = (value:string) => value.replace(/\\/g,"/").replace(/^\/\/\?\//,"
 const packageTarget = (item:Pick<PackagePlan,"repo"|"modelRoot"|"modelFile">) => JSON.stringify([pathKey(item.modelRoot),item.repo.toLowerCase(),item.modelFile.toLowerCase()]);
 const samePlan = (first:Omit<PackagePlan,"serverRoot">,second:PackagePlan) =>
   packageTarget(first)===packageTarget(second) && first.revision===second.revision && first.projectorFile===second.projectorFile &&
-  JSON.stringify(first.externalWeights??[])===JSON.stringify(second.externalWeights??[]);
+  !!first.strataProfile===!!second.strataProfile&&JSON.stringify(first.externalWeights??[])===JSON.stringify(second.externalWeights??[]);
 const sameFile = (pending:PendingDownload,job:DownloadJob) =>
   pending.repo===job.repo && pending.file===job.file && pending.revision===job.revision && pathKey(pending.target)===pathKey(job.target);
 type RemovalPlan = {modelPath:string;profiles:string[];files:string[]};
 type HubPage = {models:HubModel[];nextCursor:string|null};
-type HubSearch = {query:string;task:string|null;author:string|null;sort:string};
+type HubSearch = {query:string;task:string|null;author:string|null;sort:string;format?:"strata"};
+const searchHubPage = ({format,task,...search}:HubSearch,cursor:string|null) => format==="strata"
+  ? invoke<HubPage>("search_strata_catalogue",{...search,cursor})
+  : invoke<HubPage>("search_huggingface",{...search,task,cursor});
 type HubModel = { id: string; sha?: string; downloads?: number; likes?: number; gated?: boolean | string; pipeline_tag?: string; tags?: string[]; baseModelRepo?: string; hubTemplate?: HubCard["hubTemplate"] };
 const hubCapabilities = [["reasoning", "Reasoning"], ["tools", "Tool-Aufrufe"], ["vision", "Vision"]] as const;
 const isHubRepositoryId = (id: string) => /^(?!\.{1,2}\/)[\w.-]{1,96}\/(?!\.{1,2}$)[\w.-]{1,96}$/.test(id);
 const hubCardKey = (model: HubModel) => `${model.id}@${model.sha}`;
-type Tab = "Übersicht" | "Meine Modelle" | "Modellkatalog" | "Downloads" | "API & Zugang" | "Aktivität" | "Einstellungen" | "Handbuch";
+type Tab = "Übersicht" | "Meine Modelle" | "Modellkatalog" | "Downloads" | "API & Zugang" | "Monitoring" | "Einstellungen" | "Handbuch";
 const tabs: { name: Tab; icon: typeof Server }[] = [
-  { name:"Übersicht", icon:LayoutGrid }, { name:"Meine Modelle", icon:Boxes }, { name:"Modellkatalog", icon:Globe2 }, { name:"Downloads", icon:Download }, { name:"API & Zugang", icon:KeyRound }, { name:"Aktivität", icon:Activity }, { name:"Einstellungen", icon:Settings }, { name:"Handbuch", icon:BookOpen },
+  { name:"Übersicht", icon:LayoutGrid }, { name:"Meine Modelle", icon:Boxes }, { name:"Modellkatalog", icon:Globe2 }, { name:"Downloads", icon:Download }, { name:"API & Zugang", icon:KeyRound }, { name:"Monitoring", icon:Activity }, { name:"Einstellungen", icon:Settings }, { name:"Handbuch", icon:BookOpen },
 ];
 const label = (s: string) => ({loaded:t("Geladen"), unloaded:t("Nicht geladen"), loading:t("Lädt"), unloading:t("Entlädt"), sleeping:t("Ruhezustand"),unknown:t("Unbekannt")}[s] ?? s);
 const isDraftFile = (path:string) => {const name=path.split(/[\\/]/).pop()?.toLowerCase() ?? "";return name.startsWith("eagle3-")||name.includes("-eagle3-")||name.startsWith("draft-")||name.includes("-draft-")||name.includes("speculator")};
@@ -102,6 +109,13 @@ function App() {
   const answerConfirmation=(accepted:boolean)=>{const resolve=confirmationResolver.current;confirmationResolver.current=null;setConfirmation(null);resolve?.(accepted)};
   useEffect(()=>()=>{confirmationResolver.current?.(false);confirmationResolver.current=null},[]);
   const [tab,setTab] = useState<Tab>("Übersicht");
+  const [refreshingView, setRefreshingView] = useState(false);
+  const refreshMonitoring = useRef<(() => Promise<void>) | null>(null);
+  const [monitorView,setMonitorView] = useState<"live"|"requests"|"logs">("live");
+  const [monitorRequest,setMonitorRequest] = useState("");
+  const monitoringLive = tab==="Monitoring" && monitorView==="live";
+  const monitoringRequests = tab==="Monitoring" && monitorView==="requests";
+  const monitoringLogs = tab==="Monitoring" && monitorView==="logs";
   const [guideSection,setGuideSection] = useState<string|null>(null);
   const [root,setRoot] = useState(() => localStorage.getItem("serverRoot") || "");
   const [rootDraft,setRootDraft] = useState(root);
@@ -120,8 +134,9 @@ function App() {
   const [events,setEvents] = useState<string[]>([]);
   const [apiEvents,setApiEvents]=useState<ApiEvent[]>([]);
   const [gpu,setGpu]=useState<GpuActivity|null>(null);
+  const [strataProcess,setStrataProcess]=useState<StrataProcessActivity|null>(null);
   const [gpuAdapters,setGpuAdapters]=useState<GpuAdapterActivity[]>([]);const [activityFilter,setActivityFilter]=useState("all");
-  const [query,setQuery] = useState(""); const [hubTask,setHubTask] = useState(""); const [hubAuthor,setHubAuthor]=useState(""); const [hubSort,setHubSort]=useState("downloads");const [searchSuggestion,setSearchSuggestion]=useState(""); const [hub,setHub] = useState<HubModel[]>([]); const [hubLoading,setHubLoading] = useState(false); const [hubError,setHubError] = useState(""); const [searched,setSearched] = useState(false);
+  const [query,setQuery] = useState(""); const [hubTask,setHubTask] = useState(""); const [hubFormat,setHubFormat] = useState<"gguf"|"strata">("gguf"); const [hubAuthor,setHubAuthor]=useState(""); const [hubSort,setHubSort]=useState("downloads");const [searchSuggestion,setSearchSuggestion]=useState(""); const [hub,setHub] = useState<HubModel[]>([]); const [hubLoading,setHubLoading] = useState(false); const [hubError,setHubError] = useState(""); const [searched,setSearched] = useState(false);
   const [hubNext,setHubNext]=useState<string|null>(null);const [activeHubSearch,setActiveHubSearch]=useState<HubSearch|null>(null);
   const [capabilityFilter, setCapabilityFilter] = useState<Record<CatalogCapability, boolean>>({reasoning:false, tools:false, vision:false});
   const [hubCards, setHubCards] = useState(() => new Map<string, ReturnType<typeof catalogCardEvidence>>());
@@ -216,6 +231,11 @@ function App() {
   );
   const runtimeUpdateBusy=selectedRuntimeCheck?.pending ?? true;
   const [runtimeUpdateError,setRuntimeUpdateError]=useState("");
+  const [strataCheck,setStrataCheck]=useState<{root:string;offer:StrataUpdate|null;error:string;pending:boolean}>();
+  const strataRequest=useRef(0);
+  const strataPendingRoot=useRef<string|null>(null);
+  const [strataReminder,setStrataReminder]=useState(0);
+  const strataStatus=strataCheck?.root===root ? strataCheck : undefined;
   const [nmsUpdate,setNmsUpdate]=useState<AppUpdate|null>(null);
   const [runtimeInstalling,setRuntimeInstalling]=useState<RuntimeComponent|null>(null);
   const [runtimeProgress,setRuntimeProgress]=useState<RuntimeProgress|null>(null);
@@ -286,8 +306,11 @@ function App() {
     }
     else if(context?.autostart&&context.serverRoot){setRoot(context.serverRoot);setRootDraft(context.serverRoot);localStorage.setItem("serverRoot",context.serverRoot);if(setup.available&&!savedModels)setSetupOptions({...setup,serverRoot:context.serverRoot,existing:true})}
     else if(setup.available&&(!savedRoot||!savedModels)){setSetupOptions(savedRoot?{...setup,serverRoot:savedRoot,existing:true}:setup)}
-    else if(!savedRoot&&!setup.available){const devRoot="D:\\AI\\Server";const devModels=savedModels||"D:\\AI\\Models";setRoot(devRoot);setRootDraft(devRoot);setModelRoot(devModels);setModelRootDraft(devModels)}
-    else if(savedRoot&&!savedModels&&!setup.available){const devModels="D:\\AI\\Models";setModelRoot(devModels);setModelRootDraft(devModels)}setSetupLoaded(true)});return()=>{live=false}},[]);
+    else if(!setup.available){
+      if(!savedRoot&&setup.existing){setRoot(setup.serverRoot);setRootDraft(setup.serverRoot)}
+      if(!savedModels&&(savedRoot||setup.existing)){setModelRoot(setup.modelRoot);setModelRootDraft(setup.modelRoot)}
+    }
+    setSetupLoaded(true)});return()=>{live=false}},[]);
   const setupReady=setupLoaded&&!setupOptions&&!setupFailure;
   const [promptCache,setPromptCache]=useState<PromptCacheStatus|null>(null);
   const [promptCacheTotal,setPromptCacheTotal]=useState<number|null>(null);
@@ -298,13 +321,13 @@ function App() {
     setPromptCacheTotal(result?.limitMiB ?? null);
   },[root]);
   useEffect(()=>{
-    if(!setupReady||!root||(tab!=="Meine Modelle"&&tab!=="Einstellungen"))return;
+    if(!setupReady||!root||(tab!=="Meine Modelle"&&tab!=="Einstellungen"&&!monitoringLive))return;
     void refreshPromptCache().catch(()=>{});
-    if(tab==="Meine Modelle"){
-      const timer=setInterval(()=>void refreshPromptCache().catch(()=>{}),5000);
+    if(tab==="Meine Modelle"||monitoringLive){
+      const timer=setInterval(()=>{if(!document.hidden)void refreshPromptCache().catch(()=>{});},monitoringLive?15000:5000);
       return()=>clearInterval(timer);
     }
-  },[tab,root,setupReady,refreshPromptCache]);
+  },[tab,root,setupReady,refreshPromptCache,monitoringLive]);
   const clearPromptCache=async(id?:string)=>{
     const bytes=id ? promptCache?.profiles.find(profile=>profile.id===id.toLowerCase())?.bytes : promptCache?.totalBytes;
     if(!bytes||cacheBusy)return;
@@ -445,44 +468,75 @@ function App() {
       if(runtimeRequest.current===request)runtimePendingRoot.current=null;
     }
   },[root]);
+  const checkStrataUpdate=useCallback(async(remind=false)=>{
+    if(strataPendingRoot.current===root)return;
+    strataPendingRoot.current=root;
+    const request=++strataRequest.current;
+    setStrataCheck(previous=>({root,offer:previous?.root===root ? previous.offer : null,error:"",pending:true}));
+    try {
+      const offer=await invoke<StrataUpdate>("check_strata_update",{serverRoot:root});
+      if(strataRequest.current===request){
+        setStrataCheck({root,offer,error:"",pending:false});
+        if(remind)setStrataReminder(value=>value+1);
+      }
+    } catch(error) {
+      if(strataRequest.current===request)setStrataCheck({root,offer:null,error:String(error),pending:false});
+    } finally {
+      if(strataRequest.current===request)strataPendingRoot.current=null;
+    }
+  },[root]);
+  const checkAllRuntimeUpdates=useCallback((remind=false)=>{
+    void checkRuntimeUpdate(remind);
+    void checkStrataUpdate(remind);
+  },[checkRuntimeUpdate,checkStrataUpdate]);
   useEffect(()=>{
     if(!setupReady||!root)return;
-    void checkRuntimeUpdate();
-    return ()=>{runtimeRequest.current++;runtimePendingRoot.current=null};
-  },[root,setupReady,checkRuntimeUpdate]);
+    checkAllRuntimeUpdates();
+    return ()=>{
+      runtimeRequest.current++;runtimePendingRoot.current=null;
+      strataRequest.current++;strataPendingRoot.current=null;
+    };
+  },[root,setupReady,checkAllRuntimeUpdates]);
   useEffect(()=>{
     let disposed=false;
     let unlisten: (()=>void)|undefined;
     void listen("nms-update-check-due",()=>{
       if(disposed||nmsInstalling||runtimeOperation.current)return;
       void checkNmsUpdate(true);
-      if(setupReady&&root)void checkRuntimeUpdate(true);
+      if(setupReady&&root)checkAllRuntimeUpdates(true);
     }).then(stop=>{
       if(disposed)stop();
       else unlisten=stop;
     }).catch(()=>{});
     return ()=>{disposed=true;unlisten?.()};
-  },[checkNmsUpdate,checkRuntimeUpdate,nmsInstalling,root,setupReady]);
+  },[checkNmsUpdate,checkAllRuntimeUpdates,nmsInstalling,root,setupReady]);
   const installRuntimeUpdate=async(target:RuntimeComponent|"all")=>{
-    if(runtimeOperation.current || runtimeUpdateBusy || nmsInstalling)return;
+    if(runtimeOperation.current || runtimeUpdateBusy || strataStatus?.pending || nmsInstalling)return;
     runtimeOperation.current=true;
     let completed=false;
     try {
-      const offer=runtimeUpdate ?? (target!=="all" && runtimeMissing ? await checkRuntimeUpdate() : null);
-      if(!offer)return;
-      const vulkan=offer.vulkan;
-      const queue=target==="all" ? runtimeUpdateQueue(offer) : [target];
+      const strataOffer=strataStatus?.offer;
+      const offer=runtimeUpdate ?? (target!=="all" && target!=="strata" && runtimeMissing ? await checkRuntimeUpdate() : null);
+      if(target!=="strata" && target!=="all" && !offer)return;
+      if(target==="strata" && !strataOffer?.updateAvailable)return;
+      const vulkan=offer?.vulkan;
+      const queue=target==="all"
+        ? runtimeUpdateQueue(selectedRuntimeCheck?.failed ? null : offer??null,strataOffer)
+        : [target];
       if(!queue.length || (target==="vulkan" && !vulkan?.updateAvailable))return;
 
-      const missing=offer.runtimeMissing === true;
+      const missing=offer?.runtimeMissing === true;
       let title=t("Alle aktualisieren");
       let message=t("Alle verfügbaren Laufzeitupdates installieren? Der Modellserver kann währenddessen neu starten.");
-      if(target==="vulkan"){
+      if(target==="strata"){
+        title=t(strataOffer?.repairRequired ? "Strata reparieren" : strataOffer?.installed ? "Strata aktualisieren" : "Strata installieren");
+        message=t("Strata Control und die passenden CUDA-Engines in den NMS-Serverordner herunterladen und installieren?");
+      } else if(target==="vulkan"){
         title=t("AMD/Vulkan installieren");
         message=t("Offizielle AMD/Vulkan-Laufzeit herunterladen und installieren? Wenn sie aktiv ist, startet der Server kurz neu.");
       } else if(target!=="all"){
         title=missing ? t("Laufzeit installieren") : target==="llama" ? t("llama.cpp aktualisieren") : t("CUDA aktualisieren");
-        const name=target==="llama" ? "llama.cpp b"+offer.latestBuild : t("die CUDA-12.4-Laufzeit");
+        const name=target==="llama" ? "llama.cpp b"+offer?.latestBuild : t("die CUDA-12.4-Laufzeit");
         message=missing ? t("llama.cpp und die passende CUDA-Laufzeit herunterladen und installieren?")
           : t("Jetzt ")+name+t(" herunterladen und installieren? Ein laufender Modellserver wird kurz neu gestartet.");
       }
@@ -493,12 +547,15 @@ function App() {
         setRuntimeProgress({phase:"checking"});
         const onProgress=new Channel<RuntimeProgress>(setRuntimeProgress);
         try {
-          if(component==="vulkan" && vulkan){
+          if(component==="strata" && strataOffer){
+            const result=await invoke<StrataUpdate>("install_strata_update",{serverRoot:root,expectedSequence:strataOffer.sequence,onProgress});
+            setStrataCheck(previous=>previous?.root===root ? {root,offer:result,error:"",pending:false} : previous);
+          } else if(component==="vulkan" && vulkan && offer){
             const result=await invoke<VulkanUpdate>("install_vulkan_runtime",{
               serverRoot:root,expectedBuild:vulkan.latestBuild,expectedDigest:vulkan.digest,onProgress
             });
             setRuntimeCheck(previous=>previous?.root===root ? {root,result:{...(previous.result??offer),vulkan:result},pending:false,failed:false} : previous);
-          } else {
+          } else if(offer && (component==="llama" || component==="cuda")){
             const result=await invoke<RuntimeUpdate>("install_runtime_update",{
               serverRoot:root,component,expectedBuild:offer.latestBuild,expectedCudaDigest:offer.cudaDigest,onProgress
             });
@@ -510,6 +567,7 @@ function App() {
         }
       }
       setNotice(target==="all" ? t("Alle verfügbaren Laufzeitupdates wurden installiert.")
+        : target==="strata" ? t("Strata-Laufzeit installiert.")
         : target==="vulkan" ? t("AMD/Vulkan-Laufzeit installiert.")
         : missing ? t("Modellserver-Laufzeit installiert.")
         : target==="llama" ? t("llama.cpp wurde aktualisiert.") : t("CUDA wurde aktualisiert."));
@@ -535,6 +593,8 @@ function App() {
   const [scanningModelRoot,setScanningModelRoot]=useState<string|null>(null);
   const scanSequence=useRef(0);
   const [selectedFile,setSelectedFile]=useState("");
+  type StrataPlan = {family:string|null; model:string|null; files:string[]; issues:string[]; canPrepare:boolean};
+  const [strataPlan,setStrataPlan]=useState<{root:string;file:string;plan:StrataPlan}|null>(null);
   const currentScan=modelScan?.root===modelRoot ? modelScan : null;
   const localFiles=currentScan?.files??[];
   const scanError=currentScan?.error??"";
@@ -559,6 +619,37 @@ function App() {
   const ngramChoices=supportsNgramSelection ? localFiles.filter(file =>
     !file.infoError && istaPackage.alternatives.some(table => file.size===table.size)) : [];
   const selectLocal=(path:string)=>{setSelectedFile(path);setProjector("");setNgramFile("")};
+  const inspectStrata=async(file:string)=>{
+    setBusy(true);setError("");setStrataPlan(null);
+    try {
+      const plan=await invoke<StrataPlan>("inspect_strata_model",{serverRoot:root,modelRoot,modelFile:file});
+      setStrataPlan({root,file,plan});
+    } catch(error) {setError(String(error));}
+    finally {setBusy(false);}
+  };
+  const prepareStrata=async(file:string)=>{
+    if(!await confirmAction(t("Strata bereitet die vorhandenen Modelldateien vor und kann zusätzliche Dateien herunterladen. Das Modell wird dabei nicht geladen."),t("Strata-Profil einrichten"),t("Einrichten")))return;
+    setBusy(true);setError("");setNotice(t("Strata-Profil wird vorbereitet …"));
+    try {
+      const id=await invoke<string>("prepare_strata_model",{serverRoot:root,modelRoot,modelFile:file,...(file===selectedFile && projector && {projector})});
+      setNotice(t("Strata-Profil {0} wurde angelegt.",[id]));setSelectedFile("");setStrataPlan(null);
+      await refresh();setSelected(id);
+    } catch(error) {setNotice("");setError(String(error));}
+    finally {setBusy(false);}
+  };
+  const strataImportActions=(file:string)=>{
+    const plan=strataPlan?.root===root && strataPlan.file===file ? strataPlan.plan : null;
+    return <div className="strata-import-actions">
+      {plan && <>
+        <p>{[plan.family,plan.model].filter(Boolean).join(" · ") || t("Modelltyp unbekannt")}</p>
+        {plan.files.length>0&&<ul>{plan.files.map(path=><li key={path}>{path}</li>)}</ul>}
+        {plan.issues.length>0&&<ul>{plan.issues.map(issue=><li key={issue}>{issue}</li>)}</ul>}
+        {!plan.canPrepare&&<p className="hint">{t("Für diese Dateien liegt noch kein Strata-Installationsplan vor.")}</p>}
+      </>}
+      <button className="button" disabled={busy} onClick={()=>void inspectStrata(file)}>{t("Für Strata prüfen")}</button>
+      {plan?.canPrepare&&<button className="button" disabled={busy} onClick={()=>void prepareStrata(file)}>{t("Strata-Profil einrichten")}</button>}
+    </div>;
+  };
   const addAllLocal=async()=>{
     setBusy(true);setError("");let preview:BulkPreview;
     try{preview=await invoke<BulkPreview>("preview_bulk_models",{serverRoot:root,modelRoot})}
@@ -612,7 +703,9 @@ function App() {
       if (request !== detailRequest.current) return;
       setDetail(result);
       const choices = modelVariants(result.files,result.id,result.revision);
-      const initial = choices.find(v => v.recommended)?.path ?? (choices.length === 1 ? choices[0].path : "");
+      const byFormat = choices.filter(choice => isNativeStrata(choice.path)===(hubFormat==="strata"));
+      const candidates = byFormat.length ? byFormat : choices;
+      const initial = candidates.find(v => v.recommended)?.path ?? (candidates.length === 1 ? candidates[0].path : "");
       setVariant(initial);
       setPackageProjector("");
       return result;
@@ -676,19 +769,8 @@ function App() {
   const refresh = useCallback(async () => {
     if(!root)return;
     try { const d = await invoke<Snapshot>("server_snapshot",{ serverRoot:root }); setData(d); setLast(new Date());
-      const managed = !!d.info?.gpus?.length;
-      const [serverLog, apiLog, gpuStatus, adapterStatus, trayError] = await Promise.allSettled([
-        invoke<string[]>("server_activity",{serverRoot:root}),
-        invoke<ApiEvent[]>("api_activity",{serverRoot:root}),
-        managed ? Promise.resolve(null) : invoke<GpuActivity>("gpu_activity"),
-        managed ? invoke<GpuAdapterActivity[]>("gpu_adapters_activity") : Promise.resolve([]),
-        invoke<string|null>("take_tray_error"),
-      ]);
-      setEvents(serverLog.status==="fulfilled"?serverLog.value:[]);
-      setApiEvents(apiLog.status==="fulfilled"?apiLog.value:[]);
-      setGpu(gpuStatus.status==="fulfilled"?gpuStatus.value:null);
-      setGpuAdapters(adapterStatus.status==="fulfilled"?adapterStatus.value:[]);
-      if(trayError.status==="fulfilled"&&trayError.value)setError(trayError.value); }
+      const trayError=await invoke<string|null>("take_tray_error").catch(()=>null);
+      if(trayError)setError(trayError); }
     catch (e) { setData(null);setError(String(e)); }
   },[root]);
   useEffect(() => {
@@ -704,6 +786,61 @@ function App() {
     return () => clearInterval(timer);
   }, [refresh, setupReady]);
   useEffect(() => { if(!setupReady||!root)return; invoke<NetworkSettings>("get_network_settings",{serverRoot:root}).then(setNetworkSettings).catch(e=>setError(String(e))); },[root,setupReady]);
+  const managedGpu = !!data?.info?.gpus?.length;
+  const strataControlPid = data?.profiles.find(profile=>profile.state==="loaded" && profile.runtime==="strata")?.strataControlPid ?? null;
+  const showMonitoring = tab==="Monitoring";
+  useEffect(() => {
+    if (!setupReady || !root || !showMonitoring) return;
+    let active = true;
+    let pending: Promise<void> | null = null;
+    async function readMonitoring() {
+      const readGpu = async () => {
+        const snapshot = await invoke<{adapters:GpuAdapterActivity[];strata:StrataProcessActivity|null}>(
+          "gpu_adapters_activity",{serverRoot:root,strataControlPid}).catch(()=>null);
+        const adapters = snapshot?.adapters ?? [];
+        const legacy = !managedGpu && !adapters.length ? await invoke<GpuActivity>("gpu_activity").catch(()=>null) : null;
+        return {adapters,legacy,strata:snapshot?.strata ?? null};
+      };
+      const [api, server, gpuSnapshot] = await Promise.all([
+        invoke<ApiEvent[]>("api_activity",{serverRoot:root}).catch(()=>[]),
+        monitoringLogs ? invoke<string[]>("server_activity",{serverRoot:root}).catch(()=>[]) : Promise.resolve([]),
+        monitoringLive ? readGpu() : Promise.resolve(null),
+      ]);
+      if (active) {
+        setApiEvents(api);
+        setEvents(server);
+        if (gpuSnapshot) {
+          setGpuAdapters(gpuSnapshot.adapters);
+          setGpu(gpuSnapshot.legacy);
+          setStrataProcess(gpuSnapshot.strata);
+        }
+      }
+    }
+    const poll = () => {
+      if (document.hidden) return Promise.resolve();
+      return pending ??= readMonitoring().finally(() => { pending = null; });
+    };
+    refreshMonitoring.current = poll;
+    void poll();
+    const timer=setInterval(()=>void poll(),monitoringRequests ? 1000 : 5000);
+    return ()=>{active=false;refreshMonitoring.current=null;clearInterval(timer);};
+  }, [setupReady, root, showMonitoring, monitoringLive, monitoringRequests, monitoringLogs, managedGpu, strataControlPid]);
+  const refreshView = async () => {
+    if (refreshingView) return;
+    setRefreshingView(true);
+    try {
+      const updates = [refresh()];
+      if (tab === "Monitoring" && refreshMonitoring.current) updates.push(refreshMonitoring.current());
+      if (tab === "Meine Modelle" && modelRoot) updates.push(scanFiles(), refreshStorage());
+      if (tab === "Downloads") updates.push(pollDownloads(), refreshStorage());
+      if (tab === "API & Zugang") updates.push(refreshKeys());
+      const results = await Promise.allSettled(updates);
+      const failure = results.find(result => result.status === "rejected");
+      if (failure) setError(String(failure.reason));
+    } finally {
+      setRefreshingView(false);
+    }
+  };
   const searchHub = async () => { detailRequest.current++;setSelectedHub("");setDetail(null);setDetailLoading(false);setHubLoading(true);setHubError("");setSearchSuggestion("");setSearched(true);setHub([]);setHubCards(new Map());setHubNext(null);setActiveHubSearch(null);try{
     const repo = query.trim();
     if (isHubRepositoryId(repo)) {
@@ -711,8 +848,8 @@ function App() {
       if (result) setHub([{id:result.id, sha:result.revision, pipeline_tag:result.pipeline ?? undefined, tags:result.tags ?? undefined}]);
       return;
     }
-    let request:HubSearch={query,task:hubTask||null,author:hubAuthor.trim()||null,sort:hubSort};let page=await invoke<HubPage>("search_huggingface",{...request,cursor:null});const corrected=query.trim().replace(/\bgwen(?=\d|\b)/i,"qwen");if(!page.models.length&&corrected!==query.trim()){const suggestedRequest={...request,query:corrected};const suggested=await invoke<HubPage>("search_huggingface",{...suggestedRequest,cursor:null});if(suggested.models.length){page=suggested;request=suggestedRequest;setSearchSuggestion(t("Keine Treffer für „{0}“. Ergebnisse für „{1}“:", [query.trim(), corrected]))}}setHub(page.models);setHubNext(page.nextCursor);setActiveHubSearch(request)}catch(e){setHub([]);setHubError(String(e))}finally{setHubLoading(false)}};
-  const loadMoreHub=async()=>{if(!activeHubSearch||!hubNext||hubLoading)return;setHubLoading(true);setHubError("");try{const page=await invoke<HubPage>("search_huggingface",{...activeHubSearch,cursor:hubNext});setHub(existing=>{const ids=new Set(existing.map(m=>m.id));return [...existing,...page.models.filter(m=>!ids.has(m.id))]});setHubNext(page.nextCursor)}catch(e){setHubError(t("Weitere Ergebnisse konnten nicht geladen werden: {0}", [errorText(e)]))}finally{setHubLoading(false)}};
+    let request:HubSearch={query,task:hubTask||null,author:hubAuthor.trim()||null,sort:hubSort,...(hubFormat==="strata" && {format:"strata" as const})};let page=await searchHubPage(request,null);const corrected=query.trim().replace(/\bgwen(?=\d|\b)/i,"qwen");if(!page.models.length&&corrected!==query.trim()){const suggestedRequest={...request,query:corrected};const suggested=await searchHubPage(suggestedRequest,null);if(suggested.models.length){page=suggested;request=suggestedRequest;setSearchSuggestion(t("Keine Treffer für „{0}“. Ergebnisse für „{1}“:", [query.trim(), corrected]))}}setHub(page.models);setHubNext(page.nextCursor);setActiveHubSearch(request)}catch(e){setHub([]);setHubError(String(e))}finally{setHubLoading(false)}};
+  const loadMoreHub=async()=>{if(!activeHubSearch||!hubNext||hubLoading)return;setHubLoading(true);setHubError("");try{const page=await searchHubPage(activeHubSearch,hubNext);setHub(existing=>{const ids=new Set(existing.map(m=>m.id));return [...existing,...page.models.filter(m=>!ids.has(m.id))]});setHubNext(page.nextCursor)}catch(e){setHubError(t("Weitere Ergebnisse konnten nicht geladen werden: {0}", [errorText(e)]))}finally{setHubLoading(false)}};
   const removeSelectedModel=async(id:string)=>{
     setError("");setNotice("");setBusy(true);
     try{
@@ -737,14 +874,14 @@ function App() {
   const [liveModelActivity, setLiveModelActivity] = useState<ModelActivity | null>(null);
   const [modelOperation,setModelOperation]=useState<ModelPhase|null>(null);
   const [showTokenCounts,setShowTokenCounts]=useState(false);
-  const includeTokenRate = tab === "Übersicht";
+  const includeTokenRate = tab === "Übersicht" || monitoringLive || monitoringRequests;
   useEffect(() => {
     setLiveModelActivity(null);
     if (!canPollModelActivity) return;
     let active = true;
     let pending = false;
     const poll = async () => {
-      if (pending) return;
+      if (pending || document.hidden) return;
       pending = true;
       try {
         const activity = await invoke<ModelActivity | null>("local_model_activity", {serverRoot:root,includeTokenRate});
@@ -756,7 +893,7 @@ function App() {
       }
     };
     void poll();
-    const timer = setInterval(poll, 300);
+    const timer = setInterval(poll, includeTokenRate ? 500 : 1000);
     return () => {active = false; clearInterval(timer)};
   }, [canPollModelActivity, includeTokenRate, root]);
   const liveModelPhase = liveModelActivity?.phase;
@@ -773,7 +910,7 @@ function App() {
   const samples = modelActive ? liveModelActivity?.rates ?? [] : [];
   const rate = samples.reduce((sum,sample)=>sum+(sample.tokensPerSecond??0),0);
   const tokenSamples = samples.filter(sample=>sample.inputTokens!=null && sample.outputTokens!=null);
-  const alternateActivity = includeTokenRate && !modelPhase && rate > 0 && tokenSamples.length > 0;
+  const alternateActivity = tab === "Übersicht" && !modelPhase && rate > 0 && tokenSamples.length > 0;
   useEffect(()=>{
     setShowTokenCounts(false);
     if (!alternateActivity) return;
@@ -785,14 +922,12 @@ function App() {
     percent: gpu.gpuPercent, dedicatedTotalBytes: gpu.vramTotalMiB * 1024 ** 2,
     dedicatedUsedBytes: gpu.vramUsedMiB * 1024 ** 2, sharedUsedBytes: null,
   } : undefined, [gpu]);
-  const gpuLiveOverview = activeGpus.length > 0
-    ? <GpuLiveOverview gpus={activeGpus} profiles={profiles} adapters={gpuAdapters} events={apiEvents}/>
-    : null;
   const current=data?.profiles.find(p=>p.id===selected) ?? loaded ?? data?.profiles[0];
   const currentPromptCache=promptCache?.profiles.find(profile=>profile.id===current?.id.toLowerCase());
   const [profileSettings,setProfileSettings]=useState<{id:string;original:ProfileSettings;draft:ProfileSettings}|null>(null);const [profileError,setProfileError]=useState("");
+  const [draftProgress,setDraftProgress]=useState<DraftPackProgress|null>(null);
   const openProfileSettings=async(id:string)=>{setError("");setProfileError("");setProfileSettings(null);setBusy(true);try{const settings=await invoke<ProfileSettings>("get_profile_settings",{serverRoot:root,id});setProfileSettings({id,original:settings,draft:{...settings}})}catch(e){setError(String(e))}finally{setBusy(false)}};
-  const saveProfileSettings=async()=>{if(!profileSettings||!current||current.id!==profileSettings.id)return;const {id,original,draft}=profileSettings;const gpu=draft.gpuLayers.trim().toLowerCase();if(!Number.isInteger(draft.context)||(draft.context!==0&&(draft.context<512||draft.context>1048576))){setProfileError(t("Kontextgröße: 0 (Standard) oder 512 bis 1048576 Token."));return}if(!/^(auto|all|\d{1,3})$/.test(gpu)){setProfileError(t("GPU-Schichten: 0 bis 999, auto oder all verwenden."));return}if(draft.temperature!==null&&(!Number.isFinite(draft.temperature)||draft.temperature<0||draft.temperature>5)){setProfileError(t("Temperatur muss zwischen 0 und 5 liegen."));return}if(draft.maxTokens!==null&&(!Number.isInteger(draft.maxTokens)||draft.maxTokens< -1||draft.maxTokens>1048576)){setProfileError(t("Antwortlimit muss zwischen -1 und 1048576 liegen."));return}
+  const saveProfileSettings=async()=>{if(!profileSettings||!current||current.id!==profileSettings.id)return;const {id,original,draft}=profileSettings;const gpu=draft.gpuLayers.trim().toLowerCase();const context=draft.strata ? draft.strata.context ?? 0 : draft.context;if(!Number.isInteger(context)||(context!==0&&(context<512||context>1048576))){setProfileError(t("Kontextgröße: 0 (Standard) oder 512 bis 1048576 Token."));return}if(!/^(auto|all|\d{1,3})$/.test(gpu)){setProfileError(t("GPU-Schichten: 0 bis 999, auto oder all verwenden."));return}if(draft.temperature!==null&&(!Number.isFinite(draft.temperature)||draft.temperature<0||draft.temperature>5)){setProfileError(t("Temperatur muss zwischen 0 und 5 liegen."));return}if(draft.maxTokens!==null&&(!Number.isInteger(draft.maxTokens)||draft.maxTokens< -1||draft.maxTokens>1048576)){setProfileError(t("Antwortlimit muss zwischen -1 und 1048576 liegen."));return}
     if (draft.fitTargetMib != null && (!Number.isInteger(draft.fitTargetMib) || draft.fitTargetMib < 0 || draft.fitTargetMib > 1048576)) {
       setProfileError(t("Die VRAM-Reserve muss zwischen 0 und 1024 GiB liegen.")); return;
     }
@@ -820,26 +955,57 @@ function App() {
         (draft.cacheTypeK !== original.cacheTypeK || draft.cacheTypeV !== original.cacheTypeV || draft.flashAttention !== original.flashAttention)) {
       setProfileError(t("Der Q8-Kontextspeicher benötigt Flash Attention. Wähle Automatisch oder An.")); return;
     }
-    const settings={...draft,gpuLayers:gpu};if(JSON.stringify(settings)===JSON.stringify(original)){setProfileSettings(null);return}const match=/(?:^|[-_])(\d+)k(?:$|[-_])/i.exec(id);const mismatch=match&&settings.context!==Number(match[1])*1024?t("\n\nAchtung: Die API-ID enthält eine andere Kontextgröße und bleibt unverändert."):"";if(!await confirmAction(t(data?.apiAvailable?"Einstellungen für {0} speichern? Das betroffene Profil wird bei Bedarf entladen.{1}":"Einstellungen für {0} speichern? Sie gelten ab dem nächsten Serverstart.{1}", [id, mismatch])))return;setBusy(true);setProfileError("");setNotice(t("Modelleinstellungen werden gespeichert …"));try{const message=await invoke<string>("set_profile_settings",{serverRoot:root,modelRoot,id,expected:original,settings});setNotice(t(message));logAction(message);setProfileSettings(null);await refresh()}catch(e){setNotice("");setProfileError(String(e));logAction(String(e))}finally{setBusy(false)}};
+    const settings={...draft,gpuLayers:gpu};if(JSON.stringify(settings)===JSON.stringify(original)){setProfileSettings(null);return}const match=/(?:^|[-_])(\d+)k(?:$|[-_])/i.exec(id);const mismatch=match&&context!==Number(match[1])*1024?t("\n\nAchtung: Die API-ID enthält eine andere Kontextgröße und bleibt unverändert."):"";if(!await confirmAction(t(data?.apiAvailable?"Einstellungen für {0} speichern? Das betroffene Profil wird bei Bedarf entladen.{1}":"Einstellungen für {0} speichern? Sie gelten ab dem nächsten Serverstart.{1}", [id, mismatch])))return;setBusy(true);setProfileError("");
+    try {
+      if (settings.strata?.server?.drafting==="dflash2") {
+        setDraftProgress({stage:"checking"});
+        const onProgress = new Channel<DraftPackProgress>();
+        onProgress.onmessage = setDraftProgress;
+        await invoke("prepare_strata_dflash2",{serverRoot:root,runConfig:settings.strata.runConfig,onProgress});
+        setDraftProgress(null);
+      }
+      setNotice(t("Modelleinstellungen werden gespeichert …"));
+      const message=await invoke<string>("set_profile_settings",{serverRoot:root,modelRoot,id,expected:original,settings});
+      setNotice(t(message));logAction(message);setProfileSettings(null);await refresh();
+    } catch (error) {
+      setNotice("");setProfileError(String(error));
+    } finally {setBusy(false);setDraftProgress(null);}
+  };
   const [localMeta,setLocalMeta]=useState<{path:string;data:LocalMetadata|null}|null>(null);
   const metaCache=useRef(new Map<string,LocalMetadata>());
   const localMetaPending = !!current?.path && localMeta?.path !== current.path;
   useEffect(() => {
     if (tab !== "Meine Modelle" || !current?.path) return;
     const path = current.path;
-    const cached = metaCache.current.get(path);
+    const native = isNativeStrata(path);
+    if (native && (!root || !modelRoot)) return;
+    const cacheKey = native ? `${root}|${modelRoot}|${path}` : path;
+    const cached = metaCache.current.get(cacheKey);
     if (cached) { setLocalMeta({path,data:cached}); return; }
     let active = true;
-    void invoke<LocalMetadata>("model_metadata", {modelFile:path}).then(data => {
+    const metadata = native
+      ? invoke<LocalMetadata>("strata_model_metadata",{serverRoot:root,modelRoot,modelFile:path})
+      : invoke<LocalMetadata>("model_metadata",{modelFile:path});
+    void metadata.then(data => {
       if (!active) return;
-      metaCache.current.set(path,data);
+      if (!native || data.strata) metaCache.current.set(cacheKey,data);
       setLocalMeta({path,data});
     }).catch(() => {
       if (active) setLocalMeta({path,data:null});
     });
     return () => {active = false;};
-  }, [tab,current?.path]);
+  }, [tab,current?.path,root,modelRoot]);
   const local=localMeta && localMeta.path===current?.path?localMeta.data:null;const g=local?.gguf;const architecture=typeof g?.["general.architecture"]==="string"?g["general.architecture"]:null;const localContext=architecture?g?.[`${architecture}.context_length`]:null;const quantName=current?.path?.split(/[\\/]/).pop()?.match(/(?:UD-)?(?:IQ[0-9]+_[A-Za-z0-9_]+|Q[0-9]+_[A-Za-z0-9_]+)/i)?.[0];
+  const [strataFeatures,setStrataFeatures] = useState<{root:string; id:string; vision:boolean; mtp:boolean; loop:boolean}>();
+  useEffect(()=>{
+    if(tab!=="Meine Modelle" || !root || current?.runtime!=="strata" || profileSettings) return;
+    const id=current.id;
+    let active=true;
+    void invoke<{vision:boolean;mtp:boolean;loop:boolean}>("prepared_strata_features",{serverRoot:root,id})
+      .then(features=>{if(active)setStrataFeatures({...features,root,id});},()=>{if(active)setStrataFeatures(undefined);});
+    return ()=>{active=false;};
+  },[tab,root,current?.id,current?.runtime,profileSettings]);
+  const currentStrataFeatures = strataFeatures?.root===root && strataFeatures?.id===current?.id ? strataFeatures : undefined;
   const localSource = local?.source;
   const localRepo = localSource?.repo;
   const localRevision = localSource?.revision;
@@ -947,26 +1113,35 @@ function App() {
     number(tokenSamples.reduce((sum,sample)=>sum+sample.inputTokens!,0)),
     number(tokenSamples.reduce((sum,sample)=>sum+sample.outputTokens!,0)),
   ]) : "";
-  const activityStatus = runtimeMissing ? t("Laufzeit fehlt") : serverOperation ? sidebarStatus :
+  const idleActivityStatus = runtimeMissing ? t("Laufzeit fehlt") : serverOperation ? sidebarStatus :
     !data?.routerAvailable ? t("Server aus") : modelPhase === "loading" ? t("Modell wird geladen") :
     modelPhase === "unloading" ? t("Modell wird entladen") :
-    modelActive ? (showTokenCounts && usage ? usage : throughput || usage || t("Aktiv")) :
     modelReady ? t("Bereit") : loaded?.state === "sleeping" ? t("Ruhezustand") :
     loaded ? t("Status unbekannt") : t("Kein Modell geladen");
+  const activePhase = !runtimeMissing && !serverOperation && !modelPhase && modelActive;
+  const activityStatus = activePhase ? (showTokenCounts && usage ? usage : throughput || usage || t("Aktiv")) : idleActivityStatus;
+  const monitorIdle = !runtimeMissing && !serverOperation && !modelPhase && data?.routerAvailable &&
+    loaded?.state === "loaded" && liveModelActivity?.working === false ? t("Bereit") : idleActivityStatus;
+  const monitorStatus = activePhase ? t(rate > 0 || samples.some(sample=>sample.phase === "decode") ? "Generiert"
+    : samples.some(sample=>sample.phase === "prefill" || (sample.promptTokensPerSecond ?? 0) > 0) ? "Prompt wird verarbeitet"
+    : "Anfrage läuft") : monitorIdle;
   const sidebarLampLabel = t(modelActive ? "Modell arbeitet" : "Keine Modellaktivität");
-  return <main className="shell"><aside className="sidebar"><div className="brand"><svg className="brand-logo" viewBox="0 0 512 512" aria-hidden="true" onContextMenu={e=>e.preventDefault()} onDragStart={e=>e.preventDefault()}><rect x="16" y="16" width="480" height="480" rx="112" fill="#1b1b1b"/><path d="M94 134h64l112 151V134h59v244h-60L153 222v156H94z" fill="#f68a17"/><rect x="347" y="157" width="84" height="78" rx="15" fill="#f68a17"/><rect x="347" y="248" width="84" height="78" rx="15" fill="#f68a17"/><circle cx="370" cy="196" r="7" fill="#1b1b1b"/><circle cx="370" cy="287" r="7" fill="#1b1b1b"/><path d="M388 196h23M388 287h23" stroke="#1b1b1b" strokeWidth="9" strokeLinecap="round"/></svg><div><b>Nemory</b><small>Model Server</small></div></div><div className="nav-label">Dashboard</div><nav>{tabs.map(({name,icon:Icon})=><button key={name} className={tab===name?"nav active":"nav"} onClick={()=>{setGuideSection(null);setTab(name)}}><Icon size={18}/>{t(name)}</button>)}</nav><div className="side-bottom"><div><b>{t("Lokaler Server")}</b><small className={"side-state "+sidebarTone} role="status"><i className="side-dot" aria-hidden="true"/><i className={modelActive ? "side-lamp working" : "side-lamp"} role="img" aria-label={sidebarLampLabel} title={sidebarLampLabel}/>{sidebarStatus}</small></div></div></aside>
+  return <main className="shell"><aside className="sidebar"><div className="brand"><svg className="brand-logo" viewBox="0 0 512 512" aria-hidden="true" onContextMenu={e=>e.preventDefault()} onDragStart={e=>e.preventDefault()}><rect x="16" y="16" width="480" height="480" rx="112" fill="#1b1b1b"/><path d="M94 134h64l112 151V134h59v244h-60L153 222v156H94z" fill="#f68a17"/><rect x="347" y="157" width="84" height="78" rx="15" fill="#f68a17"/><rect x="347" y="248" width="84" height="78" rx="15" fill="#f68a17"/><circle cx="370" cy="196" r="7" fill="#1b1b1b"/><circle cx="370" cy="287" r="7" fill="#1b1b1b"/><path d="M388 196h23M388 287h23" stroke="#1b1b1b" strokeWidth="9" strokeLinecap="round"/></svg><div><b>Nemory</b><small>Model Server</small></div></div><div className="nav-label">Dashboard</div><nav>{tabs.map(({name,icon:Icon})=><button key={name} className={tab===name?"nav active":"nav"} onClick={()=>{setGuideSection(null);if(name==="Monitoring"){setMonitorView("live");setMonitorRequest("");}setTab(name)}}><Icon size={18}/>{t(name)}</button>)}</nav><div className="side-bottom"><div><b>{t("Lokaler Server")}</b><small className={"side-state "+sidebarTone} role="status"><i className="side-dot" aria-hidden="true"/><i className={modelActive ? "side-lamp working" : "side-lamp"} role="img" aria-label={sidebarLampLabel} title={sidebarLampLabel}/>{sidebarStatus}</small></div></div></aside>
     <section className={`content ${tab==="Modellkatalog"||tab==="Meine Modelle"?"model-workspace":""}`}>{confirmation&&<ConfirmDialog {...confirmation} onAnswer={answerConfirmation}/>}
     {tab==="API & Zugang" && editedApiKey && <ApiKeySettingsDialog key={editedApiKey.id}
       name={editedApiKey.name} profileManagement={editedApiKey.profileManagement??false}
       advancedProfileManagement={editedApiKey.advancedProfileManagement??false}
       onClose={()=>setEditedApiKey(null)} onSave={(allowed,advanced)=>saveKeyPermissions(editedApiKey,allowed,advanced)}/>}
-    <button className="icon-button global-refresh" title={t("Aktualisieren")} aria-label={t("Aktualisieren")} onClick={()=>void refresh()}><RefreshCw size={16}/></button><div className={`page ${tab==="Modellkatalog"?"catalog-page":tab==="Meine Modelle"?"models-page":tab==="Übersicht"?"overview-page":""}`}>
+    <button type="button" className="icon-button global-refresh" title={t(refreshingView ? "Wird aktualisiert …" : "Ansicht aktualisieren")}
+      aria-label={t("Ansicht aktualisieren")} aria-busy={refreshingView} disabled={refreshingView} onClick={()=>void refreshView()}>
+      <RefreshCw size={16} aria-hidden="true"/>
+    </button><div className={`page ${tab==="Modellkatalog"?"catalog-page":tab==="Meine Modelle"?"models-page":tab==="Übersicht"?"overview-page":""}`}>
     <div className="status-overlays" aria-label={t("Meldungen")}>
       {error && <StatusToast key={"error:" + error} tone="error" message={t("Verbindung oder Aktion fehlgeschlagen: ") + errorText(error,language)} onDismiss={() => setError("")} />}
       {notice && <StatusToast key={"notice:" + notice} tone="success" message={notice} hold={busy || settingsBusy || downloadStarting || certExportBusy} onDismiss={() => setNotice("")} />}
       {data?.portConflict && <StatusToast key={"port:" + data.portConflict} tone="warning" message={errorText(data.portConflict,language) + t(" Bitte den Port freigeben oder eine andere Servereinrichtung auswählen.")} />}
       {tab === "Einstellungen" && startupError && <StatusToast key={"startup:" + startupError} tone="error" message={errorText(startupError,language)} />}
-      <UpdateNotices appVersion={availableUpdateVersion} runtime={runtimeUpdate} appReminder={appReminder} runtimeReminder={runtimeReminder} />
+      <UpdateNotices appVersion={availableUpdateVersion} runtime={runtimeUpdate} strata={strataStatus?.offer??null} appReminder={appReminder} runtimeReminder={runtimeReminder} strataReminder={strataReminder} />
       {tab === "Einstellungen" && nmsUpdateError && <StatusToast key={"app-update:" + nmsUpdateError} tone="error" message={errorText(nmsUpdateError,language)} onDismiss={() => setNmsUpdateError("")} />}
       {tab === "Einstellungen" && runtimeUpdateError && <StatusToast key={"runtime-update:" + runtimeUpdateError} tone="error" message={errorText(runtimeUpdateError,language)} onDismiss={() => setRuntimeUpdateError("")} />}
       {tab === "Modellkatalog" && hubError && <StatusToast key={"hub:" + hubError} tone="error" message={errorText(hubError,language)} onDismiss={() => setHubError("")} />}
@@ -1002,24 +1177,21 @@ function App() {
       {gpuConfiguration && <GpuModePicker configuration={gpuConfiguration} active={activeGpuMode} busy={gpuSettingsBusy||busy||!!runtimeInstalling||nmsInstalling}
         onMode={mode=>void saveGpuConfiguration({...gpuConfiguration.settings,mode},true)}/>}
       <div className="divider overview-header-divider"/>
-      <SystemStatus key={modelRoot} modelRoot={modelRoot}/>
-      <ModelMemoryOverview key={root} profiles={profiles.filter(profile=>profile.state==="loaded")}
-        gpuSlots={activeGpus.map(gpu=>gpu.slot)} diskCache={promptCache?.profiles ?? null}
-        onInspect={()=>void refreshPromptCache().catch(()=>{})}/>
-      <div className="section-title overview-gpu-heading"><h2>{t("Aktuelles Modell")}</h2><button className="text-button" onClick={()=>setTab("Meine Modelle")}>{t("Alle Modelle")}{" "}<ChevronRight size={15}/></button></div>
+      <div className="section-title overview-gpu-heading"><h2>{t("Aktuelles Modell")}</h2><div className="overview-model-links">
+        <button className="text-button" onClick={()=>{setMonitorView("live");setTab("Monitoring")}}>{t("Modellspeicher")} <ChevronRight size={15}/></button>
+        <button className="text-button" onClick={()=>setTab("Meine Modelle")}>{t("Alle Modelle")} <ChevronRight size={15}/></button>
+      </div></div>
       <div className="gpu-dashboard-stack">
         {activeGpus.length ? <>
-          <GpuOverview key={root+activeGpuMode} gpus={activeGpus} profiles={profiles} adapters={gpuAdapters} busy={busy||gpuSettingsBusy} status={label} shared={activeGpuMode==="shared"}
+          <GpuOverview key={root+activeGpuMode} gpus={activeGpus} profiles={profiles} adapters={[]} showMetrics={false} busy={busy||gpuSettingsBusy} status={label} shared={activeGpuMode==="shared"}
             onAction={(id,action)=>void run("model_action",action,profiles.find(profile=>profile.id===id))}/>
-          <p className="gpu-live-scope">{t(activeGpus.length > 1 ? "Auslastung und Speicherbelegung gelten jeweils für die gesamte Karte." : "Auslastung und Speicherbelegung gelten für die gesamte GPU.")}</p>
         </> : <div className="access-card gpu-model-slot">
-          {legacyGpu && <><GpuMetrics activity={legacyGpu}/><p className="gpu-live-scope">{t("Auslastung und Speicherbelegung gelten für die gesamte GPU.")}</p></>}
-          {loaded && <p>{profileDisplayLabel(loaded)} · {label(loaded.state)}{loaded.loadedContext != null &&
+          {loaded && <p>{profileDisplayLabel(loaded)} · {profileRuntimeName(loaded.runtime)} · {label(loaded.state)}{loaded.loadedContext != null &&
             <> · {t("Aktiver Kontext:")} {contextTokenCount(loaded.loadedContext)}</>}</p>}
-          <div className="model-controls"><select value={current?.id ?? ""} onChange={e=>setSelected(e.target.value)} disabled={!data?.profiles.length}>{!data?.profiles.length && <option>{t("Keine Profile verfügbar")}</option>}{data?.profiles.map(p=><option key={p.id} value={p.id} title={p.id}>{profileDisplayLabel(p)}</option>)}</select><button className="button" disabled={busy||!current||current.state==="loaded"} onClick={()=>void run("model_action","load")}><Play size={15}/>{" "}{t("Laden")}</button><button className="button" disabled={busy||!current||!(["loaded","sleeping"].includes(current.state))} onClick={()=>void run("model_action","unload")}><Square size={15}/>{" "}{t("Entladen")}</button><span className="status"><i className={current?.state==="loaded"?"dot on":"dot"}/>{current?label(current.state):t("Unbekannt")}</span></div>
+          <div className="model-controls"><select value={current?.id ?? ""} onChange={e=>setSelected(e.target.value)} disabled={!data?.profiles.length}>{!data?.profiles.length && <option>{t("Keine Profile verfügbar")}</option>}{data?.profiles.map(p=><option key={p.id} value={p.id} title={p.id}>{profileDisplayLabel(p)} · {profileRuntimeName(p.runtime)}</option>)}</select><button className="button" disabled={busy||!current||current.state==="loaded"} onClick={()=>void run("model_action","load")}><Play size={15}/>{" "}{t("Laden")}</button><button className="button" disabled={busy||!current||!(["loaded","sleeping"].includes(current.state))} onClick={()=>void run("model_action","unload")}><Square size={15}/>{" "}{t("Entladen")}</button><span className="status"><i className={current?.state==="loaded"?"dot on":"dot"}/>{current?label(current.state):t("Unbekannt")}</span></div>
         </div>}
       </div>
-      <div className="section-title overview-log-heading"><div><h2>{t("Live-Protokoll")}</h2><p>{t("Gefilterte Serverereignisse · Aktualisierung alle fünf Sekunden")}</p></div><button className="text-button" onClick={()=>setTab("Aktivität")}>{t("Alle Ereignisse")}{" "}<ChevronRight size={15}/></button></div><div className="log">{apiEvents.length ? apiEvents.slice(-4).map((e,i)=><div key={`api-${i}`}>{apiEventText(e)}</div>) : (events.length || appEvents.length) ? [...events,...appEvents].slice(-4).map((e,i)=><div key={i}>{e}</div>) : <div>{t("Keine unterstützten Ereignisse verfügbar.")}</div>}</div><div className="divider"/><div className="section-title"><div><h2 id="server-status-heading">{t("Serverstatus")}</h2><p>{t("Zuletzt aktualisiert:")}{" "}{last?.toLocaleTimeString(getAppLanguage()) ?? t("noch nicht verfügbar")}</p></div></div><section className="info-card" aria-labelledby="server-status-heading">
+      <div className="divider"/><div className="section-title"><div><h2 id="server-status-heading">{t("Serverstatus")}</h2><p>{t("Zuletzt aktualisiert:")}{" "}{last?.toLocaleTimeString(getAppLanguage()) ?? t("noch nicht verfügbar")}</p></div></div><section className="info-card" aria-labelledby="server-status-heading">
         {activeGpus.length ? <>
           <span>{t("Serverbetrieb")}</span><b>{t(gpuModeNames[activeGpuMode])}</b>
           {activeGpus.map(gpu => <Fragment key={gpu.slot + ":" + gpu.device}>
@@ -1039,7 +1211,7 @@ function App() {
         <small>{t("Gespeicherte Caches: {0} von {1}", [cacheSize(promptCache.totalBytes/1024**2),cacheSize(promptCache.limitMiB)])}</small>
         <button className="button" disabled={cacheBusy||!promptCache.totalBytes} onClick={()=>void clearPromptCache()}>{t("Alle Caches löschen")}</button>
       </div>}
-    </div><div className="profile-layout"><div className="profiles" tabIndex={0} role="region" aria-label={t("Meine Modelle – scrollbar")}>{data?.profiles.map(p=><button key={p.id} className={`profile ${current?.id===p.id?"chosen":""}`} onClick={()=>{setSelected(p.id);if(libraryDetailRef.current)libraryDetailRef.current.scrollTop=0}}><div className="model-icon"><Boxes size={18}/></div><div><b title={p.id}>{profileDisplayLabel(p)}</b><small>{gb(p.size)} · {label(p.state)}</small></div><ChevronRight size={16}/></button>) ?? <div className="empty">{t("Keine Verbindung zum Server.")}</div>}</div><div className="library-detail" ref={libraryDetailRef} tabIndex={0} role="region" aria-label={t("Meine Modelldetails – scrollbar")}>{current && <div className="detail"><div className="eyebrow">{t("PROFILDETAILS")}</div><div className="model-detail-heading"><h2>{profileDisplayLabel(current)}</h2><button className="icon-button model-gear" title={t("Modelleinstellungen")} aria-label={t("Einstellungen für {0}", [current.id])} disabled={busy} onClick={()=>void openProfileSettings(current.id)}><Settings size={18}/></button></div><span className="pill"><i className={current.state==="loaded"?"dot on":"dot"}/>{current.fileMissing?t("Modelldatei fehlt"):current.gpuAssignmentMissing?t("GPU neu zuordnen"):label(current.state)}</span>{profileSettings?.id===current.id && <ModelSettingsDialog serverRoot={root} offline={!data?.apiAvailable} reasoningCapability={current.confirmedCapabilities?.reasoning} cachePath={currentPromptCache?.path} gpuChoices={activeGpuMode==="separate"?activeGpuWorkers:undefined} sharedGpuChoices={activeGpuMode==="shared"?activeGpuWorkers:undefined} id={profileSettings.id} original={profileSettings.original} draft={profileSettings.draft} busy={busy} error={errorText(profileError,language)} projectors={localProjectors.map(f=>f.path)} modelContext={typeof localContext==="number"?localContext:current.modelContext} loadedContext={current.loadedContext} moe={local?.gguf && architecture ? Number(experts)>0 : undefined} visionLikely={current.reported?.vision===true||local?.source?.pipeline==="image-text-to-text"} onChange={draft=>{setProfileError("");setProfileSettings({...profileSettings,draft})}} onSave={()=>void saveProfileSettings()} onClose={()=>{if(!busy){setProfileSettings(null);setProfileError("")}}}/>}<div className="facts"><span>{t("Modellname (GGUF)")}</span><b>{g?.["general.name"] ?? g?.["general.basename"] ?? current.path?.split(/[\\/]/).pop() ?? t("Unbekannt")}</b>{ggufVendor && <><span>{t("Anbieter (GGUF)")}</span><b>{ggufVendor}</b></>}{architecture && <><span>{t("Modellfamilie (GGUF)")}</span><b>{architecture}</b></>}{localType && localType.tone!=="unknown" && <><span>{t("Modelltyp (Hugging Face)")}</span><b>{localType.label}</b></>}{localSource?.repo && <><span>{t("Hugging-Face-Repository")}</span><b>{localSource.repo}</b></>}{g?.["general.license"] && <><span>{t("Lizenz (GGUF)")}</span><b>{g["general.license"]}</b></>}{current.path?.toLowerCase().endsWith(".gguf") && <><span>Format</span><b>GGUF</b></>}<span>{t("API-Modell-ID")}</span><b>{current.id}</b>{current.confirmedCapabilities?.reasoning !== undefined && <><span>{t("Nachdenken (Reasoning)")}</span><b>{reasoningSummary(current.confirmedCapabilities.reasoning,current.reasoningDefault)}</b></>}<span>{t("Profile dieser Datei")}</span><b>{current.path ? data?.profiles.filter(p=>p.path && normalizePath(p.path)===normalizePath(current.path!)).map(p=>p.id).join(", ") || t("Unbekannt") : t("Unbekannt")}</b><span>{t("Datei")}</span><b className="path">{current.path ?? t("Unbekannt")}</b><span>{t("Dateigröße")}</span><b>{gb(current.size)}</b><span>{t("Konfigurierter Profilkontext")}</span><b>{contextTokenCount(current.configuredContext)}</b><span>{t("Geladener Profilkontext")}</span><b>{current.loadedContext==null?t("Nicht geladen oder unbekannt"):contextTokenCount(current.loadedContext)}</b><span>{t("Modellkontext (Metadaten)")}</span><b>{contextTokenCount((typeof localContext==="number"?localContext:null) ?? current.modelContext)}</b>{(current.meta?.n_params!=null || g?.["general.size_label"]) && <><span>{t("Parameter gesamt")}</span><b>{current.meta?.n_params!=null?`${number(current.meta.n_params)} · Server`:t("{0} · GGUF-Größenangabe", [g?.["general.size_label"]])}</b></>}{(experts!=null || activeExperts!=null) && <><span>{t("Experten gesamt / aktiv (GGUF)")}</span><b>{experts ?? "–"} / {activeExperts ?? "–"}</b></>}<span>{t("Quantisierung")}</span><b>{current.meta?.ftype?`${current.meta.ftype} · Server`:quantName?`${quantName} · Dateiname`:t("Unbekannt")}</b><span>{t("Gemessener VRAM-Verbrauch")}</span><b>{t("Nicht gemessen")}</b></div><div className="capabilities catalog-capabilities">{localMetaPending ? <BadgeProgress label={t("Wird geprüft …")}/> : modelDetailBadges(localSource?.pipeline,localSource?.tags,{...localCard,profileSchema:true,reported:current.reported,confirmed:current.confirmedCapabilities,template:current.embeddedTemplate===false?undefined:local?.template,projector:current.configuredProjector?(current.configuredProjectorPresent===false?"unreadable":"configured"):"missing"}).map(b=><CatalogBadge key={b.label} badge={b}/>)}</div><p className="hint">{t("Serverangaben gelten für das geladene Profil. Hub-Angaben und Zusatzdateien geben Hinweise zur Modelldatei.")}</p><div className="buttons"><button className="button" disabled={busy||!data?.apiAvailable||current.fileMissing||current.gpuAssignmentMissing||current.state==="loaded"} onClick={()=>void run("model_action","load")}><Play size={15}/>{" "}{t("Laden")}</button><button className="button" disabled={busy||!(["loaded","sleeping"].includes(current.state))} onClick={()=>void run("model_action","unload")}><Square size={15}/>{" "}{t("Entladen")}</button><button className="button" disabled={cacheBusy||!currentPromptCache?.bytes} onClick={()=>void clearPromptCache(current.id)}>{t("Cache löschen")}</button><button className="button danger-button model-delete-button" disabled={busy||!current.path||(!data?.apiAvailable&&!current.fileMissing)} onClick={()=>void removeSelectedModel(current.id)}>{t(current.fileMissing?"Profil entfernen":"Modell löschen")}</button></div></div>}<div className="divider"/><div className="section-title"><div><h2>{t("Noch nicht zum Server hinzugefügt")}</h2><p>{t("Suche im gewählten Modellordner; vorhandene Dateien werden nicht verändert.")}</p></div><div className="bulk-actions"><button className="button" disabled={busy||!modelRoot||!!scanError} onClick={()=>void addAllLocal()}>{t("Alle Modelle hinzufügen")}</button><button className="button" disabled={scanningModelRoot===modelRoot} onClick={()=>void scanFiles()}>{t("Aktualisieren")}</button></div></div>{scanningModelRoot===modelRoot && <BadgeProgress label={t("Modellordner wird geprüft …")}/>}<label className="field">{t("Modellordner")}<input value={modelRoot} readOnly aria-label={t("Modellordner (in Einstellungen ändern)")}/></label>{storageInfo}{scanError && <p>{errorText(scanError,language)}</p>}{unusedFiles.map(f=><div key={f.path} className="file-row"><div><b>{f.path}</b><small>{gb(f.size)} · {isDraftFile(f.path)?t("Vermutlich EAGLE-/Draft-Zusatzmodell"):f.infoError?t("Modellinformationen fehlerhaft"):f.modelTask?t("{0} · Hugging Face", [modelType(f.modelTask).label]):(data?.apiAvailable?t("Modelltyp unbekannt · noch keinem Profil zugeordnet"):t("Modelltyp unbekannt"))}</small></div><button type="button" className="button file-add-icon" title={t("Modell zum Server hinzufügen")} aria-label={t("{0} zum Server hinzufügen", [f.path])} disabled={busy||!data||!!f.infoError||!!(f.modelTask&&!canChat(f.modelTask))||isDraftFile(f.path)||(/-(\d{5})-of-\d{5}\.gguf$/i.exec(f.path)?.[1] ?? "00001")!=="00001"} onClick={()=>selectLocal(f.path)}><Plus size={18} aria-hidden="true"/></button></div>)}{!scanError && !data?.apiAvailable && unusedFiles.length>0 && <p>{t("Zum Laden hinzugefügter Modelle den Server starten.")}</p>}{currentScan && scanningModelRoot!==modelRoot && !scanError && !unusedFiles.length && <p>{t("Keine weiteren GGUF-Dateien gefunden.")}</p>}{selectedFile && <div className="access-card"><b>{selectedFile}</b>{ngramChoices.length>0&&<label className="field">{t("n-Gram-Zusatzdatei")}<select value={ngramFile} onChange={event=>setNgramFile(event.target.value)}><option value="">{t("Automatisch erkennen")}</option>{ngramChoices.map(file=><option key={file.path} value={file.path}>{file.path}</option>)}</select></label>}<label className="field">{t("Vision-Zusatzdatei (optional)")}<select value={projector} onChange={e=>setProjector(e.target.value)}><option value="">{t("Keine")}</option>{localProjectors.map(f=><option key={f.path} value={f.path}>{f.path}</option>)}</select></label><button className="button" disabled={busy} onClick={()=>void createLocal()}>{t("Modell zum Server hinzufügen")}</button><p className="hint">{t("Bei mehrteiligen Modellen den ersten Teil wählen; alle Teile müssen im selben Ordner liegen. Eine passende mmproj-Datei kann ergänzt werden. Fähigkeiten und Kompatibilität werden dadurch nicht automatisch als getestet angenommen.")}</p></div>}</div></div></>}
+    </div><div className="profile-layout"><div className="profiles" tabIndex={0} role="region" aria-label={t("Meine Modelle – scrollbar")}>{data?.profiles.map(p=><button key={p.id} className={`profile ${current?.id===p.id?"chosen":""}`} onClick={()=>{setSelected(p.id);if(libraryDetailRef.current)libraryDetailRef.current.scrollTop=0}}><div className="model-icon"><Boxes size={18}/></div><div><b title={p.id}>{profileDisplayLabel(p)}</b><small>{profileRuntimeName(p.runtime)} · {gb(p.size)} · {label(p.state)}</small></div><ChevronRight size={16}/></button>) ?? <div className="empty">{t("Keine Verbindung zum Server.")}</div>}</div><div className="library-detail" ref={libraryDetailRef} tabIndex={0} role="region" aria-label={t("Meine Modelldetails – scrollbar")}>{current && <div className="detail"><div className="eyebrow">{t("PROFILDETAILS")}</div><div className="model-detail-heading"><h2>{profileDisplayLabel(current)}</h2><button className="icon-button model-gear" title={t("Modelleinstellungen")} aria-label={t("Einstellungen für {0}", [current.id])} disabled={busy} onClick={()=>void openProfileSettings(current.id)}><Settings size={18}/></button></div><span className="pill"><i className={current.state==="loaded"?"dot on":"dot"}/>{current.fileMissing?t("Modelldatei fehlt"):current.gpuAssignmentMissing?t("GPU neu zuordnen"):label(current.state)}</span>{profileSettings?.id===current.id && <ModelSettingsDialog serverRoot={root} offline={!data?.apiAvailable} reasoningCapability={current.confirmedCapabilities?.reasoning} cachePath={currentPromptCache?.path} gpuChoices={activeGpuMode==="separate"?activeGpuWorkers:undefined} sharedGpuChoices={activeGpuMode==="shared"?activeGpuWorkers:undefined} id={profileSettings.id} original={profileSettings.original} draft={profileSettings.draft} busy={busy} error={errorText(profileError,language)} draftProgress={draftProgress} projectors={localProjectors.map(f=>f.path)} modelContext={typeof localContext==="number"?localContext:current.modelContext} loadedContext={current.loadedContext} moe={local?.gguf && architecture ? Number(experts)>0 : undefined} visionLikely={current.reported?.vision===true||local?.source?.pipeline==="image-text-to-text"} onChange={draft=>{setProfileError("");setProfileSettings({...profileSettings,draft})}} onSave={()=>void saveProfileSettings()} onClose={()=>{if(!busy){setProfileSettings(null);setProfileError("")}}}/>}<div className="facts"><span>{t(current.path&&isNativeStrata(current.path)?"Modellname (Strata)":"Modellname (GGUF)")}</span><b>{local?.strata?.model ?? g?.["general.name"] ?? g?.["general.basename"] ?? current.path?.split(/[\\/]/).pop() ?? t("Unbekannt")}</b>{ggufVendor && <><span>{t("Anbieter (GGUF)")}</span><b>{ggufVendor}</b></>}{local?.strata?.family ? <><span>{t("Modellfamilie (Strata)")}</span><b>{local.strata.family}</b></> : architecture && <><span>{t("Modellfamilie (GGUF)")}</span><b>{architecture}</b></>}{localType && localType.tone!=="unknown" && <><span>{t("Modelltyp (Hugging Face)")}</span><b>{localType.label}</b></>}{localSource?.repo && <><span>{t("Hugging-Face-Repository")}</span><b>{localSource.repo}</b></>}{g?.["general.license"] && <><span>{t("Lizenz (GGUF)")}</span><b>{g["general.license"]}</b></>}{current.path && <><span>Format</span><b>{isNativeStrata(current.path)?"Strata":"GGUF"}</b></>}<span>{t("API-Modell-ID")}</span><b>{current.id}</b><span>{t("Laufzeit")}</span><b>{profileRuntimeName(current.runtime)}</b>{current.confirmedCapabilities?.reasoning !== undefined && <><span>{t("Nachdenken (Reasoning)")}</span><b>{reasoningSummary(current.confirmedCapabilities.reasoning,current.reasoningDefault)}</b></>}<span>{t("Profile dieser Datei")}</span><b>{current.path ? data?.profiles.filter(p=>p.path && normalizePath(p.path)===normalizePath(current.path!)).map(p=>p.id).join(", ") || t("Unbekannt") : t("Unbekannt")}</b><span>{t("Datei")}</span><b className="path">{current.path ?? t("Unbekannt")}</b><span>{t("Dateigröße")}</span><b>{gb(current.size)}</b><span>{t("Konfigurierter Profilkontext")}</span><b>{contextTokenCount(current.configuredContext)}</b><span>{t("Geladener Profilkontext")}</span><b>{current.loadedContext==null?t("Nicht geladen oder unbekannt"):contextTokenCount(current.loadedContext)}</b><span>{t("Modellkontext (Metadaten)")}</span><b>{contextTokenCount((typeof localContext==="number"?localContext:null) ?? current.modelContext)}</b>{(current.meta?.n_params!=null || g?.["general.size_label"]) && <><span>{t("Parameter gesamt")}</span><b>{current.meta?.n_params!=null?`${number(current.meta.n_params)} · Server`:t("{0} · GGUF-Größenangabe", [g?.["general.size_label"]])}</b></>}{(experts!=null || activeExperts!=null) && <><span>{t("Experten gesamt / aktiv (GGUF)")}</span><b>{experts ?? "–"} / {activeExperts ?? "–"}</b></>}<span>{t("Quantisierung")}</span><b>{current.meta?.ftype?`${current.meta.ftype} · Server`:quantName?`${quantName} · Dateiname`:t("Unbekannt")}</b><span>{t("Gemessener VRAM-Verbrauch")}</span><b>{t("Nicht gemessen")}</b>{currentStrataFeatures && (currentStrataFeatures.mtp || currentStrataFeatures.loop) && <><span>{t("Vorbereitete Strata-Zusätze")}</span><b>{[currentStrataFeatures.mtp&&"MTP",currentStrataFeatures.loop&&"Loop"].filter(Boolean).join(" · ")}</b></>}</div><div className="capabilities catalog-capabilities">{localMetaPending ? <BadgeProgress label={t("Wird geprüft …")}/> : modelDetailBadges(localSource?.pipeline,localSource?.tags,{...localCard,profileSchema:true,reported:current.reported,confirmed:current.confirmedCapabilities,template:current.embeddedTemplate===false?undefined:local?.template,projector:currentStrataFeatures?.vision?"configured":current.configuredProjector?(current.configuredProjectorPresent===false?"unreadable":"configured"):"missing"}).map(b=><CatalogBadge key={b.label} badge={b}/>)}</div><p className="hint">{t("Serverangaben gelten für das geladene Profil. Hub-Angaben und Zusatzdateien geben Hinweise zur Modelldatei.")}</p><div className="buttons"><button className="button" disabled={busy||!data?.apiAvailable||current.fileMissing||current.gpuAssignmentMissing||current.state==="loaded"} onClick={()=>void run("model_action","load")}><Play size={15}/>{" "}{t("Laden")}</button><button className="button" disabled={busy||!(["loaded","sleeping"].includes(current.state))} onClick={()=>void run("model_action","unload")}><Square size={15}/>{" "}{t("Entladen")}</button><button className="button" disabled={cacheBusy||!currentPromptCache?.bytes} onClick={()=>void clearPromptCache(current.id)}>{t("Cache löschen")}</button><button className="button danger-button model-delete-button" disabled={busy||!current.path||(!data?.apiAvailable&&!current.fileMissing)} onClick={()=>void removeSelectedModel(current.id)}>{t(current.fileMissing?"Profil entfernen":"Modell löschen")}</button></div>{current.path && !current.fileMissing && current.runtime!=="strata" && strataImportActions(current.path)}</div>}<div className="divider"/><div className="section-title"><div><h2>{t("Noch nicht zum Server hinzugefügt")}</h2><p>{t("Suche im gewählten Modellordner; vorhandene Dateien werden nicht verändert.")}</p></div><div className="bulk-actions"><button className="button" disabled={busy||!modelRoot||!!scanError} onClick={()=>void addAllLocal()}>{t("Alle Modelle hinzufügen")}</button><button className="button" disabled={scanningModelRoot===modelRoot} onClick={()=>void scanFiles()}>{t("Aktualisieren")}</button></div></div>{scanningModelRoot===modelRoot && <BadgeProgress label={t("Modellordner wird geprüft …")}/>}<label className="field">{t("Modellordner")}<input value={modelRoot} readOnly aria-label={t("Modellordner (in Einstellungen ändern)")}/></label>{storageInfo}{scanError && <p>{errorText(scanError,language)}</p>}{unusedFiles.map(f=><div key={f.path} className="file-row"><div><b>{f.path}</b><small>{gb(f.size)} · {isNativeStrata(f.path)?"Strata":isDraftFile(f.path)?t("Vermutlich EAGLE-/Draft-Zusatzmodell"):f.infoError?t("Modellinformationen fehlerhaft"):f.modelTask?t("{0} · Hugging Face", [modelType(f.modelTask).label]):(data?.apiAvailable?t("Modelltyp unbekannt · noch keinem Profil zugeordnet"):t("Modelltyp unbekannt"))}</small></div><button type="button" className="button file-add-icon" title={t("Modell zum Server hinzufügen")} aria-label={t("{0} zum Server hinzufügen", [f.path])} disabled={busy||!data||!!f.infoError||!!(f.modelTask&&!canChat(f.modelTask))||isDraftFile(f.path)||(/-(\d{5})-of-\d{5}\.gguf$/i.exec(f.path)?.[1] ?? "00001")!=="00001"} onClick={()=>selectLocal(f.path)}><Plus size={18} aria-hidden="true"/></button></div>)}{!scanError && !data?.apiAvailable && unusedFiles.length>0 && <p>{t("Zum Laden hinzugefügter Modelle den Server starten.")}</p>}{currentScan && scanningModelRoot!==modelRoot && !scanError && !unusedFiles.length && <p>{t("Keine weiteren GGUF-Dateien gefunden.")}</p>}{selectedFile && <div className="access-card"><b>{selectedFile}</b>{strataImportActions(selectedFile)}{!isNativeStrata(selectedFile)&&<>{ngramChoices.length>0&&<label className="field">{t("n-Gram-Zusatzdatei")}<select value={ngramFile} onChange={event=>setNgramFile(event.target.value)}><option value="">{t("Automatisch erkennen")}</option>{ngramChoices.map(file=><option key={file.path} value={file.path}>{file.path}</option>)}</select></label>}<label className="field">{t("Vision-Zusatzdatei (optional)")}<select value={projector} onChange={e=>setProjector(e.target.value)}><option value="">{t("Keine")}</option>{localProjectors.map(f=><option key={f.path} value={f.path}>{f.path}</option>)}</select></label><button className="button" disabled={busy} onClick={()=>void createLocal()}>{t("Modell zum Server hinzufügen")}</button><p className="hint">{t("Bei mehrteiligen Modellen den ersten Teil wählen; alle Teile müssen im selben Ordner liegen. Eine passende mmproj-Datei kann ergänzt werden. Fähigkeiten und Kompatibilität werden dadurch nicht automatisch als getestet angenommen.")}</p></>}</div>}</div></div></>}
     {tab==="API & Zugang" && <><div className="eyebrow">{t("VERBINDUNG")}</div><h1>{t("API & Zugang")}</h1><p>{t("Endpunkte und Schlüssel des lokalen Modellservers verwalten.")}</p>
     <div className="access-card"><div className="section-title"><div><h2>{t("API-Zugriff")}</h2><p>{t("Unabhängig einschalten und die Netzwerkadresse festlegen. Änderungen starten den Server neu.")}</p></div></div>{networkSettings && <><label className="toggle-row"><input type="checkbox" checked={networkSettings.localEnabled} onChange={e=>setNetworkSettings({...networkSettings,localEnabled:e.target.checked})}/>{" "}{t("Zugriff auf diesem PC (127.0.0.1)")}</label><label className="toggle-row"><input type="checkbox" checked={networkSettings.lanEnabled} onChange={e=>setNetworkSettings({...networkSettings,lanEnabled:e.target.checked})}/>{" "}{t("Zugriff im privaten Netzwerk")}</label><div className="network-inputs"><label>{t("Netzwerkadresse")}<input value={networkSettings.lanAddress} onChange={e=>setNetworkSettings({...networkSettings,lanAddress:e.target.value})}/></label><label>{t("HTTP-Port")}<input type="number" min="1024" max="65535" value={networkSettings.httpPort} onChange={e=>setNetworkSettings({...networkSettings,httpPort:Number(e.target.value)})}/></label><label>{t("HTTPS-Port")}<input type="number" min="1024" max="65535" value={networkSettings.httpsPort} onChange={e=>setNetworkSettings({...networkSettings,httpsPort:Number(e.target.value)})}/></label></div><button className={`primary ${busy?"busy-preserve":""}`} disabled={busy} onClick={()=>void saveNetwork()}>{t("Zugriff übernehmen")}</button><p className="hint">{t("Beim erstmaligen Netzwerkzugriff fragt Windows nach Administratorrechten für die Firewallregel. HTTPS benötigt ein zur gewählten IP passendes Zertifikat.")}</p></>}</div><div className="divider"/>
     <div className="section-title"><div><h2>{t("Endpunkte")}</h2><p>{t("Die Erreichbarkeit wird lokal geprüft. LAN-Freigabe und Clientvertrauen werden separat geprüft.")}</p></div></div>
@@ -1095,16 +1267,21 @@ function App() {
       </form>
     </div><div className="divider"/><h2>{t("Windows-Start & Infobereich")}</h2><p>{t("Beim Schließen des Fensters bleibt die App im Infobereich neben der Uhr. Über das Symbol kannst du sie wieder öffnen, den Server steuern oder die App beenden. Der Server läuft auch nach dem Beenden der App weiter.")}</p>{startup && startup.configAvailable!==false ? <><label className="toggle-row"><input type="checkbox" checked={startup.appStart} onChange={e=>setStartup({...startup,appStart:e.target.checked})}/>{" "}{t("App bei Windows-Anmeldung öffnen")}</label><label className="toggle-row"><input type="checkbox" checked={startup.serverStart} onChange={e=>setStartup({...startup,serverStart:e.target.checked})}/>{" "}{t("Modellserver bei Windows-Anmeldung starten")}</label><p className="hint">{t("Ist nur der Serverstart aktiviert, startet die Hintergrund-App mit Infobereichssymbol ohne offenes Hauptfenster. Die Aufgabe läuft unter deinem Windows-Benutzerkonto.")}</p>{(startup.appStart||startup.serverStart)&&!startup.taskRegistered&&<div className="alert">{t("Die Windows-Aufgabe ist nicht eingerichtet oder passt nicht zu dieser App. Bitte Autostart übernehmen.")}</div>}<button className="button" disabled={settingsBusy} onClick={()=>void saveStartup()}>{t("Autostart übernehmen")}</button></>:<p>{(startupError||startup?.configAvailable===false)?t("Autostartstatus nicht verfügbar."):t("Autostartstatus wird gelesen …")}</p>}<div className="divider"/><h2>{t("Modellbetrieb")}</h2>{modelLifecycle?<><label className="toggle-row"><input type="checkbox" checked={modelLifecycle.loadLastModel} onChange={e=>setModelLifecycle({...modelLifecycle,loadLastModel:e.target.checked})}/>{" "}{t("Beim Serverstart das zuletzt geladene Modell laden")}</label><label className="field">{t("Modell bei Inaktivität entladen")}<select aria-label={t("Modell bei Inaktivität entladen")} value={modelLifecycle.idleMinutes} onChange={e=>setModelLifecycle({...modelLifecycle,idleMinutes:Number(e.target.value)})}><option value={0}>{t("Nie")}</option><option value={5}>{t("Nach 5 Minuten")}</option><option value={15}>{t("Nach 15 Minuten")}</option><option value={30}>{t("Nach 30 Minuten")}</option><option value={60}>{t("Nach 1 Stunde")}</option><option value={120}>{t("Nach 2 Stunden")}</option></select></label><p className="hint">{t("Nach der gewählten Ruhezeit wird das Modell aus dem Speicher entladen. Bei einer neuen Anfrage lädt es automatisch wieder. Laufende Antworten werden nicht unterbrochen.")}</p><button className="button" disabled={settingsBusy} onClick={()=>void saveModelLifecycle()}>{t("Modellbetrieb übernehmen")}</button><p className="hint">{t("Die Änderungen gelten beim nächsten Serverstart.")}</p></>:<p>{t("Modelleinstellungen werden gelesen …")}</p>}<div className="divider"/><AppUpdateSettings update={nmsUpdate} checking={nmsUpdateBusy} installing={nmsInstalling} progress={nmsProgress} installBlocked={runtimeInstalling!==null} onCheck={()=>void checkNmsUpdate()} onInstall={()=>void installNmsUpdate()} />
     <div className="divider"/>
-    <RuntimeUpdateSettings update={runtimeUpdate} missing={cudaMissing || (!activeGpuWorkers.length && runtimeMissing)} busy={!root||runtimeUpdateBusy||runtimeInstalling!==null} installBlocked={nmsInstalling}
-      checking={runtimeUpdateBusy} failed={selectedRuntimeCheck?.failed??false} installing={runtimeInstalling} progress={runtimeProgress} onCheck={()=>{void checkRuntimeUpdate();void refreshGpuConfiguration()}}
+    <RuntimeUpdateSettings serverRoot={root} strataOffer={strataStatus?.offer??null} strataError={errorText(strataStatus?.error??"",language)} update={runtimeUpdate} missing={cudaMissing || (!activeGpuWorkers.length && runtimeMissing)} busy={!root||runtimeUpdateBusy||!!strataStatus?.pending||runtimeInstalling!==null} installBlocked={nmsInstalling}
+      checking={runtimeUpdateBusy||!!strataStatus?.pending} strataChecking={!!strataStatus?.pending} failed={selectedRuntimeCheck?.failed??false} installing={runtimeInstalling} progress={runtimeProgress} onCheck={()=>{checkAllRuntimeUpdates();void refreshGpuConfiguration()}}
       onInstall={component=>void installRuntimeUpdate(component)} onInstallAll={()=>void installRuntimeUpdate("all")} />
     <div className="divider"/><MemoryPolicySettings serverRoot={root} disabled={!root||settingsBusy||busy} />
     <div className="divider"/><LogRetentionSettings serverRoot={root} disabled={!root||settingsBusy||busy} confirmAction={confirmAction} />
     {gpuConfiguration && <><div className="divider"/><GpuModeSettings key={root+JSON.stringify(gpuConfiguration.settings)}
       configuration={gpuConfiguration} busy={gpuSettingsBusy || busy || runtimeInstalling!==null || nmsInstalling}
       onRefresh={()=>void refreshGpuConfiguration()} onSave={settings=>void saveGpuConfiguration(settings)}/></>}<div className="divider"/><h2>Hugging Face</h2><label className="field">{t("Hugging-Face-Token (optional)")}<input type="password" autoComplete="off" value={hfToken} onChange={e=>{setHfToken(e.target.value);setHfTokenSaved(false)}} placeholder={t("Für zugangsbeschränkte Modelle")}/></label><p className="hint">{hfTokenSaved?t("Token ist für dein Windows-Benutzerkonto geschützt gespeichert."):t("Das Token wird erst mit Speichern dauerhaft für dein Windows-Benutzerkonto geschützt abgelegt.")}</p><div className="buttons"><button className="button" disabled={settingsBusy||!hfToken.trim()} onClick={()=>void saveToken()}>{t("Token speichern")}</button><button className="button" disabled={settingsBusy||!hfTokenStored} onClick={()=>void clearToken()}>{t("Token entfernen")}</button></div></>}
-    {tab==="Modellkatalog" && <><div className="eyebrow">HUGGING FACE</div><h1>{t("Modellkatalog")}</h1><p>{t("GGUF-Repositories durchsuchen und Dateiinformationen ansehen. Ergebnisse von Hugging Face werden in Schritten zu je 30 geladen. Der Herausgeber ist nicht automatisch der ursprüngliche Modellhersteller.")}</p><form className="hub-search" onSubmit={e=>{e.preventDefault();void searchHub();}}><input placeholder={t("Modelle suchen, z. B. Qwen")} value={query} onChange={e=>setQuery(e.target.value)} /><select aria-label={t("Modelltyp filtern")} value={hubTask} onChange={e=>setHubTask(e.target.value)}><option value="">{t("Alle Modelltypen")}</option><option value="text-generation">{t("Textgenerierung")}</option><option value="image-text-to-text">{t("Bild + Text")}</option><option value="feature-extraction">Embeddings</option><option value="sentence-similarity">{t("Textähnlichkeit")}</option><option value="automatic-speech-recognition">{t("Sprache → Text")}</option><option value="text-to-audio">{t("Text → Audio")}</option><option value="text-to-image">{t("Bildgenerierung")}</option></select><PublisherFilter value={hubAuthor} onChange={setHubAuthor}/><select className="hub-sort" aria-label={t("Ergebnisse sortieren")} value={hubSort} onChange={e=>setHubSort(e.target.value)}><option value="downloads">{t("Meiste Downloads")}</option><option value="likes">{t("Meiste Likes")}</option><option value="lastModified">{t("Zuletzt aktualisiert")}</option><option value="createdAt">{t("Neueste Modelle")}</option></select><button className="primary" disabled={hubLoading}>{t("Suchen")}</button></form>
-      <div className="hub-capability-filters" role="group" aria-label={t("Modellfähigkeiten")}>
+    {tab==="Modellkatalog" && <><div className="eyebrow">HUGGING FACE</div><h1>{t("Modellkatalog")}</h1><p>{t("GGUF- und Strata-Modelle auf Hugging Face suchen. Mit einer vollständigen Repository-ID öffnest du das Paket direkt.")}</p><form className="hub-search" onSubmit={e=>{e.preventDefault();void searchHub();}}><input placeholder={t("Modelle suchen, z. B. Qwen")} value={query} onChange={e=>setQuery(e.target.value)} /><select aria-label={t("Modelltyp filtern")} disabled={hubFormat==="strata"} value={hubTask} onChange={e=>setHubTask(e.target.value)}><option value="">{t("Alle Modelltypen")}</option><option value="text-generation">{t("Textgenerierung")}</option><option value="image-text-to-text">{t("Bild + Text")}</option><option value="feature-extraction">Embeddings</option><option value="sentence-similarity">{t("Textähnlichkeit")}</option><option value="automatic-speech-recognition">{t("Sprache → Text")}</option><option value="text-to-audio">{t("Text → Audio")}</option><option value="text-to-image">{t("Bildgenerierung")}</option></select><PublisherFilter value={hubAuthor} onChange={setHubAuthor}/><select className="hub-sort" aria-label={t("Ergebnisse sortieren")} value={hubSort} onChange={e=>setHubSort(e.target.value)}><option value="downloads">{t("Meiste Downloads")}</option><option value="likes">{t("Meiste Likes")}</option><option value="lastModified">{t("Zuletzt aktualisiert")}</option><option value="createdAt">{t("Neueste Modelle")}</option></select><button className="primary" disabled={hubLoading}>{t("Suchen")}</button></form>
+      <div className="hub-capability-filters" role="group" aria-label={t("Katalogfilter")}>
+        <label className="hub-format">{t("Modellformat")}
+          <select value={hubFormat} onChange={event=>setHubFormat(event.target.value==="strata"?"strata":"gguf")}>
+            <option value="gguf">GGUF</option><option value="strata">Strata</option>
+          </select>
+        </label>
         {hubCapabilities.map(([key, name]) =>
           <ToggleSwitch key={key} label={t(name)} checked={capabilityFilter[key]}
             onChange={checked => setCapabilityFilter(previous => ({...previous, [key]:checked}))} />)}
@@ -1121,8 +1298,39 @@ function App() {
             }}>
             <ExternalLink size={14} aria-hidden="true"/>{t("Auf Hugging Face öffnen")}
           </a>}
-        </div>{detailModelBadge&&detailModelBadge.tone!=="unknown"&&<div className="badge-row catalog-heading"><CatalogBadge badge={detailModelBadge}/></div>}<p className="catalog-explainer">{t("Die Katalogangaben stammen von Hugging Face. Ob die GGUF-Datei auf deinem Server läuft, hängt von der Laufzeit und der Hardware ab.")}</p>{storageInfo}<ModelPackagePicker key={detail.id} repo={detail.id} revision={detail.revision} files={detail.files} pipeline={detail.pipeline} tags={detail.tags} incomplete={detail.limitReached} gated={!!detail.gated} hasToken={!!hfToken.trim()} busy={downloadStarting} slotsFull={downloadSlotsFull} variant={variant} projector={packageProjector} onVariant={v=>{setVariant(v);setPackageProjector("")}} onProjector={setPackageProjector} onDownload={externalWeights=>void startPackage({repo:detail.id,revision:detail.revision,modelFile:variant,projectorFile:packageProjector||null,...(externalWeights.length&&{externalWeights}),modelRoot,serverRoot:root})}/><div className="facts"><span>{t("Herausgeber")}</span><b>{detail.id.split("/")[0]}</b>{(detail.card?.base_model || detail.baseModel) && <><span>{t("Basismodell laut Modellkarte")}</span><b>{String(detail.card?.base_model ?? detail.baseModel?.repo)}</b></>}{typeof detail.card?.license==="string" && <><span>{t("Lizenz laut Modellkarte")}</span><b>{detail.card.license}</b></>}{detail.gated!=null && <><span>{t("Zugang")}</span><b>{detail.gated ? t("Eingeschränkt – Freigabe und Anmeldung nötig") : t("Laut Hub offen")}</b></>}{detail.gguf?.architecture && <><span>{t("Familie laut Hub")}</span><b>{detail.gguf.architecture}</b></>}{detail.gguf?.total!=null && <><span>{t("Parameter gesamt laut Hub")}</span><b>{number(detail.gguf.total)}</b></>}{detail.gguf?.context_length!=null && <><span>{t("Modellkontext laut Hub")}</span><b>{contextTokenCount(detail.gguf.context_length)}</b></>}<span>Revision</span><b>{detail.revision}</b></div><div className="capabilities catalog-capabilities">{modelDetailBadges(detail.pipeline,detail.tags,{...detailCard,catalog:true,projector:variant&&!detail.limitReached?(projectorFiles(detail.files,variant).some(file=>file.size>0&&/^[a-f0-9]{64}$/i.test(file.sha256??""))?"available":"unavailable"):undefined}).map(b=><CatalogBadge key={b.label} badge={b}/>)}</div><label className="field">{t("Modellordner")}<input value={modelRoot} readOnly aria-label={t("Modellordner (in Einstellungen ändern)")}/></label>{storageInfo}<details className="individual-files"><summary>{t("Alle GGUF-Dateien einzeln anzeigen (erweitert)")}</summary><h2>{t("GGUF-Dateien")}</h2><p className="file-guide">{t("Die Dateien sind oft verschiedene Quantisierungen desselben Modells. Für einen ersten Test meist")}{" "}<b>{t("eine")}</b>{" "}{t("passende Einzeldatei auswählen; Q4_K_M ist häufig ein guter Einstieg. „Teil x von y“ bedeutet, dass alle Teile benötigt werden. Vision-/Draft-Zusatzdateien ersetzen das Hauptmodell nicht. Dateigröße ist nicht gleich VRAM-Bedarf: Kontext und Laufzeit benötigen zusätzlich Speicher.")}</p>{detail.limitReached && <p>{t("Die Dateiliste ist möglicherweise unvollständig.")}</p>}{detail.files.length===0 && <p>{t("Keine GGUF-Dateien gefunden.")}</p>}{detail.files.map(f=><div className="file-row" key={f.path}><div><b>{f.path}</b><small>{gb(f.size)} · GGUF · {f.path.match(/(?:UD-)?(?:IQ[0-9]+_[A-Za-z0-9_]+|Q[0-9]+_[A-Za-z0-9_]+)/i)?.[0] ?? t("Quantisierung unbekannt")} · {f.sha256?t("SHA-256 verfügbar"):t("Keine SHA-256-Prüfsumme")}{/mmproj/i.test(f.path)?t(" · Vision-Zusatzdatei"):""}{isDraftFile(f.path)?t(" · Vermutlich EAGLE-/Draft-Zusatzmodell"):""}{/\d{5}-of-\d{5}/i.test(f.path)?t(" · Mehrteilige Datei"):""}</small><small className="quant-hint">{quantizationHint(f.path)}</small><div className="badge-row file-badges">{fileBadges(f.path).map(b=><CatalogBadge key={b.label} badge={b}/>)}</div></div><button className="button" disabled={downloadStarting||downloadSlotsFull||!f.sha256||(!!detail.gated&&!hfToken.trim())} onClick={()=>void startDownload(f.path)}>{downloadStarting?t("Wird vorbereitet …"):"Download"}</button></div>)}<p className="hint">{t("Eingeschränkte Modelle benötigen eine Freigabe bei Hugging Face und ein passendes Token. Das Token wird nicht gespeichert. Mehrteilige Modelle: jeden Teil einzeln herunterladen; sie werden nach Prüfung aller Teile gemeinsam erkannt. Eine passende Vision-Zusatzdatei muss bei Einzeldownloads separat heruntergeladen und zugeordnet werden.")}</p></details>{detail.readme && <details><summary>{t("Modellkarte anzeigen")}</summary><pre className="model-card">{detail.readme}</pre></details>}</>:<div className="empty">{t("Wähle ein Suchergebnis für Details und Dateien.")}</div>}</div></div></>}
-{tab==="Aktivität" && <><div className="eyebrow">{t("PROTOKOLL")}</div><h1>{t("Aktivität")}</h1><p>{t("Modellbetrieb und ausgewählte API-Ereignisse. Diese Ansicht zeigt keine Chat-Inhalte oder Schlüssel.")}</p>{gpuLiveOverview ?? <div className="quick-grid"><div className="access-card"><b>{t("Modellbetrieb")}</b><p>{loaded ? `${profileDisplayLabel(loaded)} · ${loaded.state==="sleeping"?t("Ruhezustand"):loaded.slotBusy===true?t("In Bearbeitung"):loaded.slotBusy===false?t("Bereit"):t("Belegung unbekannt")}` : t("Kein Modell geladen")}</p></div><div className="access-card"><b>{t(data?.info?.gpus ? "NVIDIA-Auslastung" : "GPU-Auslastung")}</b><p>{gpu ? t("{0} % · VRAM {1} / {2} GiB", [gpu.gpuPercent, (gpu.vramUsedMiB/1024).toFixed(1), (gpu.vramTotalMiB/1024).toFixed(1)]) : t("Nicht verfügbar")}</p><p>{t("Gesamte Grafikkarte, einschließlich anderer Programme")}</p></div></div>}<p className="hint">{t("Momentaufnahme · Aktualisierung etwa alle fünf Sekunden. Modell-ID und Tokenzahlen erscheinen, soweit die Anfrage und die Serverantwort sie liefern. Ältere Einträge enthalten diese Daten nicht.")}</p><label className="activity-filter">{t("Ereignisse anzeigen")}{" "}<select aria-label={t("Ereignisse filtern")} value={activityFilter} onChange={e=>setActivityFilter(e.target.value)}><option value="all">{t("Alle Ereignisse")}</option><option value="api">{t("API-Anfragen")}</option><option value="server">{t("Server & Modell")}</option></select></label>{activityFilter!=="server" && <ApiRequestLog events={apiEvents} serverRoot={root}/>}{activityFilter!=="api" && <><h2 className="activity-section">{t("Server & Modell")}</h2><div className="log">{(events.length || appEvents.length) ? [...events,...appEvents].map((e,i)=><div key={i}>{e}</div>) : <div>{t("Keine unterstützten Ereignisse verfügbar.")}</div>}</div><p className="hint">{t("Modell- und Serverereignisse sind gefiltert; einige Serverzeiten bezeichnen die Laufzeit des Prozesses.")}</p></>}</>}{tab==="Downloads" && <>
+        </div>{detailModelBadge&&detailModelBadge.tone!=="unknown"&&<div className="badge-row catalog-heading"><CatalogBadge badge={detailModelBadge}/></div>}<p className="catalog-explainer">{t("Die Katalogangaben stammen von Hugging Face. Ob das Modell auf deinem Server läuft, hängt von der Laufzeit und der Hardware ab.")}</p>{storageInfo}<ModelPackagePicker key={detail.id} repo={detail.id} revision={detail.revision} files={detail.files} pipeline={detail.pipeline} tags={detail.tags} incomplete={detail.limitReached} gated={!!detail.gated} hasToken={!!hfToken.trim()} busy={downloadStarting} slotsFull={downloadSlotsFull} variant={variant} projector={packageProjector} onVariant={v=>{setVariant(v);setPackageProjector("")}} onProjector={setPackageProjector} onDownload={(externalWeights,strataProfile)=>void startPackage({repo:detail.id,revision:detail.revision,modelFile:variant,projectorFile:packageProjector||null,...(externalWeights.length&&{externalWeights}),...(strataProfile&&{strataProfile}),modelRoot,serverRoot:root})}/><div className="facts"><span>{t("Herausgeber")}</span><b>{detail.id.split("/")[0]}</b>{(detail.card?.base_model || detail.baseModel) && <><span>{t("Basismodell laut Modellkarte")}</span><b>{String(detail.card?.base_model ?? detail.baseModel?.repo)}</b></>}{typeof detail.card?.license==="string" && <><span>{t("Lizenz laut Modellkarte")}</span><b>{detail.card.license}</b></>}{detail.gated!=null && <><span>{t("Zugang")}</span><b>{detail.gated ? t("Eingeschränkt – Freigabe und Anmeldung nötig") : t("Laut Hub offen")}</b></>}{detail.gguf?.architecture && <><span>{t("Familie laut Hub")}</span><b>{detail.gguf.architecture}</b></>}{detail.gguf?.total!=null && <><span>{t("Parameter gesamt laut Hub")}</span><b>{number(detail.gguf.total)}</b></>}{detail.gguf?.context_length!=null && <><span>{t("Modellkontext laut Hub")}</span><b>{contextTokenCount(detail.gguf.context_length)}</b></>}<span>Revision</span><b>{detail.revision}</b></div><div className="capabilities catalog-capabilities">{modelDetailBadges(detail.pipeline,detail.tags,{...detailCard,catalog:true,projector:variant&&!detail.limitReached?(projectorFiles(detail.files,variant).some(file=>file.size>0&&/^[a-f0-9]{64}$/i.test(file.sha256??""))?"available":"unavailable"):undefined}).map(b=><CatalogBadge key={b.label} badge={b}/>)}</div><label className="field">{t("Modellordner")}<input value={modelRoot} readOnly aria-label={t("Modellordner (in Einstellungen ändern)")}/></label>{storageInfo}<details className="individual-files"><summary>{t("Dateien einzeln anzeigen (erweitert)")}</summary><h2>{t("Paketdateien")}</h2><p className="file-guide">{t("Die Dateien sind oft verschiedene Quantisierungen desselben Modells. Für einen ersten Test meist")}{" "}<b>{t("eine")}</b>{" "}{t("passende Einzeldatei auswählen; Q4_K_M ist häufig ein guter Einstieg. „Teil x von y“ bedeutet, dass alle Teile benötigt werden. Vision-/Draft-Zusatzdateien ersetzen das Hauptmodell nicht. Dateigröße ist nicht gleich VRAM-Bedarf: Kontext und Laufzeit benötigen zusätzlich Speicher.")}</p>{detail.limitReached && <p>{t("Die Dateiliste ist möglicherweise unvollständig.")}</p>}{detail.files.length===0 && <p>{t("Keine Paketdateien gefunden.")}</p>}{detail.files.map(f=><div className="file-row" key={f.path}><div><b>{f.path}</b><small>{gb(f.size)} · {isNativeStrata(f.path)?"Strata":"GGUF"} · {f.path.match(/(?:UD-)?(?:IQ[0-9]+_[A-Za-z0-9_]+|Q[0-9]+_[A-Za-z0-9_]+)/i)?.[0] ?? t("Quantisierung unbekannt")} · {f.sha256?t("SHA-256 verfügbar"):t("Keine SHA-256-Prüfsumme")}{/mmproj/i.test(f.path)?t(" · Vision-Zusatzdatei"):""}{isDraftFile(f.path)?t(" · Vermutlich EAGLE-/Draft-Zusatzmodell"):""}{/\d{5}-of-\d{5}/i.test(f.path)?t(" · Mehrteilige Datei"):""}</small><small className="quant-hint">{quantizationHint(f.path)}</small><div className="badge-row file-badges">{fileBadges(f.path).map(b=><CatalogBadge key={b.label} badge={b}/>)}</div></div><button className="button" disabled={downloadStarting||downloadSlotsFull||!f.sha256||(!!detail.gated&&!hfToken.trim())} onClick={()=>void startDownload(f.path)}>{downloadStarting?t("Wird vorbereitet …"):"Download"}</button></div>)}<p className="hint">{t("Eingeschränkte Modelle benötigen eine Freigabe bei Hugging Face und ein passendes Token. Das Token wird nicht gespeichert. Mehrteilige Modelle: jeden Teil einzeln herunterladen; sie werden nach Prüfung aller Teile gemeinsam erkannt. Eine passende Vision-Zusatzdatei muss bei Einzeldownloads separat heruntergeladen und zugeordnet werden.")}</p></details>{detail.readme && <details><summary>{t("Modellkarte anzeigen")}</summary><pre className="model-card">{detail.readme}</pre></details>}</>:<div className="empty">{t("Wähle ein Suchergebnis für Details und Dateien.")}</div>}</div></div></>}
+{showMonitoring && <>
+      <h1>{t("Monitoring")}</h1>
+      <div className="monitoring-views" role="group" aria-label={t("Monitoring-Ansicht")}>
+        <button type="button" className="button" aria-pressed={monitoringLive} onClick={()=>setMonitorView("live")}>{t("Live")}</button>
+        <button type="button" className="button" aria-pressed={monitoringRequests} onClick={()=>setMonitorView("requests")}>{t("Anfragen")}</button>
+        <button type="button" className="button" aria-pressed={monitoringLogs} onClick={()=>{setMonitorRequest("");setMonitorView("logs")}}>{t("Anfragen & Logs")}</button>
+      </div>
+      {monitoringLive && <Monitoring key={root} modelRoot={modelRoot} status={monitorStatus} profiles={profiles} rates={samples}
+        gpus={activeGpus} adapters={gpuAdapters} legacyGpu={legacyGpu} apiEvents={apiEvents} cache={promptCache} strataProcess={strataProcess}
+        onRequest={id=>{if(id){setActivityFilter("api");setMonitorRequest(id);setMonitorView("logs");}else setMonitorView("requests");
+          document.querySelector(".content")?.scrollTo?.(0,0)}}/>}
+      {monitoringRequests && <div className="monitor-request-view">
+        <MonitoringModelStatus profiles={profiles} status={monitorStatus}/>
+        <MonitoringRequests key={root} events={apiEvents}
+          gatewayStartedAt={data?.routerAvailable ? data.gatewayStartedAt : null}
+          onOpen={id=>{setActivityFilter("api");setMonitorRequest(id);setMonitorView("logs");document.querySelector(".content")?.scrollTo?.(0,0)}}/>
+        <MonitoringCache profiles={profiles} events={apiEvents} cache={promptCache}/>
+      </div>}
+      {monitoringLogs && <>
+        <label className="activity-filter">{t("Ereignisse anzeigen")}{" "}
+          <select aria-label={t("Ereignisse filtern")} value={activityFilter} onChange={event=>setActivityFilter(event.target.value)}>
+            <option value="all">{t("Alle Ereignisse")}</option><option value="api">{t("API-Anfragen")}</option><option value="server">{t("Server & Modell")}</option>
+          </select>
+        </label>
+        {activityFilter!=="server" && <ApiRequestLog key={monitorRequest} initialQuery={monitorRequest} events={apiEvents} serverRoot={root}/>}
+        {activityFilter!=="api" && <><h2 className="activity-section">{t("Server & Modell")}</h2>
+          <div className="log">{(events.length || appEvents.length) ? [...events,...appEvents].map((event,index)=><div key={index}>{event}</div>)
+            : <div>{t("Keine unterstützten Ereignisse verfügbar.")}</div>}</div>
+          <p className="hint">{t("Modell- und Serverereignisse sind gefiltert; einige Serverzeiten bezeichnen die Laufzeit des Prozesses.")}</p>
+        </>}
+      </>}
+    </>}{tab==="Downloads" && <>
       <div className="eyebrow">{t("DATEIEN")}</div><h1>Downloads</h1>
       <p>{t("Bis zu zwei Downloads laufen gleichzeitig, solange die App geöffnet ist. Teildateien können später fortgesetzt werden.")}</p>
       {storageInfo}

@@ -151,8 +151,8 @@ mod signed_launch_tests{
  fn signed_worker_blocks_tampering_and_bad_signature_before_launch(){
   let base=std::env::temp_dir().join(format!("nms-signed-launch-{}-{}",std::process::id(),getrandom::u64().unwrap()));std::fs::create_dir(&base).unwrap();
   let exe=base.join("worker.exe");std::fs::copy(std::env::current_exe().unwrap(),&exe).unwrap();
-  let node=r"E:\Development\Tools\NemoryModelServer\node-v24.22.3\node-v24.22.3-win-x64\node.exe";let cli=r"E:\Development\Tools\NemoryModelServer\tauri-cli\node_modules\@tauri-apps\cli\tauri.js";let key=r"E:\Development\Tools\NemoryModelServer\nms-update-signature-test\test.key";
-  let output=crate::background_command(node).arg(cli).args(["signer","sign","--private-key-path",key,"--password","test-only","--app-version","0.1.1"]).arg(&exe).stdin(Stdio::null()).output().unwrap();assert!(output.status.success());
+  let node=crate::test_paths::tool(r"node-v24.22.3\node-v24.22.3-win-x64\node.exe");let cli=crate::test_paths::tool(r"tauri-cli\node_modules\@tauri-apps\cli\tauri.js");let key=crate::test_paths::tool(r"nms-update-signature-test\test.key");
+  let output=crate::background_command(node.to_str().unwrap()).arg(cli).args(["signer","sign","--private-key-path",key.to_str().unwrap(),"--password","test-only","--app-version","0.1.1"]).arg(&exe).stdin(Stdio::null()).output().unwrap();assert!(output.status.success());
   let sig=std::fs::read_to_string(base.join("worker.exe.sig")).unwrap();let public=include_str!("../tests/fixtures/update-test.pub");
   let args=[OsStr::new("--ignored"),OsStr::new("--exact"),OsStr::new("self_install_elevation::signed_launch_tests::signed_worker_fixture")];
   assert!(start_signed_with_verb(&exe,&args,public,"invalid","0.1.1","open").is_err());
@@ -170,7 +170,7 @@ mod signed_uac_tests{
   assert!(crate::self_install_machine::elevated().unwrap());
   let exe=std::env::current_exe().unwrap();let base=exe.parent().unwrap();let trace=base.join("failure.txt");std::panic::set_hook(Box::new(move|e|{let _=std::fs::write(&trace,e.to_string());}));
   assert!(base.file_name().unwrap().to_string_lossy().starts_with("nms-signed-uac-"));
-  assert_eq!(dunce::canonicalize(base.parent().unwrap()).unwrap(),dunce::canonicalize(r"E:\Development\Tools\NemoryModelServer\temp").unwrap());
+  assert_eq!(dunce::canonicalize(base.parent().unwrap()).unwrap(),dunce::canonicalize(std::env::temp_dir()).unwrap());
   let stage_path=dunce::canonicalize(base.join("protected-stage")).unwrap();let stage_parent=Directory::open_root(&stage_path).unwrap();
   let signed=crate::self_install_update_stage::stage_signed(&base.join("signed-fixture.bin"),&stage_parent,&stage_path,include_str!("../tests/fixtures/update-test.pub"),include_str!("../tests/fixtures/update-test.sig"),"0.1.1").unwrap();
   assert!(std::fs::write(signed.path(),b"tampered").is_err());drop(signed);drop(stage_parent);
@@ -200,8 +200,8 @@ mod signed_uac_tests{
   let active=Directory::open_root(&base.join("active")).unwrap();crate::self_install_registry::register(&parent,"Owned",&base.join("active"),"0.1.0",active.identity().unwrap(),&old).unwrap();drop(active);
   std::fs::write(base.join("profile.ini"),b"user profile").unwrap();std::fs::write(base.join("model.gguf"),b"user model").unwrap();
   let exe=base.join("worker.exe");std::fs::copy(std::env::current_exe().unwrap(),&exe).unwrap();
-  let node=r"E:\Development\Tools\NemoryModelServer\node-v24.22.3\node-v24.22.3-win-x64\node.exe";let cli=r"E:\Development\Tools\NemoryModelServer\tauri-cli\node_modules\@tauri-apps\cli\tauri.js";let key=r"E:\Development\Tools\NemoryModelServer\nms-update-signature-test\test.key";
-  let output=crate::background_command(node).arg(cli).args(["signer","sign","--private-key-path",key,"--password","test-only","--app-version","0.1.1"]).arg(&exe).stdin(Stdio::null()).output().unwrap();assert!(output.status.success());
+  let node=crate::test_paths::tool(r"node-v24.22.3\node-v24.22.3-win-x64\node.exe");let cli=crate::test_paths::tool(r"tauri-cli\node_modules\@tauri-apps\cli\tauri.js");let key=crate::test_paths::tool(r"nms-update-signature-test\test.key");
+  let output=crate::background_command(node.to_str().unwrap()).arg(cli).args(["signer","sign","--private-key-path",key.to_str().unwrap(),"--password","test-only","--app-version","0.1.1"]).arg(&exe).stdin(Stdio::null()).output().unwrap();assert!(output.status.success());
   let sig=std::fs::read_to_string(base.join("worker.exe.sig")).unwrap();let public=include_str!("../tests/fixtures/update-test.pub");
   let args=[OsStr::new("--ignored"),OsStr::new("--exact"),OsStr::new("self_install_elevation::signed_uac_tests::signed_elevated_worker_fixture")];
   assert!(start_signed_elevated(&exe,&args,public,"invalid","0.1.1").is_err());
@@ -223,7 +223,7 @@ mod signed_uac_recovery_tests{
  fn fixture_base()->std::path::PathBuf{
   let exe=std::env::current_exe().unwrap();let base=exe.parent().unwrap();
   assert!(base.file_name().unwrap().to_string_lossy().starts_with("nms-uac-recovery-"));
-  assert_eq!(dunce::canonicalize(base.parent().unwrap()).unwrap(),dunce::canonicalize(r"E:\Development\Tools\NemoryModelServer\temp").unwrap());
+  assert_eq!(dunce::canonicalize(base.parent().unwrap()).unwrap(),dunce::canonicalize(std::env::temp_dir()).unwrap());
   base.to_path_buf()
  }
  fn files(app:&[u8])->Vec<PayloadFile>{
@@ -258,8 +258,8 @@ mod signed_uac_recovery_tests{
   let reg=RegKey::predef(HKEY_CURRENT_USER);let regname=format!("Software\\{}",base.file_name().unwrap().to_string_lossy());let(parent,_)=reg.create_subkey_with_flags(&regname,KEY_ALL_ACCESS).unwrap();
   let active=Directory::open_root(&base.join("active")).unwrap();crate::self_install_registry::register(&parent,"Owned",&base.join("active"),"0.1.0",active.identity().unwrap(),&files(b"old")).unwrap();drop(active);
   let exe=base.join("worker.exe");std::fs::copy(std::env::current_exe().unwrap(),&exe).unwrap();
-  let node=r"E:\Development\Tools\NemoryModelServer\node-v24.22.3\node-v24.22.3-win-x64\node.exe";let cli=r"E:\Development\Tools\NemoryModelServer\tauri-cli\node_modules\@tauri-apps\cli\tauri.js";let key=r"E:\Development\Tools\NemoryModelServer\nms-update-signature-test\test.key";
-  assert!(crate::background_command(node).arg(cli).args(["signer","sign","--private-key-path",key,"--password","test-only","--app-version","0.1.1"]).arg(&exe).stdin(Stdio::null()).output().unwrap().status.success());
+  let node=crate::test_paths::tool(r"node-v24.22.3\node-v24.22.3-win-x64\node.exe");let cli=crate::test_paths::tool(r"tauri-cli\node_modules\@tauri-apps\cli\tauri.js");let key=crate::test_paths::tool(r"nms-update-signature-test\test.key");
+  assert!(crate::background_command(node.to_str().unwrap()).arg(cli).args(["signer","sign","--private-key-path",key.to_str().unwrap(),"--password","test-only","--app-version","0.1.1"]).arg(&exe).stdin(Stdio::null()).output().unwrap().status.success());
   let sig=std::fs::read_to_string(base.join("worker.exe.sig")).unwrap();let pubkey=include_str!("../tests/fixtures/update-test.pub");
   let crash=[OsStr::new("--ignored"),OsStr::new("--exact"),OsStr::new("self_install_elevation::signed_uac_recovery_tests::signed_crash_fixture")];
   assert_eq!(start_signed_elevated(&exe,&crash,pubkey,&sig,"0.1.1").unwrap().wait().unwrap(),77);

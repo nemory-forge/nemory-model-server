@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::{path::Path,process::Stdio};
 
 #[derive(Debug)]
-pub struct Ownership { pub router:bool, pub gateway:bool, pub conflict:Option<String>, pub metrics:bool, pub idle_sleep:bool }
+pub struct Ownership { pub router:bool, pub gateway:bool, pub conflict:Option<String>, pub metrics:bool, pub idle_sleep:bool, pub gateway_started_at:Option<String> }
 
 pub fn inspect(root:&str)->Result<Ownership,String>{
  let net=crate::network_control::read(root)?;
@@ -18,7 +18,7 @@ $items=@(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {$_
   $processById[$processId]=Get-CimInstance Win32_Process -Filter ("ProcessId="+$processId) -ErrorAction SilentlyContinue
  }
  $p=$processById[$processId]
- @{port=[int]$_.LocalPort;pid=[int]$_.OwningProcess;name=if($p){$p.Name}else{'Unbekannt'};exe=if($p){$p.ExecutablePath}else{''};args=if($p){$p.CommandLine}else{''}}
+ @{port=[int]$_.LocalPort;pid=[int]$_.OwningProcess;name=if($p){$p.Name}else{'Unbekannt'};exe=if($p){$p.ExecutablePath}else{''};args=if($p){$p.CommandLine}else{''};started=if($p.CreationDate){$p.CreationDate.ToUniversalTime().ToString('o')}}
 })
 ConvertTo-Json -InputObject @($items) -Compress -Depth 3"#;
  let output=crate::background_command("powershell.exe").args(["-NoLogo","-NoProfile","-NonInteractive","-Command",script]).env("NMS_PORTS",active_ports).stdin(Stdio::null()).output().map_err(|_|"Portprüfung konnte nicht gestartet werden.")?;
@@ -29,15 +29,16 @@ ConvertTo-Json -InputObject @($items) -Compress -Depth 3"#;
  let norm=|p:&Path|p.to_string_lossy().replace('/',"\\").to_lowercase();
  let router_exe=norm(&root.join("bin/llama-server.exe"));let preset=norm(&root.join("config/models.ini"));let gateway=norm(&root.join(if net.is_some(){"network-gateway.cjs"}else{"https-proxy.js"}));
  let node=if root.join("runtime/node.exe").is_file()||root.join("config/managed-runtime").is_file(){norm(&root.join("runtime/node.exe"))}else{r"c:\program files\nodejs\node.exe".into()};
- let mut owned_router=false;let mut owned_gateway=false;let mut conflict=None;let mut metrics=false;let mut idle_sleep=false;
+ let mut owned_router=false;let mut owned_gateway=false;let mut conflict=None;let mut metrics=false;let mut idle_sleep=false;let mut gateway_started_at=None;
  for item in list {let port=item["port"].as_u64().unwrap_or(0) as u16;let pid=item["pid"].as_u64();let exe=item["exe"].as_str().unwrap_or("").replace('/',"\\").to_lowercase();let args=item["args"].as_str().unwrap_or("").replace('/',"\\").to_lowercase();
   let is_router=port==router&&pid.is_some()&&pid==router_pid&&exe==router_exe&&args.contains("--models-preset")&&args.contains(&preset);
   let is_gateway=(port==https||(net.is_some()&&port==http))&&pid.is_some()&&pid==gateway_pid&&exe==node&&args.contains(&gateway);
   let managed=port==router&&net.is_some()&&pid.is_some()&&pid==gateway_pid&&exe==node&&args.contains(&gateway)&&args.split_whitespace().any(|v|v=="--gpu-supervisor");
+  if managed || is_gateway {gateway_started_at=item["started"].as_str().map(str::to_owned);}
   if managed {owned_router=true;let behavior=crate::model_lifecycle::read(root)?;idle_sleep=behavior.idle_minutes>0;metrics=idle_sleep;}
   else if is_router{owned_router=true;let parts:Vec<_>=args.split_whitespace().collect();metrics=parts.contains(&"--metrics");idle_sleep=parts.windows(2).any(|w|w[0]=="--sleep-idle-seconds"&&w[1].parse::<i64>().is_ok_and(|v|v>0));}else if is_gateway{owned_gateway=true}else {let name=item["name"].as_str().unwrap_or("Unbekannt");conflict.get_or_insert_with(||format!("Port {port} ist durch {name} (PID {}) belegt und gehört nicht zu dieser Servereinrichtung.",pid.unwrap_or(0)));}
  }
- Ok(Ownership{router:owned_router,gateway:owned_gateway,conflict,metrics,idle_sleep})
+ Ok(Ownership{router:owned_router,gateway:owned_gateway,conflict,metrics,idle_sleep,gateway_started_at})
 }
 pub async fn check(root:String)->Result<Ownership,String>{tauri::async_runtime::spawn_blocking(move||inspect(&root)).await.map_err(|_|"Portprüfung konnte nicht ausgeführt werden.".to_string())?}
 pub async fn require_router(root:&str)->Result<(),String>{let s=check(root.to_owned()).await?;if let Some(e)=s.conflict{return Err(e)}if !s.router{return Err("Der Server dieser Einrichtung läuft nicht oder konnte nicht zugeordnet werden.".into())}Ok(())}

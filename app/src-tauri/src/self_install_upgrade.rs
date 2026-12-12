@@ -118,10 +118,10 @@ async fn signed_update_gate_swaps_only_valid_local_fixture(){
    .arg("-c").arg("import sys;from pathlib import Path;from self_package import build_bundle,join_stub_and_bundle;build_bundle(Path(sys.argv[1]),Path(sys.argv[2]));join_stub_and_bundle(Path(sys.argv[3]),Path(sys.argv[2]),Path(sys.argv[4]))")
    .arg(payload).arg(pkg).arg(&stub).arg(exe).status().unwrap();assert!(ok.success());
  }
- let node=r"E:\Development\Tools\NemoryModelServer\node-v24.22.3\node-v24.22.3-win-x64\node.exe";
- let cli=r"E:\Development\Tools\NemoryModelServer\tauri-cli\node_modules\@tauri-apps\cli\tauri.js";
- let key=r"E:\Development\Tools\NemoryModelServer\nms-update-signature-test\test.key";
- let signed=crate::background_command(node).arg(cli).args(["signer","sign","--private-key-path",key,"--password","test-only","--app-version","0.1.1"]).arg(&newexe).output().unwrap();assert!(signed.status.success());
+ let node=crate::test_paths::tool(r"node-v24.22.3\node-v24.22.3-win-x64\node.exe");
+ let cli=crate::test_paths::tool(r"tauri-cli\node_modules\@tauri-apps\cli\tauri.js");
+ let key=crate::test_paths::tool(r"nms-update-signature-test\test.key");
+ let signed=crate::background_command(node.to_str().unwrap()).arg(cli).args(["signer","sign","--private-key-path",key.to_str().unwrap(),"--password","test-only","--app-version","0.1.1"]).arg(&newexe).output().unwrap();assert!(signed.status.success());
  let sig=std::fs::read_to_string(base.join("new.exe.sig")).unwrap();let key=include_str!("../tests/fixtures/update-test.pub");
  let installed=base.join("installed");let oldfiles=crate::self_install_embedded::install_embedded(&oldexe,&installed).unwrap();
  let install_dir=Directory::open_root(&installed).unwrap();verify_installed_payload(&install_dir,&oldfiles).unwrap();

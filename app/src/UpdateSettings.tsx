@@ -1,5 +1,7 @@
 import { getAppLanguage, t } from "./language";
 import { AlertTriangle, Check, Download } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useState } from "react";
 
 export type AppUpdate = {
   currentVersion: string;
@@ -19,7 +21,8 @@ export type AppUpdateProgress =
   | { phase: "checking" | "verifying" | "awaitingRestart" | "installing" }
   | { phase: "downloading"; downloadedBytes: number; totalBytes: number | null };
 
-export type RuntimeComponent = "llama" | "cuda" | "vulkan";
+export type RuntimeComponent = "llama" | "cuda" | "vulkan" | "strata";
+export type StrataUpdate = {sequence:number; controlVersion:string; engineVersion:string; qwen4Version:string; updateAvailable:boolean; installed:boolean; repairRequired?:boolean};
 export type RuntimeProgress =
   | { phase: "checking" | "preparing" | "installing" }
   | { phase: "downloading"; component: RuntimeComponent; downloadedBytes: number; totalBytes: number };
@@ -42,7 +45,7 @@ export type RuntimeUpdate = {
   isPrerelease?: boolean;
 };
 
-export function runtimeUpdateQueue(update: RuntimeUpdate | null): RuntimeComponent[] {
+export function runtimeUpdateQueue(update: RuntimeUpdate | null, strata?: StrataUpdate | null): RuntimeComponent[] {
   const queue: RuntimeComponent[] = [];
   if (update && !update.runtimeMissing) {
     if (update.updateAvailable === true) queue.push("llama");
@@ -50,6 +53,7 @@ export function runtimeUpdateQueue(update: RuntimeUpdate | null): RuntimeCompone
     else if (update.currentBuild && update.cudaUpdateAvailable) queue.push("cuda");
   }
   if (update?.vulkan?.updateAvailable && !update.vulkan.runtimeMissing) queue.push("vulkan");
+  if (strata?.installed && strata.updateAvailable) queue.push("strata");
   return queue;
 }
 
@@ -115,7 +119,7 @@ function AppInstallProgress({ progress }: { progress: AppUpdateProgress }) {
 
 function RuntimeInstallProgress({ progress }: { progress: RuntimeProgress | null }) {
   if (progress?.phase === "downloading") {
-    const packageName = progress.component === "llama" ? "llama.cpp" : progress.component === "vulkan" ? "AMD (Vulkan)" : "CUDA";
+    const packageName = {llama:"llama.cpp",vulkan:"AMD (Vulkan)",strata:"Strata",cuda:"CUDA"}[progress.component];
     const label = t("{0} wird heruntergeladen …", [packageName]);
     const percent = Math.floor(100 * progress.downloadedBytes / progress.totalBytes);
     return <div className="runtime-install-progress">
@@ -130,7 +134,14 @@ function RuntimeInstallProgress({ progress }: { progress: RuntimeProgress | null
   </div>;
 }
 
-export function RuntimeUpdateSettings({ update, missing, busy, checking, failed, installing, progress, installBlocked, onCheck, onInstall, onInstallAll }: {
+type StrataInstallation = { controlFound: boolean; controlVersion: string | null; repairRequired?:boolean; runtimeReady?:boolean;
+  managed?: {controlVersion:string; engineVersion:string; qwen4Version:string}|null };
+
+export function RuntimeUpdateSettings({ serverRoot, strataOffer, strataError, strataChecking, update, missing, busy, checking, failed, installing, progress, installBlocked, onCheck, onInstall, onInstallAll }: {
+  serverRoot: string;
+  strataOffer: StrataUpdate | null;
+  strataError: string;
+  strataChecking: boolean;
   update: RuntimeUpdate | null;
   missing: boolean;
   busy: boolean;
@@ -143,25 +154,59 @@ export function RuntimeUpdateSettings({ update, missing, busy, checking, failed,
   onInstall: (component: RuntimeComponent) => void;
   onInstallAll: () => void;
 }) {
+  const [strataCheck, setStrataCheck] = useState(0);
+  const [strataResult, setStrataResult] = useState<{root: string; check: number; status: StrataInstallation | null}>();
+  useEffect(() => {
+    if (!serverRoot) return;
+    let active = true;
+    const finish = (status: StrataInstallation | null) => {
+      if (active) setStrataResult({root: serverRoot, check: strataCheck, status: status ?? null});
+    };
+    void invoke<StrataInstallation>("get_strata_runtime_status", {serverRoot}).then(finish, () => finish(null));
+    return () => {active = false;};
+  }, [serverRoot, strataCheck, strataOffer?.installed, strataOffer?.controlVersion, strataOffer?.repairRequired]);
+  const strata = strataResult?.root === serverRoot && strataResult?.check === strataCheck ? strataResult.status : undefined;
+  const strataLabel = !serverRoot || strata === null ? t("Status nicht verfügbar") : strata === undefined ? t("Wird geprüft …")
+    : strata.repairRequired ? t("Installation unvollständig")
+    : strata.runtimeReady ? t("Stand unbekannt") : strata.controlFound ? t("Strata Control gefunden") : t("Strata Control fehlt");
 
-  const components: { id: RuntimeComponent; label: string; version: string; targetVersion: string; available: boolean | null; missing?: boolean; prerelease?: boolean }[] = [
+  const strataIsCurrent = !!(strataOffer?.installed && !strataOffer.updateAvailable);
+  const strataAction = t(strataOffer?.repairRequired ? "Strata reparieren" : strataOffer?.installed ? "Strata aktualisieren" : "Strata installieren");
+  const strataVersion = strata?.controlVersion ?? strata?.managed?.controlVersion;
+  const strataTarget = strataOffer && strata?.managed && strataVersion===strataOffer.controlVersion
+    ? [
+      strata.managed.engineVersion!==strataOffer.engineVersion && t("Engine {0}",[strataOffer.engineVersion]),
+      strata.managed.qwen4Version!==strataOffer.qwen4Version && "Qwen4 " + strataOffer.qwen4Version,
+    ].filter(Boolean).join(" · ") || strataOffer.controlVersion
+    : strataOffer?.controlVersion;
+  const components: {
+    id: RuntimeComponent; label: string; version?: string; targetVersion?: string; available: boolean | null;
+    missing?: boolean; prerelease?: boolean; actionLabel?: string; actionText?: string; statusText?: string; statusDetail?:string;
+  }[] = [
     { id: "llama", label: "llama.cpp", version: update?.currentBuild ? "b" + update.currentBuild : "", targetVersion: update?.latestBuild ? "b" + update.latestBuild : "", available: missing ? true : update?.updateAvailable ?? null, missing, prerelease:update?.isPrerelease },
     { id: "cuda", label: "CUDA", version: update && !missing ? "12.4" : "", targetVersion: "12.4", available: missing ? null : update?.cudaUpdateAvailable ?? null },
     { id: "vulkan", label: "AMD (Vulkan)", version: update?.vulkan?.currentBuild ? "b" + update.vulkan.currentBuild : "", targetVersion: update?.vulkan?.latestBuild ? "b" + update.vulkan.latestBuild : "", available: update?.vulkan?.updateAvailable ?? null, missing:update?.vulkan?.runtimeMissing, prerelease:update?.vulkan?.isPrerelease },
+    { id: "strata", label: "Strata", version: strataVersion??undefined, targetVersion: strataTarget,
+      available: strataOffer?.updateAvailable ? true : strataIsCurrent ? false : null,
+      missing: !strataOffer?.installed, actionLabel: strataAction,
+      actionText: !strataOffer?.installed || strataOffer.repairRequired ? strataAction : undefined,
+      statusText: strataChecking ? t("Wird geprüft …") : strataError && !strata?.repairRequired ? t("Status nicht verfügbar") : strataLabel,
+      statusDetail: strataError || undefined },
   ];
   const installed = components.filter(row => !row.missing && row.available !== null);
   const hasUpdate = installed.some(row => row.available === true);
-  const allCurrent = installed.length > 0 && installed.every(row => row.available === false);
+  const unverifiedStrata = (strata?.runtimeReady || strata?.repairRequired) && !strataIsCurrent;
+  const allCurrent = installed.length > 0 && installed.every(row => row.available === false) && !unverifiedStrata;
   return <section className="update-section" aria-labelledby="runtime-update-heading">
     <h2 id="runtime-update-heading">{t("Laufzeiten & Updates")}</h2>
     <div className="runtime-update-layout">
       <div className="runtime-update-buttons">
-        <button className="button" disabled={busy} onClick={onCheck}>{checking ? t("Wird geprüft …") : t("Auf Updates prüfen")}</button>
-        <button className="button" disabled={busy || failed || installBlocked || !runtimeUpdateQueue(update).length} onClick={onInstallAll}>{t("Alle aktualisieren")}</button>
+        <button className="button" disabled={busy} onClick={() => {setStrataCheck(check => check + 1); onCheck();}}>{checking ? t("Wird geprüft …") : t("Auf Updates prüfen")}</button>
+        <button className="button" disabled={busy || installBlocked || !runtimeUpdateQueue(failed ? null : update,strataOffer).length} onClick={onInstallAll}>{t("Alle aktualisieren")}</button>
       </div>
       <span className={"runtime-update-summary " + (hasUpdate ? "update-warning" : "update-current")} role="status">
         {hasUpdate ? <><AlertTriangle size={16} aria-hidden="true" /><span>{t("Laufzeit-Update verfügbar")}</span></>
-          : allCurrent ? t("Laufzeiten aktuell") : null}
+          : allCurrent ? t("Geprüfte Laufzeiten aktuell") : null}
       </span>
       <table className="runtime-update-table" aria-label={t("Laufzeit-Updates")}>
         <colgroup><col className="runtime-component-column" /><col /></colgroup>
@@ -174,11 +219,11 @@ export function RuntimeUpdateSettings({ update, missing, busy, checking, failed,
               {installing === row.id ? <RuntimeInstallProgress progress={progress} />
                 : row.available === true ? (
                   <button type="button" className="runtime-update-state runtime-update-download" disabled={busy || installBlocked}
-                    aria-label={row.missing ? t(row.id === "vulkan" ? "AMD/Vulkan installieren" : "Laufzeit installieren") : row.label + t("-Update installieren")}
+                    aria-label={row.actionLabel ?? (row.missing ? t(row.id === "vulkan" ? "AMD/Vulkan installieren" : "Laufzeit installieren") : row.label + t("-Update installieren"))}
                     aria-description={[row.targetVersion, row.prerelease ? t("Vorabversion") : ""].filter(Boolean).join(" ") || undefined} onClick={() => onInstall(row.id)}>
                     <AlertTriangle size={15} aria-hidden="true" />
                     <span className="runtime-state-text">
-                      {t(row.missing ? "Laufzeit installieren" : "Update verfügbar")}
+                      {row.actionText ?? t(row.missing ? "Laufzeit installieren" : "Update verfügbar")}
                       {row.targetVersion && <span className="runtime-target-version">{row.targetVersion}</span>}
                       {row.prerelease && <small>{t("Vorabversion")}</small>}
                     </span>
@@ -186,7 +231,7 @@ export function RuntimeUpdateSettings({ update, missing, busy, checking, failed,
                   </button>
                 ) : row.available === false ? (
                   <span className="runtime-update-state runtime-update-current"><Check size={16} aria-hidden="true" /><span className="runtime-state-text">{t("Aktuell")}</span></span>
-                ) : <span className="runtime-update-state update-muted"><span className="runtime-state-text">{checking ? t("Wird geprüft …") : failed ? t("Status nicht verfügbar") : t("Stand unbekannt")}</span></span>}
+                ) : <span className="runtime-update-state update-muted" title={row.statusDetail}><span className="runtime-state-text">{row.statusText ?? (checking ? t("Wird geprüft …") : failed ? t("Status nicht verfügbar") : t("Stand unbekannt"))}</span></span>}
             </td>
           </tr>)}
         </tbody>

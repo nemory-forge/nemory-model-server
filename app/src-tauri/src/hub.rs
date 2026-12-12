@@ -88,7 +88,7 @@ pub async fn hub_details(repo:String,hf_token:Option<String>)->Result<Value,Stri
  if revision.len()!=40||!revision.chars().all(|x|x.is_ascii_hexdigit()){return Err("Ungültige Repository-Revision.".into())}
  let public = client(None)?;
  let (entries,readme,base_model,template)=tokio::join!(tree_files(&c,&repo,revision),read_card_text(&c,&repo,revision),read_base_model(&public,declared_base_model(&meta)),read_model_template(&c,&repo,revision,&meta));let (entries,truncated)=entries?;
- let list:Vec<_>=entries.iter().filter(|x|x["type"]=="file"&&x["path"].as_str().is_some_and(|p|p.to_ascii_lowercase().ends_with(".gguf")||crate::profiles::external_gguf_file(p))).map(|x|json!({"path":x["path"],"size":x["size"],"sha256":x.pointer("/lfs/oid")})).collect();
+ let list:Vec<_>=entries.iter().filter(|x|x["type"]=="file"&&x["path"].as_str().is_some_and(|p|p.to_ascii_lowercase().ends_with(".gguf")||crate::profiles::external_gguf_file(p)||crate::model_package_recipe::native_strata(p)||crate::model_package_recipe::strata_optional_file(p))).map(|x|json!({"path":x["path"],"size":x["size"],"sha256":x.pointer("/lfs/oid")})).collect();
  Ok(json!({"id":meta["id"],"revision":revision,"gated":meta["gated"],"pipeline":model_pipeline(&meta),"card":meta["cardData"],"tags":model_tags(&meta),"gguf":{"architecture":meta.pointer("/gguf/architecture"),"total":meta.pointer("/gguf/total"),"context_length":meta.pointer("/gguf/context_length")},"readme":readme,"hubTemplate":template,"baseModel":base_model,"downloads":meta["downloads"],"files":list,"limitReached":truncated}))
 }
 
@@ -383,7 +383,7 @@ pub fn discard_download(id: String) -> Result<String, String> {
 pub fn scan_model_files(model_root:String)->Result<Vec<Value>,String>{
  let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;if !root.is_dir(){return Err("Modellordner existiert nicht.".into())}
  let mut pending=vec![(root.clone(),0u8)];let mut found=Vec::new();let mut visited=0usize;
- while let Some((dir,depth))=pending.pop(){if depth>12{continue}let entries=fs::read_dir(dir).map_err(|_|"Ein Modellordner kann nicht gelesen werden.")?;for entry in entries{let entry=entry.map_err(|_|"Modellordner kann nicht gelesen werden.")?;visited+=1;if visited>50000{return Err("Zu viele Dateien im Modellordner.".into())}let ty=entry.file_type().map_err(|_|"Dateityp nicht lesbar.")?;if ty.is_symlink(){continue}let path=entry.path();if ty.is_dir(){let resolved=dunce::canonicalize(&path).map_err(|_|"Modellordner nicht lesbar.")?;if resolved.starts_with(&root){pending.push((resolved,depth+1));}}else if ty.is_file()&&path.extension().is_some_and(|e|e.eq_ignore_ascii_case("gguf")){let size=entry.metadata().map_err(|_|"Dateigröße nicht lesbar.")?.len();let info=read_info(&path);let task=info.as_ref().ok().and_then(|x|x.as_ref()).and_then(|x|x.pipeline.clone());found.push(json!({"path":path.to_string_lossy(),"size":size,"modelTask":task,"infoError":info.is_err()}));}}}
+ while let Some((dir,depth))=pending.pop(){if depth>12{continue}let entries=fs::read_dir(dir).map_err(|_|"Ein Modellordner kann nicht gelesen werden.")?;for entry in entries{let entry=entry.map_err(|_|"Modellordner kann nicht gelesen werden.")?;visited+=1;if visited>50000{return Err("Zu viele Dateien im Modellordner.".into())}let ty=entry.file_type().map_err(|_|"Dateityp nicht lesbar.")?;if ty.is_symlink(){continue}let path=entry.path();if ty.is_dir(){let resolved=dunce::canonicalize(&path).map_err(|_|"Modellordner nicht lesbar.")?;if resolved.starts_with(&root){pending.push((resolved,depth+1));}}else if ty.is_file()&&(path.extension().is_some_and(|e|e.eq_ignore_ascii_case("gguf"))||crate::model_package_recipe::native_strata(&path.to_string_lossy())){let size=entry.metadata().map_err(|_|"Dateigröße nicht lesbar.")?.len();let info=read_info(&path);let task=info.as_ref().ok().and_then(|x|x.as_ref()).and_then(|x|x.pipeline.clone());found.push(json!({"path":path.to_string_lossy(),"size":size,"modelTask":task,"infoError":info.is_err()}));}}}
  found.sort_by(|a,b|a["path"].as_str().cmp(&b["path"].as_str()));Ok(found)
 }
 #[tauri::command]
@@ -430,7 +430,7 @@ pub async fn start_download(repo:String,revision:String,file:String,model_root:S
  start_download_internal(repo,revision,file,model_root,hf_token,server_root,Some(reserve_slot()?)).await
 }
 pub(crate) async fn start_download_internal(repo:String,revision:String,file:String,model_root:String,hf_token:Option<String>,server_root:Option<String>,slot:Option<tokio::sync::OwnedSemaphorePermit>)->Result<String,String>{
- repository(&repo)?;safe_path(&repo)?;let parts=safe_path(&file)?;if !file.to_ascii_lowercase().ends_with(".gguf")&&!crate::profiles::external_gguf_file(&file){return Err("Nur GGUF-Dateien werden unterstützt.".into())}
+ repository(&repo)?;safe_path(&repo)?;let parts=safe_path(&file)?;if !file.to_ascii_lowercase().ends_with(".gguf")&&!crate::profiles::external_gguf_file(&file)&&!crate::model_package_recipe::native_strata(&file)&&!crate::model_package_recipe::strata_optional_file(&file){return Err("Nur GGUF- und Strata-Dateien werden unterstützt.".into())}
  if revision.len()!=40||!revision.chars().all(|x|x.is_ascii_hexdigit()){return Err("Ungültige Revision.".into())}
  let c=client(hf_token.as_deref())?;let metadata=response_json(&c,url(&repo,"metadata",Some(&revision),None)?).await?;
  if metadata["sha"].as_str()!=Some(revision.as_str()){return Err("Modellinformationen gehören nicht zur ausgewählten Revision.".into())}
@@ -560,8 +560,18 @@ pub(crate) fn verify_checksum(partial:&Path,sha:&str)->Result<(),String>{
 pub(crate) fn verify_checksum_with_progress(
     path: &Path,
     sha: &str,
-    mut report: impl FnMut(u64) -> Result<(), String>,
+    report: impl FnMut(u64) -> Result<(), String>,
 ) -> Result<(), String> {
+    let actual = file_sha256(path, report)?;
+    if !actual.eq_ignore_ascii_case(sha) {
+        return Err("SHA-256 stimmt nicht; Datei bleibt als unvollständig erhalten.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn file_sha256(
+    path: &Path, mut report: impl FnMut(u64) -> Result<(), String>,
+) -> Result<String, String> {
     let mut file = fs::File::open(path).map_err(|_|"Teildatei nicht lesbar.")?;
     let mut hash = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
@@ -573,11 +583,7 @@ pub(crate) fn verify_checksum_with_progress(
         bytes += count as u64;
         report(bytes)?;
     }
-    let actual = hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    if !actual.eq_ignore_ascii_case(sha) {
-        return Err("SHA-256 stimmt nicht; Datei bleibt als unvollständig erhalten.".into());
-    }
-    Ok(())
+    Ok(hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 async fn download(id:&str,c:reqwest::Client,source:reqwest::Url,partial:PathBuf,manifest:PathBuf,target:PathBuf,size:u64,sha:String,offset:u64,stop:Arc<AtomicBool>,wake:Arc<tokio::sync::Notify>,auto_manifest:Option<Manifest>,info:ModelInfo)->Result<bool,String>{
  if offset<size {
@@ -783,7 +789,7 @@ mod tests {
  fn live_profile_registration_preserves_existing_configuration(){
   let temp=Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("hub-profile-test-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir_all(&temp).unwrap();
   struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(temp.clone());
-  let root=r"D:\AI\Server";let config=Path::new(root).join("config/models.ini");let original=fs::read(&config).unwrap();
+  let root=crate::test_paths::SERVER.as_str();let config=Path::new(root).join("config/models.ini");let original=fs::read(&config).unwrap();
   struct Restore{root:String,path:PathBuf,bytes:Vec<u8>}impl Drop for Restore{fn drop(&mut self){if fs::read(&self.path).ok().as_deref()!=Some(self.bytes.as_slice()){let _=crate::launcher(&self.root,"stop");let _=fs::write(&self.path,&self.bytes);let _=crate::launcher(&self.root,"start");}}}
   let restore=Restore{root:root.into(),path:config.clone(),bytes:original.clone()};
   let result=std::panic::catch_unwind(||tauri::async_runtime::block_on(async{
@@ -801,7 +807,7 @@ mod tests {
  fn live_split_download_registration_and_load(){
   let temp=Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("hub-split-test-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir_all(&temp).unwrap();
   struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(temp.clone());
-  let root=r"D:\AI\Server";let config=Path::new(root).join("config/models.ini");let original=fs::read(&config).unwrap();
+  let root=crate::test_paths::SERVER.as_str();let config=Path::new(root).join("config/models.ini");let original=fs::read(&config).unwrap();
   struct Restore{root:String,path:PathBuf,bytes:Vec<u8>}impl Drop for Restore{fn drop(&mut self){if fs::read(&self.path).ok().as_deref()!=Some(self.bytes.as_slice()){let _=crate::launcher(&self.root,"stop");let _=fs::write(&self.path,&self.bytes);let _=crate::launcher(&self.root,"start");}}}
   let restore=Restore{root:root.into(),path:config.clone(),bytes:original.clone()};
   let result=std::panic::catch_unwind(||tauri::async_runtime::block_on(async{
@@ -818,7 +824,7 @@ mod tests {
  }
  #[test] #[ignore = "downloads a real 0.5B chat model to D:, registers it and tests chat; keeps the model"]
  fn live_automatic_download_register_and_chat(){
-  let root=r"D:\AI\Server".to_owned();let model_root=r"D:\AI\Models".to_owned();let repo="Qwen/Qwen2.5-0.5B-Instruct-GGUF";let file="qwen2.5-0.5b-instruct-q4_k_m.gguf";
+  let root=crate::test_paths::SERVER.as_str().to_owned();let model_root=crate::test_paths::MODELS.as_str().to_owned();let repo="Qwen/Qwen2.5-0.5B-Instruct-GGUF";let file="qwen2.5-0.5b-instruct-q4_k_m.gguf";
   let target=Path::new(&model_root).join("Qwen/Qwen2.5-0.5B-Instruct-GGUF").join(file);assert!(!target.exists(),"Test model already exists; refusing overwrite");
   let outcome=std::panic::catch_unwind(||tauri::async_runtime::block_on(async{
    let details=hub_details(repo.into(),None).await.unwrap();let revision=details["revision"].as_str().unwrap().to_owned();
@@ -843,7 +849,7 @@ mod tests {
  }
  #[test] #[ignore = "rechecks a known verified model and its existing live profile"]
  fn live_registration_recovery_does_not_duplicate_or_restart(){
-  let root=r"D:\AI\Server".to_owned();let models=r"D:\AI\Models".to_owned();let path=Path::new(&models).join("Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf");
+  let root=crate::test_paths::SERVER.as_str().to_owned();let models=crate::test_paths::MODELS.as_str().to_owned();let path=Path::new(&models).join("Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf");
   assert!(path.is_file(),"first run live_automatic_download_register_and_chat");let marker=marker_path(&path).unwrap();assert!(!marker.exists(),"refusing to overwrite a pending marker");
   struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_file(&self.0);}}let _cleanup=Cleanup(marker.clone());
   let m=Manifest{repo:"Qwen/Qwen2.5-0.5B-Instruct-GGUF".into(),revision:"9217f5db79a29953eb74d5343926648285ec7e67".into(),file:"qwen2.5-0.5b-instruct-q4_k_m.gguf".into(),size:491400032,sha256:"74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db".into()};
@@ -876,7 +882,7 @@ mod tests {
  fn live_catalog_download_auto_register_and_chat_restores_server(){
   let temp=Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("catalog-e2e-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir_all(&temp).unwrap();
   struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(temp.clone());
-  let root=r"D:\AI\Server";let config=Path::new(root).join("config/models.ini");let original=fs::read(&config).unwrap();
+  let root=crate::test_paths::SERVER.as_str();let config=Path::new(root).join("config/models.ini");let original=fs::read(&config).unwrap();
   struct Restore{root:String,path:PathBuf,bytes:Vec<u8>}impl Drop for Restore{fn drop(&mut self){if fs::read(&self.path).ok().as_deref()!=Some(self.bytes.as_slice()){let _=crate::launcher(&self.root,"stop");let _=fs::write(&self.path,&self.bytes);let _=crate::launcher(&self.root,"start");}}}
   let restore=Restore{root:root.into(),path:config.clone(),bytes:original.clone()};
   let result=std::panic::catch_unwind(||tauri::async_runtime::block_on(async{
@@ -893,7 +899,7 @@ mod tests {
  fn live_vision_download_manual_projector_and_chat(){
   let temp=Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("catalog-vision-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir_all(&temp).unwrap();
   struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(temp.clone());
-  let root=r"D:\AI\Server";let config=Path::new(root).join("config/models.ini");let original=fs::read(&config).unwrap();
+  let root=crate::test_paths::SERVER.as_str();let config=Path::new(root).join("config/models.ini");let original=fs::read(&config).unwrap();
   struct Restore{root:String,path:PathBuf,bytes:Vec<u8>}impl Drop for Restore{fn drop(&mut self){if fs::read(&self.path).ok().as_deref()!=Some(self.bytes.as_slice()){let _=crate::launcher(&self.root,"stop");let _=fs::write(&self.path,&self.bytes);let _=crate::launcher(&self.root,"start");}}}
   let restore=Restore{root:root.into(),path:config.clone(),bytes:original.clone()};
   let result=std::panic::catch_unwind(||tauri::async_runtime::block_on(async{

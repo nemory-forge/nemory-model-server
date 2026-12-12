@@ -1,8 +1,8 @@
-import { useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
 import { Play, Square } from "lucide-react";
 import { getAppLanguage, t } from "./language";
-import { profileDisplayLabel } from "./catalog";
-import { appendSample, formatGiB, Sparkline, UsageBar, type MetricHistory } from "./OverviewStatus";
+import { profileDisplayLabel, profileRuntimeName, type ProfileRuntime } from "./catalog";
+import { formatGiB, formatMemoryCapacity, UsageBar } from "./OverviewStatus";
 import { ToggleSwitch } from "./ToggleSwitch";
 
 export type GpuMode = "single" | "separate" | "shared";
@@ -11,7 +11,7 @@ export type GpuDevice = { backend: GpuWorker["backend"]; id: string; name: strin
 export type GpuSettings = { workers: GpuWorker[]; mode?: GpuMode; sharedWorkers?: GpuWorker[] };
 export type GpuConfiguration = { settings: GpuSettings; devices: GpuDevice[]; errors: string[]; sharedAvailable?: boolean };
 export type ActiveGpu = GpuWorker & { slot: number; workerSlot?: number; build: string; name?: string };
-export type GpuProfile = { id: string; displayName?: string | null; quantization?: string | null; state: string; gpuSlot?: number | null; gpuAssignmentMissing?: boolean; loadedContext: number | null; slotBusy?: boolean | null };
+export type GpuProfile = { id: string; displayName?: string | null; quantization?: string | null; runtime?: ProfileRuntime | null; state: string; gpuSlot?: number | null; gpuAssignmentMissing?: boolean; loadedContext: number | null; slotBusy?: boolean | null };
 export type GpuAdapterActivity = {
   name: string; vendor: number; percent: number | null;
   dedicatedTotalBytes: number; dedicatedUsedBytes: number | null; sharedUsedBytes: number | null;
@@ -111,39 +111,33 @@ export function GpuModeSettings({ configuration, busy, onRefresh, onSave }: {
 const activeModel = (profiles: GpuProfile[]) => profiles.find(p =>
   ["loaded","loading","sleeping","unloading"].includes(p.state));
 
-export function GpuMetrics({ activity }: { activity?: Omit<GpuAdapterActivity, "name" | "vendor"> }) {
-  const [history, setHistory] = useState<MetricHistory>([]);
-  useEffect(() => {
-    const at = Date.now();
-    setHistory(samples => appendSample(samples, activity?.percent ?? null, at));
-  }, [activity]);
-  const count = new Intl.NumberFormat(getAppLanguage());
+export function GpuMetrics({ activity, detailed = false }: { activity?: Omit<GpuAdapterActivity, "name" | "vendor">; detailed?: boolean }) {
   const dedicatedTotal = activity?.dedicatedTotalBytes ?? 0;
   const dedicatedUsed = activity?.dedicatedUsedBytes;
+  const count = new Intl.NumberFormat(getAppLanguage());
   const shared = activity?.sharedUsedBytes;
   return <div className="overview-gpu-metrics">
     <div>
       <small>{t("Auslastung")}</small>
-      <div className="overview-metric-line">
-        <strong>{activity?.percent == null ? t("Nicht verfügbar") : t("{0} %", [count.format(activity.percent)])}</strong>
-        <Sparkline history={history} max={100} />
-      </div>
+      <strong>{activity?.percent == null ? t("Nicht verfügbar") : t("{0} %", [count.format(activity.percent)])}</strong>
+      <div className={detailed ? "overview-stat-plot" : undefined}><UsageBar used={activity?.percent ?? null} total={100}/></div>
     </div>
     <div>
       <small>{t(dedicatedTotal > 0 || shared == null ? "VRAM" : "Gemeinsamer RAM")}</small>
-      {dedicatedTotal > 0 && dedicatedUsed != null ? <>
-        <strong>{t("{0} / {1} GiB", [formatGiB(dedicatedUsed), formatGiB(dedicatedTotal)])}</strong>
-        <UsageBar used={dedicatedUsed} total={dedicatedTotal} />
-      </> : dedicatedTotal === 0 && shared != null
+      {dedicatedTotal > 0 && dedicatedUsed != null ? <strong>{formatMemoryCapacity(dedicatedUsed, dedicatedTotal)}</strong>
+        : dedicatedTotal === 0 && shared != null
         ? <strong>{t("{0} GiB", [formatGiB(shared)])}</strong>
         : <strong>{t("Nicht verfügbar")}</strong>}
+      <div className={detailed ? "overview-stat-plot" : undefined}>
+        <UsageBar used={dedicatedTotal > 0 ? dedicatedUsed ?? null : null} total={dedicatedTotal || 1}/>
+      </div>
     </div>
     <small className="overview-gpu-shared">{dedicatedTotal > 0 && shared != null && shared > 0
       ? t("Gemeinsam genutzter GPU-Speicher: {0} GiB", [formatGiB(shared)]) : null}</small>
   </div>;
 }
 
-function GpuModelSlot({ gpu, profiles, activity, busy, onAction, status, sharedCount }: {
+function GpuModelSlot({ gpu, profiles, activity, busy, onAction, status, sharedCount, showMetrics }: {
   gpu: ActiveGpu;
   profiles: GpuProfile[];
   activity?: GpuAdapterActivity;
@@ -151,6 +145,7 @@ function GpuModelSlot({ gpu, profiles, activity, busy, onAction, status, sharedC
   onAction: (id: string, action: "load" | "unload") => void;
   status: (state: string) => string;
   sharedCount?: number;
+  showMetrics?: boolean;
 }) {
   const [selection, setSelection] = useState("");
   const active = activeModel(profiles);
@@ -167,13 +162,13 @@ function GpuModelSlot({ gpu, profiles, activity, busy, onAction, status, sharedC
       {gpu.backend === "cuda" ? "CUDA" : "Vulkan"}{!sharedCount&&<> · {gpu.device}</>}
       <span><i className={working ? "dot gpu-busy-dot" : "dot"} />{modelStatus}</span>
     </p>
-    {!sharedCount&&<GpuMetrics activity={activity} />}
-    <p>{active ? <>{profileDisplayLabel(active)} · {status(active.state)}{active.loadedContext != null &&
+    {!sharedCount&&showMetrics&&<GpuMetrics activity={activity} />}
+    <p>{active ? <>{profileDisplayLabel(active)} · {profileRuntimeName(active.runtime)} · {status(active.state)}{active.loadedContext != null &&
       <> · {t("{0} Token", [count.format(active.loadedContext)])}</>}</> : t("Kein Modell geladen")}</p>
     <label className="field">{sharedCount?t("Gemeinsames Modell"):t("Modell für GPU {0}",[gpu.slot])}
       <select value={selected?.id ?? ""} disabled={!profiles.length} onChange={event=>setSelection(event.target.value)}>
         {!profiles.length && <option value="">{t("Keine Profile zugeordnet")}</option>}
-        {profiles.map(profile=><option key={profile.id} value={profile.id} title={profile.id}>{profileDisplayLabel(profile)}</option>)}
+        {profiles.map(profile=><option key={profile.id} value={profile.id} title={profile.id}>{profileDisplayLabel(profile)} · {profileRuntimeName(profile.runtime)}</option>)}
       </select>
     </label>
     <div className="buttons">
@@ -186,7 +181,7 @@ function GpuModelSlot({ gpu, profiles, activity, busy, onAction, status, sharedC
   </article>;
 }
 
-export function GpuOverview({ gpus, profiles, adapters, busy, onAction, status, shared }: {
+export function GpuOverview({ gpus, profiles, adapters, busy, onAction, status, shared, showMetrics = true }: {
   gpus: ActiveGpu[];
   profiles: GpuProfile[];
   adapters: GpuAdapterActivity[];
@@ -194,17 +189,18 @@ export function GpuOverview({ gpus, profiles, adapters, busy, onAction, status, 
   onAction: (id: string, action: "load" | "unload") => void;
   status: (state: string) => string;
   shared?: boolean;
+  showMetrics?: boolean;
 }) {
   const eligible=profiles.filter(profile=>!profile.gpuAssignmentMissing);
   if (shared && gpus.length>1) return <>
     <GpuModelSlot gpu={gpus[0]} profiles={eligible} busy={busy} onAction={onAction} status={status} sharedCount={gpus.length}/>
-    <div className="gpu-overview-grid">{gpus.map(gpu=><article className="access-card gpu-model-slot" key={gpu.slot}>
+    {showMetrics&&<div className="gpu-overview-grid">{gpus.map(gpu=><article className="access-card gpu-model-slot" key={gpu.slot}>
       <h3>{t("GPU {0}",[gpu.slot])} · {gpu.name??gpu.device}</h3>
       <GpuMetrics activity={matchAdapter(gpu,adapters)}/>
-    </article>)}</div>
+    </article>)}</div>}
   </>;
   return <div className="gpu-overview-grid">{gpus.map(gpu=>
-    <GpuModelSlot key={gpu.slot+":"+gpu.device} gpu={gpu} busy={busy}
+    <GpuModelSlot key={gpu.slot+":"+gpu.device} gpu={gpu} busy={busy} showMetrics={showMetrics}
       activity={matchAdapter(gpu, adapters)}
       profiles={eligible.filter(model=>model.gpuSlot===gpu.slot)} onAction={onAction} status={status}/>)}</div>;
 }
@@ -214,7 +210,7 @@ function latestGpuUsage(gpu: ActiveGpu, latestFirst: GpuApiEvent[]) {
     event.gpuDevice === gpu.device && event.model && event.inputTokens != null && event.outputTokens != null);
 }
 
-function matchAdapter(gpu: ActiveGpu, adapters: GpuAdapterActivity[]) {
+export function matchAdapter(gpu: ActiveGpu, adapters: GpuAdapterActivity[]) {
   const vendor = gpu.backend==="cuda" || /nvidia|geforce/i.test(gpu.name??"") ? 0x10de
     : /amd|radeon/i.test(gpu.name??"") || !gpu.name ? 0x1002 : undefined;
   const candidates = vendor?adapters.filter(adapter=>adapter.vendor===vendor):adapters;
@@ -247,7 +243,7 @@ export function GpuLiveOverview({ gpus, profiles, adapters, events }: {
       const shared = activity?.sharedUsedBytes;
       return <div className="access-card gpu-live-card" key={gpu.slot + ":" + gpu.device}>
         <b>{t("GPU {0}", [gpu.slot])} · {activity?.name ?? gpu.name ?? gpuLabel(gpu.backend)}</b>
-        <p>{model ? <><strong>{profileDisplayLabel(model)}</strong> · {modelStatus}</> : t("Kein Modell geladen")}</p>
+        <p>{model ? <><strong>{profileDisplayLabel(model)}</strong> · {profileRuntimeName(model.runtime)} · {modelStatus}</> : t("Kein Modell geladen")}</p>
         {model?.loadedContext != null && <p>{t("Aktiver Kontext:")} {t("{0} Token", [count.format(model.loadedContext)])}</p>}
         <p>{activity?.percent == null ? t("Auslastung: Nicht verfügbar") : t("Auslastung: {0} %", [count.format(activity.percent)])}</p>
         {activity && dedicated != null && <p>{activity.dedicatedTotalBytes > 0

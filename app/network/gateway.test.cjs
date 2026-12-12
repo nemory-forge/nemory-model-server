@@ -6,6 +6,8 @@ const https=require('node:https');
 const fs=require('node:fs');
 const {handler,routerHeaders,discoveryArgs}=require('./gateway.cjs');
 const os=require('node:os'),path=require('node:path');const {spawn}=require('node:child_process');
+const tlsFixtureDir=process.env.NMS_LEGACY_GATE_TEST_SECURITY;
+const tlsFixtureReady=!!tlsFixtureDir && ['server-cert.pem','server-key.pem'].every(name=>fs.existsSync(path.join(tlsFixtureDir,name)));
 const listen=(s)=>new Promise(r=>s.listen(0,'127.0.0.1',()=>r(s.address().port)));
 const close=(s)=>new Promise(r=>s.close(r));
 const delay=(ms)=>new Promise(r=>setTimeout(r,ms));
@@ -306,7 +308,7 @@ test('token preflight keeps the loaded profile and cache owner, with legacy toke
 });
 
 test('discovers only listeners bound to the enabled LAN address, with their actual ports',()=>{
-  const config={lanEnabled:true,lanAddress:'192.168.178.10',httpPort:11111,httpsPort:11112};
+  const config={lanEnabled:true,lanAddress:'192.0.2.10',httpPort:11111,httpsPort:11112};
   const local=http.createServer();
   local.address=()=>({address:'127.0.0.1',port:11111});
   const unbound=http.createServer();
@@ -399,12 +401,16 @@ test('records a client abort once without changing stream cancellation',async()=
   }finally{await close(gateway);await close(backend)}
 });
 
-test('preserves authenticated HTTPS responses with certificate verification',{skip:!fs.existsSync('D:/AI/Server/security/server-cert.pem')||!fs.existsSync('D:/AI/Server/security/server-key.pem')},async()=>{
-  const events=[];const backend=http.createServer((req,res)=>{req.resume();req.on('end',()=>{res.writeHead(req.headers.authorization==='Bearer valid'?200:401,{'content-type':'application/json'});res.end('{"ok":true}');})});
-  const backendPort=await listen(backend);const cert=fs.readFileSync('D:/AI/Server/security/server-cert.pem');const key=fs.readFileSync('D:/AI/Server/security/server-key.pem');
+test('preserves authenticated HTTPS responses with certificate verification',{skip:!tlsFixtureReady},async()=>{
+  const allowedToken='nms-test-allowed-token', rejectedToken='nms-test-rejected-token';
+  const events=[];const backend=http.createServer((req,res)=>{req.resume();req.on('end',()=>{res.writeHead(req.headers.authorization===`Bearer ${allowedToken}`?200:401,{'content-type':'application/json'});res.end('{"ok":true}');})});
+  const backendPort=await listen(backend);const cert=fs.readFileSync(path.join(tlsFixtureDir,'server-cert.pem'));const key=fs.readFileSync(path.join(tlsFixtureDir,'server-key.pem'));
   const gateway=https.createServer({key,cert},handler(backendPort,e=>events.push(e)));const port=await listen(gateway);
   const request=(token)=>new Promise((resolve,reject)=>{const req=https.request({host:'127.0.0.1',port,path:'/v1/chat/completions',method:'POST',ca:cert,rejectUnauthorized:true,headers:{authorization:`Bearer ${token}`}},res=>{let body='';res.on('data',c=>body+=c);res.on('end',()=>resolve({status:res.statusCode,body}))});req.on('error',reject);req.end('{}')});
-  try{assert.equal((await request('invalid')).status,401);const ok=await request('valid');assert.equal(ok.status,200);assert.equal(ok.body,'{"ok":true}');assert.deepEqual(events.map(e=>e.state),['started','finished','started','finished']);assert.equal(events[1].status,401);assert.ok(events.every(e=>e.protocol==='HTTPS'));assert.ok(!JSON.stringify(events).includes('valid'));}
+  try{assert.equal((await request(rejectedToken)).status,401);const ok=await request(allowedToken);assert.equal(ok.status,200);assert.equal(ok.body,'{"ok":true}');assert.deepEqual(events.map(e=>e.state),['started','finished','started','finished']);assert.equal(events[1].status,401);assert.ok(events.every(e=>e.protocol==='HTTPS'));
+    const logs=JSON.stringify(events);
+    assert.ok(!logs.includes(allowedToken) && !logs.includes(rejectedToken));
+  }
   finally{await close(gateway);await close(backend)}
 });
 
@@ -412,6 +418,53 @@ test('extracts model and actual usage without exposing request or response text'
  const events=[];const backend=http.createServer((req,res)=>{req.resume();req.on('end',()=>{res.writeHead(200,{'content-type':'text/event-stream'});res.write('data: {"choices":[{"delta":{"content":"private-answer"}}]}\n\n');res.end('data: {"usage":{"prompt_tokens":23,"completion_tokens":8}}\n\ndata: [DONE]\n\n')})});
  const bp=await listen(backend);const gateway=http.createServer(handler(bp,e=>events.push(e)));const gp=await listen(gateway);
  try{await new Promise((resolve,reject)=>{const req=http.request({host:'127.0.0.1',port:gp,path:'/v1/chat/completions',method:'POST'},res=>{res.resume();res.on('end',resolve)});req.on('error',reject);req.end(JSON.stringify({model:'qwen-test',messages:[{content:'private-prompt'}]}))});const done=events.find(e=>e.state==='finished');assert.equal(done.model,'qwen-test');assert.equal(done.inputTokens,23);assert.equal(done.outputTokens,8);assert.ok(!JSON.stringify(events).includes('private-'))}finally{await close(gateway);await close(backend)}
+});
+
+test('model lifetime totals stay private and reset when the model process changes',
+  {skip:!process.env.NMS_LEGACY_GATE_TEST_SECURITY},async t=>{
+  const {startGateway,multiGpuHandler}=require('./gateway.cjs');
+  const {jsonRequest}=require('./gpu-runtime.cjs');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'nms-model-usage-'));
+  const security=path.join(root,'security');
+  fs.mkdirSync(security);
+  for (const name of ['server-cert.pem','server-key.pem']) {
+    fs.copyFileSync(path.join(process.env.NMS_LEGACY_GATE_TEST_SECURITY,name),path.join(security,name));
+  }
+  const servers=[];
+  t.after(async()=>{
+    await Promise.all(servers.filter(server=>server.listening).map(close));
+    fs.rmSync(root,{recursive:true});
+  });
+  let modelPort=50001;
+  const backend=http.createServer((req,res)=>{
+    req.resume();
+    res.setHeader('content-type','application/json');
+    res.end(req.url==='/v1/models'
+      ? JSON.stringify({data:[{id:'sample',status:{value:'loaded',args:['--port',String(modelPort)]}}]})
+      : JSON.stringify({choices:[],usage:{prompt_tokens:120,completion_tokens:30,prompt_tokens_details:{cached_tokens:60}}}));
+  });
+  servers.push(backend);
+  const port=await listen(backend);
+  const reservations=await Promise.all([0,1,2].map(async()=>{const server=http.createServer();return {server,port:await listen(server)};}));
+  const [httpPort,httpsPort,internalPort]=reservations.map(item=>item.port);
+  await Promise.all(reservations.map(item=>close(item.server)));
+  const guard=await multiGpuHandler([{slot:1,port}],{keys:()=>[],headers:()=>({}),info:{},fetchJson:jsonRequest,emit:()=>{}});
+  servers.push(...await startGateway({localEnabled:true,lanEnabled:false,lanAddress:'127.0.0.1',httpPort,httpsPort,internalPort},security,guard));
+  const token=fs.readFileSync(path.join(security,'local-profile-control.token'),'utf8').trim();
+  const catalogue=async()=>await (await fetch('http://127.0.0.1:'+internalPort+'/nms/local/model-catalogue',
+    {headers:{authorization:'Bearer '+token}})).json();
+  const inference=async()=>await (await fetch('http://127.0.0.1:'+httpPort+'/v1/chat/completions',
+    {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'sample'})})).json();
+  assert.equal((await catalogue()).data[0].nmsUsage.requests,0);
+  await inference();
+  await inference();
+  assert.deepEqual((await catalogue()).data[0].nmsUsage,{
+    inputTokens:240,outputTokens:60,cachedInputTokens:120,requests:2,usageReported:2,cacheReported:2,lastCachedInputTokens:60,
+  });
+  const publicCatalogue=await (await fetch('http://127.0.0.1:'+httpPort+'/v1/models')).json();
+  assert.equal(publicCatalogue.data[0].nmsUsage,undefined);
+  modelPort++;
+  assert.equal((await catalogue()).data[0].nmsUsage.requests,0);
 });
 
 test('legacy gateway drains streams through a private, authenticated listener',
@@ -497,7 +550,7 @@ test('model observer authenticates with the current first API key when enabled',
  }
 });
 
-test('gateway records a loaded model while no application UI is running',{skip:!fs.existsSync('D:/AI/Server/security/server-cert.pem')||!fs.existsSync('D:/AI/Server/security/server-key.pem')},async()=>{
+test('gateway records a loaded model while no application UI is running',{skip:!tlsFixtureReady},async()=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'nms-gateway-tracker-'));const config=path.join(root,'network.json');const access=path.join(root,'server-access.json');const recorded=path.join(root,'last-model.json');
  const backend=http.createServer((req,res)=>{
   if(req.url==='/models/sse'){res.writeHead(200,{'content-type':'text/event-stream'});res.flushHeaders();setTimeout(()=>res.write('data: {"model":"test-loaded","event":"status_change","data":{"status":"loaded"}}\n\n'),100);return}
@@ -507,8 +560,8 @@ test('gateway records a loaded model while no application UI is running',{skip:!
   const backendPort=await listen(backend);
   const reservations=await Promise.all([0,1].map(async()=>{const server=http.createServer();return {server,port:await listen(server)}}));
   const [httpPort,httpsPort]=reservations.map(x=>x.port);await Promise.all(reservations.map(x=>close(x.server)));
-  fs.writeFileSync(config,JSON.stringify({localEnabled:true,lanEnabled:false,lanAddress:'192.168.178.10',httpPort,httpsPort,internalPort:backendPort}));fs.writeFileSync(access,JSON.stringify({apiKeyEnabled:false}));
-  child=spawn(process.execPath,[path.join(__dirname,'gateway.cjs'),config,'D:/AI/Server/security'],{windowsHide:true,stdio:'ignore'});
+  fs.writeFileSync(config,JSON.stringify({localEnabled:true,lanEnabled:false,lanAddress:'192.0.2.10',httpPort,httpsPort,internalPort:backendPort}));fs.writeFileSync(access,JSON.stringify({apiKeyEnabled:false}));
+  child=spawn(process.execPath,[path.join(__dirname,'gateway.cjs'),config,tlsFixtureDir],{windowsHide:true,stdio:'ignore'});
   for(let i=0;i<100&&!fs.existsSync(recorded);i++)await delay(50);
   assert.ok(fs.existsSync(recorded),'Gateway hat die letzte Modell-ID nicht gespeichert');
   assert.deepEqual(JSON.parse(fs.readFileSync(recorded,'utf8')),{model:'test-loaded'});

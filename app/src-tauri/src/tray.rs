@@ -62,7 +62,7 @@ pub fn setup(app:&mut tauri::App)->Result<(),Box<dyn std::error::Error>>{
   args.iter().filter_map(|v|v.strip_prefix("--model-root-hex="))
    .find_map(|value|crate::preferences::decode_root_arg(&format!("--server-root-hex={value}")))
  } else { None };
- let initial_root=explicit_root.unwrap_or_else(||if has_packaged_runtime{String::new()}else{r"D:\AI\Server".to_owned()});
+ let initial_root=explicit_root.unwrap_or_default();
  let prefs=crate::preferences::read_preferences(&initial_root).unwrap_or_default();
  app.manage(NativeState{root:Mutex::new(initial_root.clone()),error:Mutex::new(None),quitting:AtomicBool::new(false),pending_stop:AtomicBool::new(false),autostart,development_paths,development_model_root});
  let open=MenuItem::with_id(app,"open","Nemory Model Server öffnen",true,None::<&str>)?;

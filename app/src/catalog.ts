@@ -1,8 +1,20 @@
 import istaPackage from "./ista-package.json";
+import strataPackages from "./strata-packages.json";
 import { t } from "./language";
 export type Badge = { label: string; tone: string; detail: string };
 export type CatalogFile = {path:string;size:number;sha256:string|null};
 export type ModelVariant = {path:string;files:CatalogFile[];size:number;complete:boolean;quant:string;recommended:boolean};
+export type ProfileRuntime = "llama" | "strata";
+export const profileRuntimeName = (runtime?: ProfileRuntime | null) => runtime === "strata" ? "Strata" : "llama.cpp";
+export const isNativeStrata = (path: string) => /\.strata$/i.test(path);
+export function strataPackageFiles(files:CatalogFile[], repo:string|undefined, main:string) {
+  const recipe=strataPackages.find(row=>row.repo.toLowerCase()===repo?.toLowerCase());
+  if (!recipe || !isNativeStrata(main)) return undefined;
+  const byIdentity=(file:CatalogFile)=>files.find(found=>found.path===file.path&&found.size===file.size&&found.sha256===file.sha256);
+  const primary=recipe.models.find(model=>model.path===main);
+  const required=recipe.alternatives.map(byIdentity).find(file=>file!==undefined);
+  return {required, optional:recipe.optional.flatMap(file=>byIdentity(file)??[]), complete:!!primary && !!byIdentity(primary) && !!required};
+}
 export const canAutoChat = (task?: string | null) => !!task && ['text-generation','conversational'].includes(task.toLowerCase());
 export const canChat = (task?: string | null) => canAutoChat(task) || task?.toLowerCase() === 'image-text-to-text';
 export const isVisionProjector = (path: string) => /mmproj/i.test(path.split(/[\\/]/).pop() ?? '');
@@ -62,30 +74,48 @@ export function isExternalWeightFile(path:string) {
 
 export function isAuxiliaryModelFile(path:string):boolean {
   const name=path.split(/[\\/]/).pop()?.toLowerCase()??"";
+  if (name.endsWith(".safetensors")) return true;
+  if (isNativeStrata(name)) return name.split(/[-_.]/).some(part => ["mtp","vision","mmproj","draft","engram","ple","loop","tokenizer"].includes(part));
   return isExternalWeightFile(path)||name.includes('mmproj')||name.startsWith('eagle3-')||name.includes('-eagle3-')||name.startsWith('draft-')||name.includes('-draft-')||name.includes('speculator')||name.startsWith('mtp-')||name.includes('-mtp-')||name.endsWith('-mtp.gguf')||name.includes('tokenizer')||name.includes('vocab')||name.includes('lora')||name.includes('adapter');
 }
-export function modelVariants(files:CatalogFile[], repo?: string, revision?: string):ModelVariant[]{
-  const recipe = repo?.toLowerCase() === istaPackage.repo.toLowerCase() && revision === istaPackage.revision
+export function verifiedIstaRecipe(repo?: string, revision?: string) {
+  return repo?.toLowerCase() === istaPackage.repo.toLowerCase() && /^[a-f0-9]{40}$/i.test(revision ?? "")
     ? istaPackage : undefined;
+}
+
+export function modelVariants(files:CatalogFile[], repo?: string, revision?: string):ModelVariant[]{
+  const recipe = verifiedIstaRecipe(repo,revision);
   const byPath=new Map(files.map(f=>[f.path,f]));const result:ModelVariant[]=[];
   for(const file of files){
     if(isAuxiliaryModelFile(file.path))continue;
     const match=/^(.*)-(\d{5})-of-(\d{5})(\.gguf)$/i.exec(file.path);let parts=[file];let complete=true;
     const special = recipe?.models.find(model => model.path === file.path);
     if (special && recipe) {
-      const expected = recipe.alternatives[0];
-      const table = byPath.get(expected.path);
+      const expected = recipe.alternatives.find(pin => {
+        const entry = byPath.get(pin.path);
+        return entry?.size === pin.size && entry.sha256 === pin.sha256;
+      });
+      const table = expected && byPath.get(expected.path);
       if (table) parts.push(table);
       complete = file.sha256 === special.sha256 && file.size === special.size
-        && table?.sha256 === expected.sha256 && table?.size === expected.size;
+        && !!table;
     } else if(match){const count=Number(match[3]);if(Number(match[2])!==1||count<2||count>256)continue;parts=[];for(let n=1;n<=count;n++){const p=byPath.get(`${match[1]}-${String(n).padStart(5,'0')}-of-${match[3]}${match[4]}`);if(p)parts.push(p);else complete=false}}
+    if(isNativeStrata(file.path)){
+      const strata=strataPackageFiles(files,repo,file.path);
+      if(strata){
+        if(strata.required)parts.push(strata.required);
+        complete=strata.complete;
+      }
+    }
     complete=complete&&parts.every(p=>Number.isFinite(p.size)&&p.size>0&&!!p.sha256&&/^[a-f0-9]{64}$/i.test(p.sha256));
-    const quant=file.path.match(/(?:UD-)?(?:IQ\d+_[A-Za-z0-9_]+|Q\d+_[A-Za-z0-9_]+|BF16|F16|F32)(?=\.gguf|-\d{5}-of-)/i)?.[0]??t("Quantisierung unbekannt");
+    const quant=file.path.match(/(?:UD-)?(?:IQ\d+_[A-Za-z0-9_]+|Q\d+_[A-Za-z0-9_]+|BF16|F16|F32)(?=\.gguf|-\d{5}-of-)/i)?.[0]
+      ?? (isNativeStrata(file.path) ? "Strata" : t("Quantisierung unbekannt"));
     result.push({path:file.path,files:parts,size:parts.reduce((n,f)=>n+(f.size||0),0),complete,quant,recommended:false});
   }
   const rank=(v:ModelVariant)=>{const q=v.quant.toUpperCase(),fit=v.size<=14*1024**3;if(!v.complete)return 99;if(fit&&q.includes('Q4_K_M'))return 0;if(fit&&q.includes('IQ3_S'))return 1;if(fit&&q.includes('Q4_K_S'))return 2;if(fit&&q.includes('Q4_0'))return 3;if(fit&&q.includes('Q5_K_M'))return 4;if(fit&&q.includes('Q8_0'))return 5;return 10};
   result.sort((a,b)=>rank(a)-rank(b)||a.size-b.size||a.path.localeCompare(b.path));
-  if(result.length&&result[0].complete&&(rank(result[0])<10||result.length===1))result[0].recommended=true;
+  if(result.length&&result[0].complete&&(rank(result[0])<10||result.length===1||
+    (isNativeStrata(result[0].path)&&strataPackageFiles(files,repo,result[0].path)?.complete===true)))result[0].recommended=true;
   return result;
 }
 export function projectorFiles(files:CatalogFile[],modelPath?:string):CatalogFile[]{
