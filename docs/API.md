@@ -16,6 +16,8 @@ Seit 1.0.14 nutzen der Modellkatalog und die Serververwaltung einheitliche `/v1`
 
 Chat und Katalog verwenden OpenAI-kompatible Pfade. Die Profilverwaltung ist eine NMS-Erweiterung. Verwende `/v1/server` und `/v1/models`. Die früheren Netzwerkpfade `/server-info.json` und `/models` liefern ab 1.0.15 HTTP 404 mit `route_not_found`. Ersetze `{id}` in Pfadvorlagen durch die URL-kodierte Profil-ID.
 
+Pi verwendet `POST /v1/chat/completions` für llama.cpp und Strata. Der Wert von `model` ist die exakte NMS-Profil-ID aus `GET /v1/models`. Für die normale Chat-Nutzung reicht ein regulärer API-Schlüssel. Die [Pi-Anleitung](pi-client.md#deutsch) erklärt die Einrichtung mit HTTPS und öffentlichem Serverzertifikat.
+
 ## Modelleintrag
 
 ```json

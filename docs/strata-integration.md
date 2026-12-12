@@ -12,6 +12,8 @@ Unter dem NMS-Serverordner erwartet das Gateway:
 
 NMS startet seinen eigenen lokalen Strata-Prozess erst beim Laden eines Strata-Profils. Externe Strata-Installationen werden dabei nicht übernommen. Die Strata-Startkonfiguration wird aus dem vorbereiteten Profil und seinen NMS-Überschreibungen erzeugt. Die ursprüngliche Profildatei und die Modelldateien bleiben erhalten. NMS verwaltet den API-Schlüssel, Port und Prozess. Strata erhält keine öffentliche Schnittstelle.
 
+NMS lädt Strata bei Bedarf separat vom Windows-Installer herunter. Die [Drittanbieterhinweise](THIRD_PARTY.md#strata) enthalten den MIT-Lizenzhinweis und die Verweise auf Bedingungen für weitere Komponenten und Modellpakete.
+
 ## Modelleinstellungen
 
 In den **Modelleinstellungen** eines Strata-Profils lassen sich Kontext, Parallelität, Vision, KV-Format, Expert-Cache, Prefill, Speicherreserven und der Drafting-Modus einstellen. Bei geeigneten Qwen4-Profilen gibt es eine RAM-/VRAM-Schätzung, eine automatische Kontextwahl beim Laden und die Wahl des Vision-Geräts. Die eingestellte Kontextgröße dient bei aktiver Automatik als Obergrenze. Die Vorschau arbeitet mit dem aktuell freien Speicher. Beim Laden wird der freie Speicher erneut ermittelt.
@@ -26,7 +28,11 @@ Im **Modellkatalog** findet der Formatfilter „Strata“ entsprechend gekennzei
 
 Bei Qwen4-GSQ-RCO enthält das Katalogpaket eine Hauptdatei und eine geprüfte PLE-Tabelle. Die kompatible Q8-Tabelle hat Vorrang vor BF16. Beim lokalen Import erkennt NMS dieselbe Tabelle auch unter Stratas Q6-Dateinamen und bindet den ermittelten Pfad in die Startkonfiguration ein. Die von Strata vorbereiteten Kopien liegen im Test- beziehungsweise Serverordner. Die gezeigte Strata-Kompatibilität hängt von der installierten Engine ab. Die GSQ-RCO-Q2_K_XL-Variante kann als GGUF-Paket heruntergeladen werden. Die Einrichtung für Strata erfordert dafür ein von Strata unterstütztes Backend.
 
+## API und Pi
+
 Über die bestehende NMS-Adresse und den NMS-API-Schlüssel laufen Chat Completions, zustandslose Responses und Anthropic Messages einschließlich deren Tokenzählung. `GET /v1/models` führt die Operationen unter `nmsOperations` am Profil auf. Ein Modellwechsel mit `verifyReasoning` kann ein Strata-Profil laden und meldet dafür den Prüfstatus `unsupported`. Die exakte Chat-Token-Vorabprüfung, Embeddings und die NMS-Promptcache-Verwaltung sind für Strata-Profile als nicht verfügbar gekennzeichnet. Die Hardware- und Modellabnahme ist separat erforderlich.
+
+In Pi wählst du die NMS-Profil-ID des vorbereiteten Strata-Modells. Verwende als Basisadresse die NMS-HTTPS-Adresse mit `/v1`. Das Kontextfenster, die RAM-Reserve und den Modus fürs Vorausraten stellst du in NMS am Profil ein. Die [Pi-Anleitung](pi-client.md#deutsch) zeigt, wie du den Profilkontext im Client einträgst.
 
 ## Monitoring
 

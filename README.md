@@ -1,6 +1,6 @@
 # Nemory Model Server
 
-Nemory Model Server is a Windows desktop app for running local models with llama.cpp or Strata. It can serve models to Nemory, a self-hosted second brain, and other OpenAI-compatible clients.
+Nemory Model Server is a Windows desktop app for running local models with llama.cpp or Strata. It serves models to Nemory, the Pi coding agent, and other OpenAI-compatible clients.
 
 - Start, stop, and restart the server. Monitor generation speed, live GPU status, per-model memory placement, and API activity.
 - Import existing GGUF or Strata files or download models from the Hugging Face catalog.
@@ -19,7 +19,7 @@ The screenshot shows a test instance with custom ports. Use the addresses shown 
 
 1. Download the Windows x64 installer from [GitHub Releases](https://github.com/nemory-forge/nemory-model-server/releases) and select separate folders for server data and models in the first-run wizard.
 2. In **Settings → Runtime updates**, install CUDA for NVIDIA or Vulkan for compatible adapters. Under **Graphics devices for the model server**, configure up to five GPUs. In **Overview**, select **One GPU**, **One model per GPU**, or **One model across GPUs**. Sharing one model requires a common runtime across the selected devices. All modes use the same client API address.
-3. Under **My models**, add a local GGUF file or download one from the catalog. Start the server and select its profile.
+3. Add a local model under **My Models** or download a package from the **Model Catalog**. The catalog saves each package under the configured model folder by publisher and repository. Downloads are verified before the completed files are made available. Start the server and select the profile you want to use.
 4. Copy the base URL ending in `/v1` from **API & access** into the client. For HTTPS, import the exported public certificate into that client. If API keys are enabled, configure a bearer key in the client.
 
 The app and installer support English and German. The app includes the manual, also available in [English](app/ANLEITUNG.en.html) and [German](app/ANLEITUNG.html).
@@ -27,6 +27,12 @@ The app and installer support English and German. The app includes the manual, a
 Install Strata under **Settings → Runtime updates** to run a compatible model on one NVIDIA GPU via the same NMS API. Select **Check for Strata** on a local model or request a Strata profile in the catalog. See [Strata setup and supported features](docs/strata-integration.md).
 
 Open **Monitoring → Live** for prompt and output speeds, model memory, context usage, and cache totals since the model loaded. **Requests & logs** lets you inspect individual requests.
+
+## Connecting Pi
+
+Use the NMS HTTPS address, the exported public certificate, and a named API key. Set the profile ID from **My Models** as the model ID in Pi. Pi uses the same NMS Chat Completions endpoint for llama.cpp and Strata profiles.
+
+[Pi setup in English and German](docs/pi-client.md)
 
 ## Connecting Nemory
 
@@ -87,7 +93,7 @@ A JSON error contains the stable `error.code` and the same UUID in `error.reques
 
 The API routes requests by model ID. Loading checks include the RAM used by integrated GPUs and leave the configured reserve for Windows. Hardware recommendations use the selected devices and model profile. The optional `mmap` setting reads weights from their existing GGUF file. The context and compute buffers still need RAM or VRAM.
 
-**Overview → Model memory** shows backend-reported allocations per loaded model on each GPU and in system RAM. A model shared across GPUs has one bar. **Memory details** shows weights, context and compute buffers, the prompt-cache RAM limit, and saved prompt-cache size when available. File mapping and on-demand SSD reads appear separately from the allocated RAM and GPU buffers.
+**Monitoring → Live → Model memory** shows the available memory figures for each loaded model. For llama.cpp, **Memory details** can show weights, context and compute buffers per device, plus prompt-cache limits and saved cache size. A model shared across GPUs has one bar with a segment for each reported device. For Strata, NMS shows measured process VRAM and RAM. Expert and cache details depend on what the engine reports. File mapping and on-demand SSD reads are shown separately when reported.
 
 The tested hardware combination is one NVIDIA card and an AMD integrated GPU. Testing on pairs of dedicated cards is welcome. See the [hardware checks](CONTRIBUTING.md#gpu-testing--gpu-tests).
 
@@ -111,4 +117,4 @@ Ideas, bug reports, and improvements are welcome. See [how to contribute in Engl
 
 ## License
 
-Nemory Model Server is available under the [MIT License](LICENSE). The [third-party notices](docs/THIRD_PARTY.md) document the terms that apply to dependencies and bundled components.
+Nemory Model Server is available under the [MIT License](LICENSE). The [third-party notices](docs/THIRD_PARTY.md) cover bundled dependencies, separately downloaded runtimes such as Strata and llama.cpp, and model packages.
