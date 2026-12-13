@@ -13,7 +13,7 @@ Chat, streaming, tool calls, reasoning, and structured output depend on the sele
 
 ![Nemory Model Server on Windows with a Qwen4 Strata model loaded](docs/images/nms-server-overview.jpg)
 
-| Strata monitoring | Model catalog |
+| Live monitoring | Model catalog |
 | --- | --- |
 | [![Monitoring view showing GPU and system memory used by Strata](docs/images/nms-strata-monitoring.jpg)](docs/images/nms-strata-monitoring.jpg) | [![Qwen4 GSQ-RCO package with its required n-Gram file](docs/images/nms-model-catalog.jpg)](docs/images/nms-model-catalog.jpg) |
 
