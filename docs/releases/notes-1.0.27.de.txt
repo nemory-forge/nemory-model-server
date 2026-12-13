@@ -1,0 +1,2 @@
+- Der Modellkatalog erkennt DFlash- und DFlash2-Dateien als Zusatzmodelle für spekulative Dekodierung. Sie erscheinen nicht mehr als Hauptmodell oder Startvorschlag.
+- Einzelne Draft-Dateien können weiterhin gezielt heruntergeladen werden. Paketdownload und Profilregistrierung weisen sie als eigenständiges Modell ab.

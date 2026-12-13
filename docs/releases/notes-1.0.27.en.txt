@@ -1,0 +1,2 @@
+- The model catalog recognizes DFlash and DFlash2 files as speculative decoding add-ons. It excludes them from main model variants and recommendations.
+- Draft files remain available for individual download. Package downloads and profile registration reject them as standalone models.
