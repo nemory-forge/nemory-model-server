@@ -524,7 +524,7 @@ pub(crate) fn appended(original:&str,id:&str,context:u32,file:&str,projector:Opt
   let lower=file.to_ascii_lowercase();let name=Path::new(&lower).file_name().and_then(|x|x.to_str()).unwrap_or("");
  if name.contains("mmproj"){return Err("Eine Vision-Zusatzdatei kann nicht allein als Modell verwendet werden.".into())}
  if external_weight_file(name){return Err("Externe GGUF-Gewichte benötigen ein Hauptmodell.".into())}
- if name.starts_with("eagle3-")||name.contains("-eagle3-")||name.starts_with("draft-")||name.contains("-draft-")||name.contains("speculator"){return Err("Diese GGUF sieht nach einem Zusatzmodell für spekulative Dekodierung aus und kann nicht als eigenständiges Chatmodell eingerichtet werden.".into())}
+ if draft_model_file(name){return Err("Diese GGUF sieht nach einem Zusatzmodell für spekulative Dekodierung aus und kann nicht als eigenständiges Chatmodell eingerichtet werden.".into())}
  if let Some(projector)=projector {if projector.contains(['\r','\n']){return Err("Ungültige Zusatzdatei.".into())}}
   let path=file.replace('\\',"/");let projector_line=projector.map(|p|format!("mmproj = {}\n",p.replace('\\',"/"))).unwrap_or_default();Ok(format!("{}\n\n[{}]\nmodel = {}\n{}ctx-size = {}\nparallel = 1\nn-gpu-layers = auto\njinja = true\nload-on-startup = false\n",original.trim_end(),id,path,projector_line,context))
 }
@@ -560,10 +560,24 @@ pub(crate) fn external_gguf_file(path: &str) -> bool {
     path.ends_with(".gguf_file") && external_weight_file(&path)
 }
 
+fn draft_model_file(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+    name.starts_with("eagle3-") || name.contains("-eagle3-")
+        || name.starts_with("draft-") || name.contains("-draft-") || name.contains("speculator")
+        || name.split(['-', '_', '.']).any(|part| matches!(part, "dflash" | "dflash2"))
+}
+
+pub(crate) fn auxiliary_gguf_file(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+    external_weight_file(&name) || name.contains("mmproj") || draft_model_file(&name)
+        || name.starts_with("mtp-") || name.contains("-mtp-") || name.ends_with("-mtp.gguf")
+        || name.contains("tokenizer") || name.contains("vocab") || name.contains("lora") || name.contains("adapter")
+}
+
 pub(crate) fn auto_candidate(file:&str)->Result<Option<String>,String>{
  if crate::model_package_recipe::native_strata(file){return Ok(None)}
- let path=Path::new(file);let name=path.file_name().and_then(|v|v.to_str()).ok_or("Modellname ist ungültig.")?;let lower=name.to_ascii_lowercase();
- if external_weight_file(&lower)||lower.contains("mmproj")||lower.starts_with("eagle3-")||lower.contains("-eagle3-")||lower.starts_with("draft-")||lower.contains("-draft-")||lower.contains("speculator")||lower.starts_with("mtp-")||lower.contains("-mtp-")||lower.ends_with("-mtp.gguf")||lower.contains("tokenizer")||lower.contains("vocab")||lower.contains("lora")||lower.contains("adapter"){return Ok(None)}
+ let path=Path::new(file);let name=path.file_name().and_then(|v|v.to_str()).ok_or("Modellname ist ungültig.")?;
+ if auxiliary_gguf_file(name){return Ok(None)}
  if let Some((left,right))=name.rsplit_once("-of-") {
   let count=right.strip_suffix(".gguf").or_else(||right.strip_suffix(".GGUF")).ok_or("Ungültiger Name der Teildatei.")?;
   let (prefix,index)=left.rsplit_once('-').ok_or("Ungültiger Name der Teildatei.")?;
@@ -724,6 +738,11 @@ async fn create_profile(server_root:String,id:String,context:u32,model:String,pr
 #[cfg(test)] mod tests {use super::*;#[test]fn validates_and_preserves_existing_profiles(){let original="[existing]\nmodel = D:/x.gguf\n";let result=appended(original,"new-8k",8192,"D:/Models/a.gguf",None).unwrap();assert!(result.contains("[existing]"));assert!(result.contains("[new-8k]"));assert!(appended(original,"existing",8192,"D:/x.gguf",None).is_err());assert!(appended(original,"bad]id",8192,"D:/x.gguf",None).is_err());assert!(appended(original,"ok-id",8192,"D:/mmproj.gguf",None).is_err());assert!(appended(original,"ok-id",8192,"D:/eagle3-gpt-oss-20b-BF16.gguf",None).is_err());assert!(appended(original,"ok-id",8192,"D:/split-00001-of-00002.gguf",None).is_ok());}}#[cfg(test)] mod shard_tests {
  use super::*;
  use serde_json::json;
+ #[test]
+ fn cannot_register_a_dflash_drafter_as_a_chat_profile() {
+  let draft = "D:/models/MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf";
+  assert!(appended("version = 1", "draft-8k", 8192, draft, None).is_err());
+ }
  #[test] fn automatic_selection_excludes_auxiliary_and_maps_shards(){
   assert_eq!(auto_candidate("D:/m/eagle3-model.gguf").unwrap(),None);assert_eq!(auto_candidate("D:/m/mmproj-model.gguf").unwrap(),None);
   assert!(auto_candidate("D:/m/model-00002-of-00003.gguf").unwrap().unwrap().ends_with("model-00001-of-00003.gguf"));

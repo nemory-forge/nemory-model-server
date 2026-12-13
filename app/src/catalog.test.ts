@@ -161,6 +161,25 @@ describe('Modellkatalog: nachvollziehbare Kennzeichnung', () => {
     expect(modelVariants([main, {...table, sha256:"f".repeat(64)}], istaPackage.repo, istaPackage.revision)[0].complete).toBe(false);
     expect(modelVariants(files, "someone/else", istaPackage.revision)[0].complete).toBe(false);
   });
+  it("keeps DFlash files out of the model variants and labels them as draft add-ons", () => {
+    const mainFiles = [
+      {path:"UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",size:21*1024**3,sha256:"a".repeat(64)},
+      {path:"UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",size:12*1024**3,sha256:"b".repeat(64)},
+    ];
+    const draftFiles = [
+      {path:"MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf",size:239988736,sha256:"c".repeat(64)},
+      {path:"Qwen-DFlash2-Q8_0.gguf",size:431000000,sha256:"d".repeat(64)},
+      {path:"Qwen-DFlash2.strata",size:431000000,sha256:"e".repeat(64)},
+    ];
+
+    expect(modelVariants([...draftFiles,...mainFiles])).toEqual([
+      expect.objectContaining({path:mainFiles[0].path,files:mainFiles,complete:true}),
+    ]);
+    expect(modelVariants(draftFiles)).toEqual([]);
+    for (const draft of draftFiles) {
+      expect(fileBadges(draft.path)).toContainEqual(expect.objectContaining({label:"EAGLE-/Draft-Zusatzmodell"}));
+    }
+  });
   it('schlägt nur eine vollständige Variante vor und fasst ihre Teile zusammen',()=>{
     const hash='a'.repeat(64);const files=[{path:'model-Q4_K_M-00001-of-00002.gguf',size:100,sha256:hash},{path:'model-Q4_K_M-00002-of-00002.gguf',size:150,sha256:hash},{path:'model-Q8_0.gguf',size:400,sha256:hash},{path:'mmproj-F16.gguf',size:20,sha256:hash},{path:'mmproj-Q8.gguf',size:10,sha256:hash},{path:'mtp-extra.gguf',size:1,sha256:hash}];
     const result=modelVariants(files);expect(result).toHaveLength(2);expect(result[0]).toMatchObject({recommended:true,size:250,complete:true});expect(result[0].files).toHaveLength(2);expect(projectorFiles(files)[0].path).toBe('mmproj-F16.gguf');

@@ -11,9 +11,11 @@ Nemory Model Server is a Windows desktop app for running local models with llama
 
 Chat, streaming, tool calls, reasoning, and structured output depend on the selected model, its template, and the installed runtime. The client executes tools.
 
-![Windows server overview showing the system status and a Qwen model shared across two GPUs](docs/images/windows-overview.png)
+![Nemory Model Server on Windows with a Qwen4 Strata model loaded](docs/images/nms-server-overview.jpg)
 
-The screenshot shows a test instance with custom ports. Use the addresses shown under **API & Access** in your installation.
+| Strata monitoring | Model catalog |
+| --- | --- |
+| [![Monitoring view showing GPU and system memory used by Strata](docs/images/nms-strata-monitoring.jpg)](docs/images/nms-strata-monitoring.jpg) | [![Qwen4 GSQ-RCO package with its required n-Gram file](docs/images/nms-model-catalog.jpg)](docs/images/nms-model-catalog.jpg) |
 
 ## Getting started
 

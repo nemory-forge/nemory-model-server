@@ -24,7 +24,7 @@ import { ModelPackagePicker } from "./ModelPackagePicker";
 import { PublisherFilter } from "./PublisherFilter";
 import { ToggleSwitch } from "./ToggleSwitch";
 import { ApiRequestLog, type ApiEvent } from "./ApiRequestLog";
-import { modelType, fileBadges, quantizationHint, catalogCapabilities, catalogCardEvidence, catalogModelType, modelDetailBadges, canAutoChat, canChat, isAuxiliaryModelFile, isNativeStrata, isVisionProjector, modelVariants, projectorFiles, profileDisplayLabel, profileRuntimeName, reasoningSummary, type ProfileRuntime, type ReasoningValue, type Badge, type CatalogCapability, type ConfirmedCapabilities, type HubCard, type ReportedCapabilities } from "./catalog";
+import { modelType, fileBadges, quantizationHint, catalogCapabilities, catalogCardEvidence, catalogModelType, modelDetailBadges, canAutoChat, canChat, isAuxiliaryModelFile, isDraftFile, isNativeStrata, isVisionProjector, modelVariants, projectorFiles, profileDisplayLabel, profileRuntimeName, reasoningSummary, type ProfileRuntime, type ReasoningValue, type Badge, type CatalogCapability, type ConfirmedCapabilities, type HubCard, type ReportedCapabilities } from "./catalog";
 
 const OfflineGuide = lazy(() => import("./OfflineGuide"));
 type ApiKeyEntry = {id:string;name:string;profileManagement?:boolean;advancedProfileManagement?:boolean};
@@ -80,7 +80,6 @@ const tabs: { name: Tab; icon: typeof Server }[] = [
   { name:"Übersicht", icon:LayoutGrid }, { name:"Meine Modelle", icon:Boxes }, { name:"Modellkatalog", icon:Globe2 }, { name:"Downloads", icon:Download }, { name:"API & Zugang", icon:KeyRound }, { name:"Monitoring", icon:Activity }, { name:"Einstellungen", icon:Settings }, { name:"Handbuch", icon:BookOpen },
 ];
 const label = (s: string) => ({loaded:t("Geladen"), unloaded:t("Nicht geladen"), loading:t("Lädt"), unloading:t("Entlädt"), sleeping:t("Ruhezustand"),unknown:t("Unbekannt")}[s] ?? s);
-const isDraftFile = (path:string) => {const name=path.split(/[\\/]/).pop()?.toLowerCase() ?? "";return name.startsWith("eagle3-")||name.includes("-eagle3-")||name.startsWith("draft-")||name.includes("-draft-")||name.includes("speculator")};
 const downloadLabel = (s:string) => ({preparing:t("Wird vorbereitet"),downloading:t("Lädt"),verifying:t("Prüft SHA-256"),pausing:t("Wird pausiert"),paused:t("Pausiert"),cancelling:t("Wird abgebrochen"),cancelled:t("Abgebrochen"),registering:t("Modell wird hinzugefügt"),registration_pending:t("Modell wird später hinzugefügt"),complete:t("Geprüft und fertig"),error:t("Fehler")}[s] ?? s);
 const gb = (n: number | null) => n == null ? t("Unbekannt") : `${(n / 1024 ** 3).toFixed(2)} GiB`;
 const transferSpeed = (bytesPerSecond: number) => {

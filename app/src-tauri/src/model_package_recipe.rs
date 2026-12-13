@@ -134,5 +134,5 @@ pub(crate) fn native_strata(path: &str) -> bool {
 pub(crate) fn auxiliary_strata(path: &str) -> bool {
     if !native_strata(path) { return false; }
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
-    name.split(['-', '_', '.']).any(|token| matches!(token,"mtp"|"vision"|"mmproj"|"draft"|"engram"|"ple"|"loop"|"tokenizer"))
+    name.split(['-', '_', '.']).any(|token| matches!(token,"mtp"|"vision"|"mmproj"|"draft"|"dflash"|"dflash2"|"engram"|"ple"|"loop"|"tokenizer"))
 }

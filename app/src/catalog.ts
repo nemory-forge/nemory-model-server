@@ -19,6 +19,13 @@ export const canAutoChat = (task?: string | null) => !!task && ['text-generation
 export const canChat = (task?: string | null) => canAutoChat(task) || task?.toLowerCase() === 'image-text-to-text';
 export const isVisionProjector = (path: string) => /mmproj/i.test(path.split(/[\\/]/).pop() ?? '');
 
+export function isDraftFile(path: string): boolean {
+  const name = path.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+  return name.startsWith('eagle3-') || name.includes('-eagle3-') ||
+    name.startsWith('draft-') || name.includes('-draft-') || name.includes('speculator') ||
+    /(?:^|[-_.])dflash2?(?:[-_.]|$)/.test(name);
+}
+
 // The Hub's task metadata describes a repository, not a tested GGUF or server.
 const tasks: Record<string, [string, string, string]> = {
   'text-generation': ['Textgenerierung / LLM', 'text', 'Erzeugt Text; Chat-Eignung ist nicht bestätigt.'],
@@ -58,7 +65,7 @@ export function fileBadges(path: string): Badge[] {
   const name = path.split(/[\\/]/).pop()?.toLowerCase() ?? '';
   const badges: Badge[] = [];
   if (isVisionProjector(path)) badges.push({label:t("Vision-Zusatzdatei"),tone:'warning',detail:t("Aus dem Dateinamen erkannt: benötigt ein passendes Hauptmodell und ist kein eigenständiges Chatmodell.")});
-  if (name.startsWith('eagle3-') || name.includes('-eagle3-') || name.startsWith('draft-') || name.includes('-draft-') || name.includes('speculator')) badges.push({label:t("EAGLE-/Draft-Zusatzmodell"),tone:'warning',detail:t("Aus dem Dateinamen vermutet: benötigt ein passendes Hauptmodell und ist kein eigenständiges Chatmodell.")});
+  if (isDraftFile(path)) badges.push({label:t("EAGLE-/Draft-Zusatzmodell"),tone:'warning',detail:t("Aus dem Dateinamen vermutet: benötigt ein passendes Hauptmodell und ist kein eigenständiges Chatmodell.")});
   if (isExternalWeightFile(path) || name.startsWith('mtp-') || name.includes('-mtp-') || name.endsWith('-mtp.gguf') || name.startsWith('no-ple-') || name.includes('tokenizer') || name.includes('vocab') || name.includes('lora') || name.includes('adapter')) badges.push({label:t("Mögliche Spezial-/Zusatzdatei"),tone:'warning',detail:t("Der Dateiname deutet auf ein Spezialmodell oder separate Komponenten hin. Die Vollständigkeit ist nicht automatisch bestimmbar.")});
   const shard = /-(\d{5})-of-(\d{5})\.gguf$/i.exec(name);
   if (shard) badges.push({label:t("Teil {0} von {1}", [Number(shard[1]), Number(shard[2])]),tone:'warning',detail:t("Aus dem Dateinamen erkannt: alle Teile müssen vollständig im selben Ordner liegen.")});
@@ -75,8 +82,8 @@ export function isExternalWeightFile(path:string) {
 export function isAuxiliaryModelFile(path:string):boolean {
   const name=path.split(/[\\/]/).pop()?.toLowerCase()??"";
   if (name.endsWith(".safetensors")) return true;
-  if (isNativeStrata(name)) return name.split(/[-_.]/).some(part => ["mtp","vision","mmproj","draft","engram","ple","loop","tokenizer"].includes(part));
-  return isExternalWeightFile(path)||name.includes('mmproj')||name.startsWith('eagle3-')||name.includes('-eagle3-')||name.startsWith('draft-')||name.includes('-draft-')||name.includes('speculator')||name.startsWith('mtp-')||name.includes('-mtp-')||name.endsWith('-mtp.gguf')||name.includes('tokenizer')||name.includes('vocab')||name.includes('lora')||name.includes('adapter');
+  if (isNativeStrata(name)) return name.split(/[-_.]/).some(part => ["mtp","vision","mmproj","draft","dflash","dflash2","engram","ple","loop","tokenizer"].includes(part));
+  return isExternalWeightFile(path)||name.includes('mmproj')||isDraftFile(path)||name.startsWith('mtp-')||name.includes('-mtp-')||name.endsWith('-mtp.gguf')||name.includes('tokenizer')||name.includes('vocab')||name.includes('lora')||name.includes('adapter');
 }
 export function verifiedIstaRecipe(repo?: string, revision?: string) {
   return repo?.toLowerCase() === istaPackage.repo.toLowerCase() && /^[a-f0-9]{40}$/i.test(revision ?? "")
@@ -125,7 +132,7 @@ export function projectorFiles(files:CatalogFile[],modelPath?:string):CatalogFil
 
 export function quantizationHint(path:string):string {
   const name=path.split(/[\\/]/).pop()?.toUpperCase() ?? '';
-  if (/MMProj|EAGLE|DRAFT|SPECULATOR/i.test(name)) return t("Zusatzdatei: gehört zu einem passenden Hauptmodell.");
+  if (/MMProj|EAGLE|DRAFT|SPECULATOR/i.test(name) || isDraftFile(path)) return t("Zusatzdatei: gehört zu einem passenden Hauptmodell.");
   if (/Q4_K_M(?:[-_.]|$)/.test(name)) return t("Q4_K_M: Häufig ein guter erster Kompromiss zwischen Speicherbedarf und Qualität.");
   if (/(?:^|[-_])(?:UD-)?IQ3_S(?:[-_.]|$)/.test(name)) return t("IQ3_S: Stärker komprimiert; spart Speicher, kann Qualität kosten.");
   if (/(?:^|[-_])Q[23]_/.test(name)) return t("Stärkere Komprimierung braucht oft weniger Speicher; Qualität und Geschwindigkeit hängen vom Modell ab.");

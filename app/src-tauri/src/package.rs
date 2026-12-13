@@ -47,12 +47,11 @@ fn stopped(id:&str,cancel:&AtomicBool){
         job.message="Das Paket kann später fortgesetzt werden; vorhandene Dateien bleiben erhalten.".into();
     });
 }
-fn auxiliary(path:&str)->bool {let n=path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();n.contains("mmproj")||n.starts_with("eagle3-")||n.contains("-eagle3-")||n.starts_with("draft-")||n.contains("-draft-")||n.contains("speculator")||n.starts_with("mtp-")||n.contains("-mtp-")||n.ends_with("-mtp.gguf")||profiles::external_weight_file(&n)||n.contains("tokenizer")||n.contains("vocab")||n.contains("lora")||n.contains("adapter")}
 fn projector(path:&str)->bool {path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase().contains("mmproj")}
 fn get_entry<'a>(entries:&'a [Value],path:&str)->Result<&'a Value,String>{entries.iter().find(|e|e["type"]=="file"&&e["path"].as_str()==Some(path)).ok_or_else(||format!("Datei in der gewählten Revision nicht gefunden: {path}"))}
 fn verified_entry<'a>(entries:&'a [Value],path:&str)->Result<&'a Value,String>{let e=get_entry(entries,path)?;let sha=e.pointer("/lfs/oid").and_then(Value::as_str).ok_or_else(||format!("Keine SHA-256-Prüfsumme für {path}."))?;if sha.len()!=64||!sha.chars().all(|c|c.is_ascii_hexdigit())||!e["size"].as_u64().is_some_and(|n|n>0){return Err(format!("Ungültige Dateiinformationen für {path}."))}Ok(e)}
 fn package_files(entries:&[Value],model:&str,extra:Option<&str>,weights:&[String])->Result<Vec<String>,String>{
- hub::safe_path(model)?;if !model.to_ascii_lowercase().ends_with(".gguf")||auxiliary(model){return Err("Bitte ein eigenständiges Hauptmodell auswählen; diese Datei ist eine Zusatzdatei oder ihr Zweck ist unklar.".into())}
+ hub::safe_path(model)?;if !model.to_ascii_lowercase().ends_with(".gguf")||profiles::auxiliary_gguf_file(model){return Err("Bitte ein eigenständiges Hauptmodell auswählen; diese Datei ist eine Zusatzdatei oder ihr Zweck ist unklar.".into())}
  let first=profiles::auto_candidate(model)?.ok_or("Die gewählte Datei ist kein eigenständiges Modell.")?;if first.replace('\\',"/")!=model{return Err("Bitte den ersten Teil der Modellvariante auswählen.".into())}
  let name = model.rsplit('/').next().unwrap_or(model);
  let directory = model.strip_suffix(name).unwrap_or("");
@@ -373,6 +372,20 @@ async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<Strin
      });
  }
  fn file(name:&str)->Value{json!({"type":"file","path":name,"size":100,"lfs":{"oid":"a".repeat(64)}})}
+ #[test]
+ fn dflash_files_cannot_be_downloaded_as_a_main_model() {
+     let drafts = ["MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", "model_DFlash2_Q8_0.gguf"];
+     let native_draft = "model-DFlash2.strata";
+     let main = "MTP/Qwen4-35B-A3B-Q4_K_M.gguf";
+     let files = [file(drafts[0]), file(drafts[1]), file(native_draft), file(main)];
+
+     for draft in drafts {
+         assert!(package_files(&files, draft, None, &[]).is_err());
+         assert_eq!(profiles::auto_candidate(draft).unwrap(), None);
+     }
+     assert!(resolve_files(&files, "owner/repo", &"a".repeat(40), native_draft, None, &[]).is_err());
+     assert_eq!(package_files(&files, main, None, &[]).unwrap(), [main]);
+ }
  #[test]fn resolves_all_shards_and_selected_projector(){let files=vec![file("x/model-Q4-00001-of-00002.gguf"),file("x/model-Q4-00002-of-00002.gguf"),file("x/mmproj-F16.gguf"),file("x/mmproj-Q8.gguf")];let r=package_files(&files,"x/model-Q4-00001-of-00002.gguf",Some("x/mmproj-F16.gguf"),&[]).unwrap();assert_eq!(r,vec!["x/model-Q4-00001-of-00002.gguf","x/model-Q4-00002-of-00002.gguf","x/mmproj-F16.gguf"]);assert!(package_files(&files,"x/model-Q4-00001-of-00002.gguf",None,&[]).is_ok());assert!(package_files(&files,"x/model-Q4-00002-of-00002.gguf",Some("x/mmproj-F16.gguf"),&[]).is_err());assert!(package_files(&files[..2],"x/model-Q4-00001-of-00002.gguf",None,&[]).is_ok());assert!(package_files(&files[..1],"x/model-Q4-00001-of-00002.gguf",None,&[]).is_err());}
  #[test]fn rejects_auxiliary_as_main_and_unsafe_paths(){let f=vec![file("mmproj-F16.gguf"),file("model-Q4.gguf")];assert!(package_files(&f,"mmproj-F16.gguf",None,&[]).is_err());assert!(package_files(&f,"../model-Q4.gguf",None,&[]).is_err());assert!(package_files(&f,"model-Q4.gguf",Some("model-Q4.gguf"),&[]).is_err());}
  #[test]fn does_not_attach_a_projector_from_another_model_directory(){let f=vec![file("text/model-Q4.gguf"),file("different/mmproj-F16.gguf")];assert_eq!(package_files(&f,"text/model-Q4.gguf",None,&[]).unwrap(),vec!["text/model-Q4.gguf"]);assert!(package_files(&f,"text/model-Q4.gguf",Some("different/mmproj-F16.gguf"),&[]).is_err());}
