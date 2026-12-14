@@ -460,7 +460,44 @@ pub(crate) async fn start_download_internal(repo:String,revision:String,file:Str
  if lock.iter().any(|item|item.target_key==target_key&&active_status(&item.job.status)){
      return Err("Für diese Datei läuft bereits ein Download.".into());
  }
- if target.exists(){return Err("Die Zieldatei existiert bereits und wird nicht überschrieben.".into())}
+ if let Ok(existing)=fs::symlink_metadata(&target) {
+     if !existing.is_file() || existing.file_type().is_symlink() || existing.len()!=size
+         || !dunce::canonicalize(&target).is_ok_and(|path| path.starts_with(&canonical))
+     {
+         return Err("Die vorhandene Datei passt nicht zum Download und bleibt erhalten.".into());
+     }
+     let id=new_job_id();
+     lock.retain(|item|item.target_key!=target_key||item.job.package_file);
+     lock.push(Active{
+         job:Job{id:id.clone(),repo,revision,file,status:"verifying".into(),downloaded:0,total:size,
+             message:"Vorhandene Datei wird anhand der SHA-256 geprüft.".into(),
+             target:target.to_string_lossy().into_owned(),package_file:slot.is_none()},
+         stop:Arc::new(AtomicBool::new(false)),wake:Arc::new(tokio::sync::Notify::new()),rate:None,target_key,volume:target_volume,
+     });
+     drop(lock);
+     let task=id.clone();
+     tauri::async_runtime::spawn_blocking(move || {
+         let _slot=slot;
+         let mut updated=Instant::now();
+         let result=verify_checksum_with_progress(&target,&sha,|bytes|{
+             if bytes>=size || updated.elapsed()>=Duration::from_millis(200) {
+                 change(&task,|job|job.downloaded=bytes.min(size));
+                 updated=Instant::now();
+             }
+             Ok(())
+         });
+         change(&task,|job|{
+             let (status,message)=if result.is_ok() {
+                 ("complete","Vorhandene Datei ist SHA-256-geprüft und wird wiederverwendet.")
+             } else {
+                 ("error","SHA-256 der vorhandenen Datei stimmt nicht. Die Datei bleibt erhalten.")
+             };
+             job.status=status.into();
+             job.message=message.into();
+         });
+     });
+     return Ok(id);
+ }
  let partial=dir.join(format!("{}.nms-part",parts.last().unwrap()));let manifest_path=dir.join(format!("{}.nms-part.json",parts.last().unwrap()));
  let manifest=Manifest{repo:repo.clone(),revision:revision.clone(),file:file.clone(),size,sha256:sha.clone()};
  let offset=if partial.exists()||manifest_path.exists(){let saved:Manifest=serde_json::from_slice(&fs::read(&manifest_path).map_err(|_|"Unvollständiger Download ohne passende Metadaten; Datei bleibt erhalten.")?).map_err(|_|"Ungültige Downloadmetadaten.")?;if saved!=manifest||!partial.is_file(){return Err("Vorhandener unvollständiger Download gehört zu einer anderen Datei und bleibt erhalten.".into())}fs::metadata(&partial).map_err(|_|"Unvollständige Datei nicht lesbar.")?.len()}else{0};
@@ -470,7 +507,10 @@ pub(crate) async fn start_download_internal(repo:String,revision:String,file:Str
  if !partial.exists(){let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|_|"Temporäre Datei konnte nicht erstellt werden.")?;f.flush().map_err(|_|"Temporäre Datei konnte nicht geschrieben werden.")?;fs::write(&manifest_path,serde_json::to_vec(&manifest).map_err(|_|"Metadatenfehler.")?).map_err(|_|"Downloadmetadaten konnten nicht gespeichert werden.")?;}
  let target_for_auto=target.clone();
  let info=ModelInfo{manifest:manifest.clone(),pipeline:pipeline.clone(),tags:model_tags(&metadata)};
- let auto_manifest=if server_root.is_some() && chat_task(pipeline.as_deref()) && !crate::profiles::requires_external_weights(&target.to_string_lossy()) && crate::profiles::auto_candidate(&target.to_string_lossy())?.is_some(){Some(manifest.clone())}else{None};
+ let needs_package=crate::profiles::requires_external_weights(&file)
+     || crate::model_package_recipe::external_ple_recipe(&repo,&revision,&file).is_some();
+ let auto_manifest=if server_root.is_some() && chat_task(pipeline.as_deref()) && !needs_package
+     && crate::profiles::auto_candidate(&target.to_string_lossy())?.is_some(){Some(manifest.clone())}else{None};
  let id=new_job_id();
  let stop=Arc::new(AtomicBool::new(false));
  let wake=Arc::new(tokio::sync::Notify::new());
@@ -497,7 +537,7 @@ pub(crate) async fn start_download_internal(repo:String,revision:String,file:Str
     Err(e)=>("registration_pending",format!("Datei geprüft; automatisches Hinzufügen ausstehend: {e}")),
    }
   } else {
-   ("complete",if crate::profiles::auto_candidate(&target_for_auto.to_string_lossy()).ok().flatten().is_none(){"SHA-256 geprüft. Zusatzdatei gespeichert; kein eigenständiges Chatmodell.".into()}else if pipeline.is_none(){"SHA-256 geprüft. Modelltyp unbekannt; bitte vor dem manuellen Hinzufügen prüfen.".into()}else if crate::profiles::requires_external_weights(&target_for_auto.to_string_lossy()){"SHA-256 geprüft. Lade das Modellpaket mit den erforderlichen externen Gewichten herunter.".into()}else if !chat_task(pipeline.as_deref()){format!("SHA-256 geprüft. Modelltyp {} wird nicht automatisch als Chat eingerichtet.",pipeline.as_deref().unwrap_or("unbekannt"))}else{"SHA-256 geprüft. Datei gespeichert.".into()})
+   ("complete",if crate::profiles::auto_candidate(&target_for_auto.to_string_lossy()).ok().flatten().is_none(){"SHA-256 geprüft. Zusatzdatei gespeichert; kein eigenständiges Chatmodell.".into()}else if pipeline.is_none(){"SHA-256 geprüft. Modelltyp unbekannt; bitte vor dem manuellen Hinzufügen prüfen.".into()}else if needs_package{"SHA-256 geprüft. Lade das Modellpaket mit den erforderlichen externen Gewichten herunter.".into()}else if !chat_task(pipeline.as_deref()){format!("SHA-256 geprüft. Modelltyp {} wird nicht automatisch als Chat eingerichtet.",pipeline.as_deref().unwrap_or("unbekannt"))}else{"SHA-256 geprüft. Datei gespeichert.".into()})
   };
   change(&task_id, |job| {job.status=status.into();job.message=message;});
  });
@@ -868,8 +908,26 @@ mod tests {
    start_download("ggml-org/models".into(),revision.clone(),file.into(),temp.to_string_lossy().into_owned(),None,Some("server-not-present".into())).await.unwrap();
    let mut complete=false;for _ in 0..600{let state=download_status().pop().unwrap();if state["status"]=="complete"{assert!(state["message"].as_str().unwrap().contains("unbekannt"));complete=true;break}if state["status"]=="error"{panic!("download failed: {}",state["message"])}tokio::time::sleep(Duration::from_millis(100)).await;}assert!(complete);
    let target=temp.join("ggml-org/models/tinyllamas/stories260K.gguf");assert_eq!(fs::metadata(&target).unwrap().len(),1185376);
-   assert!(start_download("ggml-org/models".into(),revision.clone(),file.into(),temp.to_string_lossy().into_owned(),None,None).await.is_err());
-   let data=fs::read(&target).unwrap();let part=target.with_file_name("stories260K.gguf.nms-part");let manifest=target.with_file_name("stories260K.gguf.nms-part.json");
+   let data=fs::read(&target).unwrap();
+   let modified=fs::metadata(&target).unwrap().modified().unwrap();
+   let retry=|revision:String,root:String| start_download("ggml-org/models".into(),revision,file.into(),root,None,None);
+   let verify=|id:String| async move {
+       for _ in 0..600 {
+           let state=file_status(&id).unwrap();
+           if matches!(state["status"].as_str(),Some("complete"|"error")) {return state}
+           tokio::time::sleep(Duration::from_millis(100)).await;
+       }
+       panic!("Existing file verification timed out");
+   };
+   let reused=verify(retry(revision.clone(),temp.to_string_lossy().into_owned()).await.unwrap()).await;
+   assert_eq!(reused["status"],"complete");
+   assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(),modified);
+   assert_eq!(fs::read(&target).unwrap(),data);
+   let mut wrong=data.clone();wrong[0]^=1;fs::write(&target,&wrong).unwrap();
+   let refused=verify(retry(revision.clone(),temp.to_string_lossy().into_owned()).await.unwrap()).await;
+   assert_eq!(refused["status"],"error");
+   assert_eq!(fs::read(&target).unwrap(),wrong);
+   let part=target.with_file_name("stories260K.gguf.nms-part");let manifest=target.with_file_name("stories260K.gguf.nms-part.json");
    fs::remove_file(&target).unwrap();fs::write(&part,&data[..data.len()/2]).unwrap();fs::write(&manifest,serde_json::to_vec(&Manifest{repo:"ggml-org/models".into(),revision:revision.clone(),file:file.into(),size:data.len() as u64,sha256:"270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d".into()}).unwrap()).unwrap();
    let pending=pending_downloads(temp.to_string_lossy().into_owned()).unwrap();assert_eq!(pending.len(),1);assert_eq!(pending[0]["file"],file);assert_eq!(pending[0]["downloaded"],data.len()/2);
    start_download("ggml-org/models".into(),revision.clone(),file.into(),temp.to_string_lossy().into_owned(),None,None).await.unwrap();

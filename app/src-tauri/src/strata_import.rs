@@ -15,6 +15,7 @@ pub struct ModelPlan {
 
 pub(crate) struct PackageAssets {
     pub projector: Option<PathBuf>,
+    pub ple: Option<PathBuf>,
     pub companions: Vec<PathBuf>,
 }
 
@@ -80,7 +81,7 @@ fn run(mut command: Command, folder: &Path, seconds: u64, stopped: impl Fn() -> 
     }
 }
 
-fn plan(strata: &Path, control: &Path, work: &Path, file: &Path) -> Result<Value, String> {
+fn plan(strata: &Path, control: &Path, work: &Path, file: &Path, selected_ple: Option<&Path>) -> Result<Value, String> {
     let mut import = command(strata, control, work)?;
     import.arg(control.join("strata.py")).args(["models", "import"]).arg(file)
         .args(["--plan", "--output", "json"]);
@@ -89,8 +90,11 @@ fn plan(strata: &Path, control: &Path, work: &Path, file: &Path) -> Result<Value
     let plan = response.get("plan").filter(|plan| plan["would_write"] == false).or_else(||
         response.get("plan").filter(|plan| plan.get("would_write").is_none()))
         .ok_or("Strata lieferte keinen lesenden Importplan.")?;
-    if plan["file_kind"] == "gguf" && (plan["file_set_status"] != "plausible" || plan["candidate_selection"].is_null()) {
-        if let Some(resolved) = qwen4_parts_plan(strata, control, work, file)? {
+    if plan["file_kind"] == "gguf" && (plan["file_set_status"] != "plausible" || plan["candidate_selection"].is_null() || selected_ple.is_some()) {
+        if let Some(resolved) = qwen4_parts_plan(strata, control, work, file, selected_ple)? {
+            return Ok(resolved);
+        }
+        if let Some(resolved) = verified_custom_plan(strata, file, selected_ple) {
             return Ok(resolved);
         }
         let mut scan = command(strata, control, work)?;
@@ -98,14 +102,62 @@ fn plan(strata: &Path, control: &Path, work: &Path, file: &Path) -> Result<Value
             .args(["--verify", "size", "--no-pictures", "--no-draft", "--output", "json"]);
         if let Ok((true, bytes)) = run(scan, work, 90, || false)
             && let Ok(scan) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(candidate) = qwen4_scan_plan(&scan, file) {
+            && let Some(candidate) = qwen4_scan_plan(&scan, file)
+            && selected_ple.is_none_or(|selected| candidate["files"][1]["path"].as_str().map(Path::new)==Some(selected))
+        {
             return Ok(candidate);
         }
+    }
+    if selected_ple.is_some() && plan["file_set_status"] == "plausible" {
+        let mut plan = plan.clone();
+        plan["file_set_status"] = json!("invalid_or_incomplete");
+        plan["plain_issues"] = json!(["Strata konnte die ausgewählte PLE-Datei diesem Modell nicht zuordnen."]);
+        return Ok(plan);
     }
     Ok(plan.clone())
 }
 
-fn qwen4_parts_plan(strata: &Path, control: &Path, work: &Path, file: &Path) -> Result<Option<Value>, String> {
+fn verified_custom_plan(strata: &Path, file: &Path, selected_ple: Option<&Path>) -> Option<Value> {
+    let (recipe, main, custom) = crate::model_package_recipe::verified_strata_recipe(file)?;
+    let mut plan = json!({
+        "candidate_selection": {"family":"qwen4-35b-a3b","model":custom.build},
+        "file_kind":"gguf","file_set_status":"invalid_or_incomplete",
+        "files":[{"path":file}],
+    });
+    if !crate::strata_updates::installed(strata).is_some_and(|record| record.qwen4_at_least(79)) {
+        plan["issues"] = json!(["Diese Qwen4-Dateien benötigen für Stratas GGUF-Import eine aktuelle CUDA-Laufzeit (ab 0.1.79)."]);
+        return Some(plan);
+    }
+    let parent = file.parent()?;
+    let table = crate::model_package_recipe::resolve_external_ple(parent, file, None, selected_ple.and_then(Path::to_str));
+    let selected = match table {
+        Ok(Some(path)) => PathBuf::from(path),
+        Ok(None) => {
+            plan["issues"] = json!(["Die für diese Strata-Variante geprüfte PLE-Tabelle fehlt."]);
+            return Some(plan);
+        },
+        Err(error) => {
+            plan["issues"] = json!([error]);
+            return Some(plan);
+        }
+    };
+    let Some(table) = recipe.alternatives.iter().find(|table| selected.metadata().is_ok_and(|info| info.len() == table.size)) else {
+        plan["issues"] = json!(["Die ausgewählte PLE-Tabelle gehört nicht zur geprüften Strata-Variante."]);
+        return Some(plan);
+    };
+    plan["files"] = json!([{"path":file,"sha256":main.sha256},{"path":selected,"sha256":table.sha256}]);
+    plan["file_set_status"] = json!("plausible");
+    plan["customStrata"] = json!(custom);
+    let projector = parent.join(&custom.projector.path);
+    if let Ok(projector) = dunce::canonicalize(projector)
+        && projector.starts_with(parent)
+        && projector.metadata().is_ok_and(|info| info.is_file() && info.len() == custom.projector.size) {
+        plan["recognizedProjector"] = json!(projector);
+    }
+    Some(plan)
+}
+
+fn qwen4_parts_plan(strata: &Path, control: &Path, work: &Path, file: &Path, selected_ple: Option<&Path>) -> Result<Option<Value>, String> {
     // Control's registry knows the shared PLE pins, even when its generic
     // split-file import expects a second shard with the first shard's name.
     const SCRIPT: &str = r#"
@@ -115,6 +167,7 @@ sys.path.insert(0, sys.argv[1])
 from strata_control import model_scan, qwen4_family as family
 
 model = Path(sys.argv[2]).resolve()
+selected_ple = Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else None
 build = next((name for name in family.GGUF_BUILDS
               if Path(family.gguf_files(name)["shard1"][0]).name.casefold() == model.name.casefold()), None)
 if build is None:
@@ -155,10 +208,15 @@ def companion(pin, names, extras, predicate):
 
 ple = None
 for pin in pins:
-    ple = companion(pin, [shard_alias, "Qwen4-35B-A3B-ngram-Q8_0.gguf"],
-                    ["ngram", family.gguf_remote(build)["shard2"].split("/")[0]],
-                    lambda info: info.get("tensors") == 1 and
-                    info.get("tensor_names") == ["per_layer_token_embd.weight"])
+    def is_ple(info):
+        return info.get("tensors") == 1 and info.get("tensor_names") == ["per_layer_token_embd.weight"]
+    if selected_ple is not None:
+        _, size, digest = pin
+        if selected_ple.stat().st_size == size and is_ple(model_scan.identity(selected_ple)):
+            ple = {"path": str(selected_ple), "sha256": digest}
+    else:
+        ple = companion(pin, [shard_alias, "Qwen4-35B-A3B-ngram-Q8_0.gguf"],
+                        ["ngram", family.gguf_remote(build)["shard2"].split("/")[0]], is_ple)
     if ple:
         break
 if not ple:
@@ -174,6 +232,7 @@ emit()
 "#;
     let mut probe = command(strata, control, work)?;
     probe.args(["-c", SCRIPT]).arg(control).arg(file);
+    if let Some(selected) = selected_ple { probe.arg(selected); }
     let (ok, output) = run(probe, work, 45, || false)?;
     if !ok { return Ok(None); }
     let plan: Option<Value> = serde_json::from_slice(&output).map_err(|_| "Strata lieferte keinen lesbaren Qwen4-Dateiplan.")?;
@@ -224,6 +283,10 @@ fn summarize(plan: &Value, file: &Path) -> ModelPlan {
     let strings = |section: &Value| section.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
     let mut issues = strings(&plan["plain_issues"]);
     if issues.is_empty() { issues = strings(&plan["issues"]); }
+    if model.is_none() && strings(&plan["issues"]).iter().any(|issue| issue=="unrecognized_or_unsupported_model_variant") {
+        issues.retain(|issue| !matches!(issue.as_str(),"this is not a model size Strata knows" | "unrecognized_or_unsupported_model_variant"));
+        issues.push("Strata Control erkennt diese Modellvariante nicht. Die Laufzeitkompatibilität ist ungeprüft.".into());
+    }
     let mut files: Vec<String> = plan["files"].as_array().into_iter().flatten()
         .filter_map(|row| row["path"].as_str()).map(str::to_owned).collect();
     files.extend(strings(&plan["missing_shards"]));
@@ -265,12 +328,13 @@ fn inputs(server_root: &str, model_root: &str, model_file: &str) -> Result<(Path
 }
 
 #[tauri::command]
-pub async fn inspect_strata_model(server_root: String, model_root: String, model_file: String) -> Result<ModelPlan, String> {
+pub async fn inspect_strata_model(server_root: String, model_root: String, model_file: String, ple: Option<String>) -> Result<ModelPlan, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (strata, _, file) = inputs(&server_root, &model_root, &model_file)?;
+        let (strata, models, file) = inputs(&server_root, &model_root, &model_file)?;
+        let ple = ple.as_deref().map(|path| model_path(&models,Path::new(path))).transpose()?;
         let control = crate::strata_updates::control_dir(&strata);
         let scratch = work(&strata)?;
-        Ok(summarize(&plan(&strata, &control, &scratch.0, &file)?,&file))
+        Ok(summarize(&plan(&strata, &control, &scratch.0, &file, ple.as_deref())?,&file))
     }).await.map_err(|_| "Strata-Paketprüfung konnte nicht abgeschlossen werden.")?
 }
 
@@ -281,7 +345,7 @@ pub async fn strata_model_metadata(server_root: String, model_root: String, mode
         return Err("Die Datei hat kein natives Strata-Format.".into());
     }
     let source = crate::hub::local_info(&file);
-    let strata = inspect_strata_model(server_root, model_root, model_file).await.ok();
+    let strata = inspect_strata_model(server_root, model_root, model_file, None).await.ok();
     Ok(json!({"gguf":{},"source":source,"strata":strata}))
 }
 
@@ -343,7 +407,7 @@ pub(crate) async fn prepare(server_root: String, model_root: String, model_file:
     let root = Path::new(&server_root);
     let (strata, models, candidate)=inputs(&server_root,&model_root,&model_file)?;
     let expected = assets.as_ref().map(|assets| {
-        let mut files = assets.projector.iter().chain(&assets.companions).map(|file| {
+        let mut files = assets.projector.iter().chain(&assets.ple).chain(&assets.companions).map(|file| {
             let path = dunce::canonicalize(file).map_err(|_| "Strata-Zusatzdatei nicht lesbar.")?;
             if !path.starts_with(&models) || !path.is_file() {
                 return Err("Strata-Zusatzdatei liegt außerhalb des Modellordners.");
@@ -373,7 +437,9 @@ pub(crate) async fn prepare(server_root: String, model_root: String, model_file:
         let (strata, models, model) = inputs(&server, &model_root, &model)?;
         let control = crate::strata_updates::control_dir(&strata);
         let scratch = work(&strata)?;
-        let verified = plan(&strata, &control, &scratch.0, &model)?;
+        let ple = assets.as_ref().and_then(|assets| assets.ple.as_deref())
+            .map(|path| model_path(&models,path)).transpose()?;
+        let verified = plan(&strata, &control, &scratch.0, &model,ple.as_deref())?;
         let summary = summarize(&verified,&model);
         if !summary.can_prepare {
             return Err(if summary.issues.is_empty() { "Für diese Modellfamilie ist die Strata-Einrichtung in NMS noch nicht verfügbar.".into() }
@@ -385,16 +451,20 @@ pub(crate) async fn prepare(server_root: String, model_root: String, model_file:
         for path in &summary.files { files.push(model_path(&models, Path::new(path))?); }
         if !files.contains(&model) { return Err("Der Strata-Importplan gehört nicht zur ausgewählten Modelldatei.".into()); }
         let stopped = || cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire));
+        let verify_hash = |file: &Path, digest: &str, previous: Option<&str>| {
+            let actual = crate::hub::file_sha256(file, |_| {
+                if stopped() { Err("Strata-Modellvorbereitung unterbrochen.".into()) } else { Ok(()) }
+            })?;
+            if actual != digest && previous != Some(actual.as_str()) {
+                return Err(format!("Die SHA-256-Prüfsumme der Strata-Datei stimmt nicht: {}", file.file_name().unwrap_or_default().to_string_lossy()));
+            }
+            Ok(())
+        };
         let parts = verified["files"].as_array().into_iter().flatten();
         let pinned_parts = parts.clone().any(|entry| entry["sha256"].is_string());
         for (entry, file) in parts.zip(&files) {
             let Some(digest) = entry["sha256"].as_str() else { continue; };
-            let actual = crate::hub::file_sha256(file, |_| {
-                if stopped() { Err("Strata-Modellvorbereitung unterbrochen.".into()) } else { Ok(()) }
-            })?;
-            if actual != digest && entry["previousSha256"].as_str() != Some(actual.as_str()) {
-                return Err(format!("Die SHA-256-Prüfsumme der Strata-Datei stimmt nicht: {}", file.file_name().unwrap_or_default().to_string_lossy()));
-            }
+            verify_hash(file, digest, entry["previousSha256"].as_str())?;
         }
         let own_files = scratch.0.join("local-gguf");
         // Keep generated files separate when Control would reuse an original
@@ -423,6 +493,7 @@ pub(crate) async fn prepare(server_root: String, model_root: String, model_file:
             files.push(table);
         }
         let uses_qwen_gguf = family == "qwen4-35b-a3b" && verified["file_kind"] == "gguf";
+        let custom = verified["customStrata"]["label"].as_str();
         if uses_qwen_gguf {
             for (index, file) in files.iter().enumerate() {
                 let role = if index == 0 { "shard1" } else if index == 1 { "shard2" } else { return Err("Diese Qwen4-Dateiteilung ist im Strata-Setup nicht verfügbar.".into()); };
@@ -430,19 +501,34 @@ pub(crate) async fn prepare(server_root: String, model_root: String, model_file:
             }
         }
         let mut selected_features = Vec::new();
-        if assets.is_none() && uses_qwen_gguf && let Some(projector) = verified["recognizedProjector"].as_str() {
+        if let Some(label) = custom {
+            let projector = match &assets {
+                Some(assets) => assets.projector.as_deref(),
+                None => verified["recognizedProjector"].as_str().map(Path::new),
+            };
+            command.args(["--custom-label",label,"--mtp","off","--loop","off",
+                "--vision",if projector.is_some() {"yes"} else {"no"}]);
+            if let Some(path) = projector {
+                let path = model_path(&models,path)?;
+                let digest = verified["customStrata"]["projector"]["sha256"].as_str()
+                    .ok_or("Für diesen Vision-Projektor fehlt eine Prüfsumme.")?;
+                verify_hash(&path,digest,None)?;
+                command.arg("--gguf-file").arg(format!("mmproj={}",path.display()));
+                selected_features.push(("--vision",path));
+            }
+        } else if assets.is_none() && uses_qwen_gguf && let Some(projector) = verified["recognizedProjector"].as_str() {
             let projector = model_path(&models, Path::new(projector))?;
             command.arg("--gguf-file").arg(format!("mmproj={}", projector.display()));
             command.args(["--vision","yes"]);
             selected_features.push(("--vision",projector));
         }
         if let Some(assets) = &assets {
-            if let Some(projector) = &assets.projector {
+            if custom.is_none() && let Some(projector) = &assets.projector {
                 if !uses_qwen_gguf { return Err("Strata kann für diese Modellfamilie noch keine ausgewählte Vision-Datei übernehmen.".into()); }
                 command.arg("--gguf-file").arg(format!("mmproj={}", projector.display()));
                 selected_features.push(("--vision", model_path(&models, projector)?));
             }
-            if uses_qwen_gguf {
+            if uses_qwen_gguf && custom.is_none() {
                 command.args(["--vision", if assets.projector.is_some() {"yes"} else {"no"}]);
             }
             if native_qwen4 {
@@ -496,6 +582,9 @@ pub(crate) async fn prepare(server_root: String, model_root: String, model_file:
             Ok::<_,String>(json!({"path":file,"size":size}))
         }).collect::<Result<_,_>>()?;
         config["nmsBinding"] = json!({"model":model,"files":bindings,"family":family,"build":build,"modelRoot":models,"preparedRoot":scratch.0,"packageAssets":expected});
+        if let Some(label) = custom {
+            config["nmsBinding"]["customGguf"] = json!(label);
+        }
         config["backend"] = json!("cuda");
         let _ = fs::remove_file(scratch.0.join("control-output.jsonl"));
         Ok((strata, model, scratch, config))
@@ -525,8 +614,8 @@ fn managed_program(value: Option<&str>) -> bool {
 }
 
 #[tauri::command]
-pub async fn prepare_strata_model(server_root: String, model_root: String, model_file: String, projector: Option<String>) -> Result<String, String> {
-    let assets = projector.map(|file| PackageAssets {projector:Some(PathBuf::from(file)), companions:Vec::new()});
+pub async fn prepare_strata_model(server_root: String, model_root: String, model_file: String, projector: Option<String>, ple: Option<String>) -> Result<String, String> {
+    let assets = (projector.is_some() || ple.is_some()).then(||PackageAssets {projector:projector.map(PathBuf::from),ple:ple.map(PathBuf::from),companions:Vec::new()});
     prepare(server_root, model_root, model_file, assets, None).await
 }
 
@@ -749,7 +838,8 @@ pub(crate) fn profile_features(server_root: &Path, run_config: &str) -> Result<V
     let installed = crate::strata_updates::installed(&root);
     let qwen4 = recipe["engines"].as_array().is_some_and(|engines| engines.contains(&source["exe"]));
     let native_qwen4 = qwen4 && get("--native").is_none();
-    let dflash2_supported = qwen4 && installed.as_ref().is_some_and(|record| record.qwen4_at_least(77))
+    let dflash2_supported = qwen4 && source.pointer("/nmsBinding/customGguf").is_none()
+        && installed.as_ref().is_some_and(|record| record.qwen4_at_least(77))
         && control.join("data/draft_vocab.bin").is_file()
         && source.pointer("/nmsBinding/modelRoot").and_then(Value::as_str)
             .and_then(|path| dunce::canonicalize(path).ok()).is_some_and(|models| models.is_dir());
@@ -790,6 +880,33 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an isolated server, Strata 0.1.79 and the published Orca files"]
+    fn strata_prepares_verified_orca_with_vision() {
+        let server = std::env::var("NMS_DFLASH_TEST_ROOT").unwrap();
+        let models = std::env::var("NMS_TEST_ORCA_MODEL_ROOT").unwrap();
+        let directory = Path::new(&models).join("master-is-six/Qwen4-35B-A3B-RP-Uncensored-Orca-RCO-GGUF");
+        let main = dunce::canonicalize(directory.join("Qwen4-35B-A3B-RP-Uncensored-OrcaRCO-IQ3_XXS.gguf")).unwrap();
+        let ple = dunce::canonicalize(directory.join("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf")).unwrap();
+        let projector = dunce::canonicalize(directory.join("Qwen4-35B-A3B-RP-Uncensored-mmproj-F16.gguf")).unwrap();
+        let model = main.to_str().unwrap().to_owned();
+        tauri::async_runtime::block_on(async {
+            let plan = inspect_strata_model(server.clone(),models.clone(),model.clone(),None).await.unwrap();
+            assert!(plan.can_prepare,"{:?}",plan.issues);
+            let id = prepare_strata_model(server.clone(),models,model,
+                Some(projector.to_str().unwrap().into()),Some(ple.to_str().unwrap().into())).await.unwrap();
+            let (_,config) = crate::profiles::existing_strata(Path::new(&server),&main,None).unwrap();
+            let canonical_option = |path: Option<&str>| path.and_then(|path| dunce::canonicalize(path).ok());
+            assert_eq!(canonical_option(flag_value(&config,"--ple-gguf")),Some(ple));
+            assert_eq!(canonical_option(config.pointer("/vision/mmproj").and_then(Value::as_str)),Some(projector));
+            let features = crate::profiles::prepared_strata_features(server,id).unwrap();
+            assert_eq!(features["vision"],true);
+            assert_eq!(features["mtp"],false);
+            assert_eq!(features["loop"],false);
+            assert_eq!(features["dflash2Supported"],false);
+        });
+    }
+
+    #[test]
     #[ignore = "requires an isolated server and local GSQ-RCO files, with no inference"]
     fn strata_prepares_gsq_with_the_shared_ple() {
         let server = std::env::var("NMS_DFLASH_TEST_ROOT").unwrap();
@@ -798,7 +915,7 @@ mod tests {
         let expected = dunce::canonicalize(std::env::var_os("NMS_STRATA_GSQ_PLE").unwrap()).unwrap();
         let (root, _, file) = inputs(&server, &models, &main).unwrap();
         let scratch = work(&root).unwrap();
-        let resolved = plan(&root, &crate::strata_updates::control_dir(&root), &scratch.0, &file).unwrap();
+        let resolved = plan(&root, &crate::strata_updates::control_dir(&root), &scratch.0, &file,None).unwrap();
         let summary = summarize(&resolved,&file);
         assert!(summary.can_prepare,"{:?}",summary.issues);
         assert_eq!(summary.model.as_deref(),Some("GSQ-RCO-IQ3_XXS"));
@@ -853,9 +970,9 @@ mod tests {
         let gguf=PathBuf::from(std::env::var_os("NMS_STRATA_GGUF_MODEL").unwrap());
         let scratch=Scratch(std::env::temp_dir().join(format!("nms-strata-readonly-{:016x}",getrandom::u64().unwrap())),false);
         fs::create_dir(&scratch.0).unwrap();
-        let native_plan=plan(&scratch.0,&control,&scratch.0,&native).unwrap();
+        let native_plan=plan(&scratch.0,&control,&scratch.0,&native,None).unwrap();
         assert!(summarize(&native_plan,&native).can_prepare);
-        let gguf_plan=plan(&scratch.0,&control,&scratch.0,&gguf).unwrap();
+        let gguf_plan=plan(&scratch.0,&control,&scratch.0,&gguf,None).unwrap();
         let result=summarize(&gguf_plan,&gguf);
         assert!(result.can_prepare,"{:?}",result.issues);
         assert_eq!(result.files.len(),2);

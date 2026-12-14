@@ -1,8 +1,20 @@
 import istaPackage from "./ista-package.json";
+import externalPlePackages from "./external-ple-packages.json";
 import { describe, expect, it } from 'vitest';
 import { capabilityBadges, catalogCardEvidence, fileBadges, modelDetailBadges, modelType, modelVariants, profileDisplayLabel, projectorFiles } from './catalog';
 
 describe('Modellkatalog: nachvollziehbare Kennzeichnung', () => {
+  it('requires the proven Orca PLE for the exact revision and leaves Vision optional',()=>{
+    const {repo,revision,models,alternatives}=externalPlePackages[0];
+    const main=models.find(file=>file.path.endsWith("IQ3_XXS.gguf"))!;
+    const [table]=alternatives;
+    expect(modelVariants([main,table],repo,revision)).toEqual([
+      expect.objectContaining({path:main.path,files:[main,table],complete:true}),
+    ]);
+    expect(modelVariants([main],repo,revision)[0].complete).toBe(false);
+    expect(modelVariants([main,{...table,sha256:"f".repeat(64)}],repo,revision)[0].complete).toBe(false);
+    expect(modelVariants([main,table],repo,"f".repeat(40))[0].files).toEqual([main]);
+  });
   it('displays the model and quantization independently of the profile ID', () => {
     expect(profileDisplayLabel({id:'qwen3-4b-q4_k_m-8k',displayName:'Qwen3 4B',quantization:'Q4_K_M'})).toBe('Qwen3 4B · Q4_K_M');
     expect(profileDisplayLabel({id:'qwen3-4b-q4_k_m-8k',quantization:'Q4_K_M'})).toBe('qwen3-4b-q4_k_m');

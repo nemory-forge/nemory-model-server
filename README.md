@@ -30,6 +30,8 @@ Install Strata under **Settings → Runtime updates** to run a compatible model 
 
 Open **Monitoring → Live** for prompt and output speeds, model memory, context usage, and cache totals since the model loaded. **Requests & logs** lets you inspect individual requests.
 
+For Qwen4 GGUF packages with external n-gram weights, Vision is optional. NMS verifies the selected PLE table when setting up the profile. Orca-RCO IQ3_XXS with the published Q8_0 PLE table can use llama.cpp or Strata's custom GGUF import on NVIDIA CUDA (Qwen4 engine 0.1.79 or later). Drafting and Loop are unavailable for this Strata profile. If setup is pending after the files have been verified, retry with the existing files or select **Set up with llama.cpp** for a GGUF package.
+
 ## Connecting Pi
 
 Use the NMS HTTPS address, the exported public certificate, and a named API key. Set the profile ID from **My Models** as the model ID in Pi. Pi uses the same NMS Chat Completions endpoint for llama.cpp and Strata profiles.

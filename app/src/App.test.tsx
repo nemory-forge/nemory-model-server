@@ -522,6 +522,17 @@ describe("Modellkatalog",()=>{
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Downloads"}));fireEvent.click(await screen.findByRole("button",{name:"Paket fortsetzen"}));
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_package_download",expect.objectContaining({...plan,hfToken:null})));await waitFor(()=>{const persisted=localStorage.getItem("nmsPackagePlan");expect(persisted).toBeTruthy();expect(persisted).not.toContain("hfToken");});
  });
+ it("offers llama.cpp for a verified Strata package and requests no file transfers", async()=>{
+  const plan={repo:"publisher/example-GGUF",revision:"a".repeat(40),modelFile:"model-Q4_K_M.gguf",projectorFile:null,
+    externalWeights:["ngram/model-ple.gguf"],strataProfile:true,verifiedFiles:true,modelRoot:"D:\\NMS-Fixture\\Models",serverRoot:"D:\\NMS-Fixture\\Server"};
+  localStorage.setItem("nmsPackagePlan",JSON.stringify([plan]));
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Downloads"}));
+  fireEvent.click(await screen.findByRole("button",{name:"Mit llama.cpp einrichten"}));
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_package_download",expect.objectContaining({
+    repo:plan.repo,revision:plan.revision,externalWeights:plan.externalWeights,strataProfile:false,existingOnly:true,
+  })));
+ });
  it("explains quantization and does not call a regular GGUF a proven model",async()=>{
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Modellkatalog"}));fireEvent.change(screen.getByPlaceholderText(/Modelle suchen/),{target:{value:"example"}});fireEvent.click(screen.getByRole("button",{name:"Suchen"}));fireEvent.click(await screen.findByRole("button",{name:/publisher\/example-GGUF/}));
   expect(await screen.findByText(/Q4_K_M: Häufig/)).toBeTruthy();expect(screen.getByText(/Einzeldatei · ungeprüft/)).toBeTruthy();expect(screen.getByText(/Die Dateien sind oft verschiedene/).textContent).toContain("eine passende Einzeldatei auswählen");

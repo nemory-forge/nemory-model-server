@@ -231,10 +231,10 @@ fn remembered_locations_include_previous_server_and_model_folders(){
 
    let model_root=models.to_string_lossy().into_owned();
    let model_file=model.to_string_lossy().into_owned();
-   let plan=crate::strata_import::inspect_strata_model(id.clone(),model_root.clone(),model_file.clone()).await.unwrap();
+   let plan=crate::strata_import::inspect_strata_model(id.clone(),model_root.clone(),model_file.clone(),None).await.unwrap();
    assert_eq!(serde_json::to_value(plan).unwrap()["canPrepare"],true);
-   let profile=crate::strata_import::prepare_strata_model(id.clone(),model_root.clone(),model_file.clone(),None).await.expect("Strata model preparation");
-   let repeat=crate::strata_import::prepare_strata_model(id.clone(),model_root.clone(),model_file,None).await.unwrap();
+   let profile=crate::strata_import::prepare_strata_model(id.clone(),model_root.clone(),model_file.clone(),None,None).await.expect("Strata model preparation");
+   let repeat=crate::strata_import::prepare_strata_model(id.clone(),model_root.clone(),model_file,None,None).await.unwrap();
    assert_eq!(profile,repeat);
    let original=crate::profiles::get_profile_settings(id.clone(),profile.clone()).unwrap();
    let mut settings=serde_json::to_value(&original).unwrap();

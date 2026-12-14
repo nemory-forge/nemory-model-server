@@ -69,6 +69,10 @@ function explain(message: string): string | null {
     const reason = message.slice("Startprofil übersprungen: ".length);
     return "Startup profile skipped. " + (explain(reason) ?? reason);
   }
+  const pending = message.match(/^Dateien geprüft; Servereinrichtung ausstehend: (.+)$/s);
+  if(pending)return "Files verified. Setup pending: " + (explain(pending[1]) ?? pending[1]);
+  const missingFile = message.match(/^Für die Einrichtung fehlt eine lokale Paketdatei: (.+)$/);
+  if(missingFile)return "A local package file is missing: " + missingFile[1];
   const freeSpace = message.match(/^Zu wenig freier Speicherplatz im Serverordner: benötigt werden mindestens ([\d.]+) GiB\.$/);
   if (freeSpace) return "Not enough free space in the server folder. At least " + freeSpace[1] + " GiB is required.";
   const webview = message.match(/^Die WebView2-Einrichtung ist fehlgeschlagen \(Code ([^)]+)\)\.$/);

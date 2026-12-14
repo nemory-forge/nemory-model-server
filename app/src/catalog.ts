@@ -1,5 +1,6 @@
 import istaPackage from "./ista-package.json";
 import strataPackages from "./strata-packages.json";
+import externalPlePackages from "./external-ple-packages.json";
 import { t } from "./language";
 export type Badge = { label: string; tone: string; detail: string };
 export type CatalogFile = {path:string;size:number;sha256:string|null};
@@ -90,21 +91,28 @@ export function verifiedIstaRecipe(repo?: string, revision?: string) {
     ? istaPackage : undefined;
 }
 
+export function externalPleRecipe(repo: string|undefined, revision: string|undefined, main: string) {
+  const recipe = externalPlePackages.find(row => row.repo.toLowerCase() === repo?.toLowerCase() && row.revision === revision);
+  const model = recipe?.models.find(file => file.path === main);
+  return recipe && model ? {model, alternatives:recipe.alternatives} : undefined;
+}
+
 export function modelVariants(files:CatalogFile[], repo?: string, revision?: string):ModelVariant[]{
   const recipe = verifiedIstaRecipe(repo,revision);
   const byPath=new Map(files.map(f=>[f.path,f]));const result:ModelVariant[]=[];
   for(const file of files){
     if(isAuxiliaryModelFile(file.path))continue;
     const match=/^(.*)-(\d{5})-of-(\d{5})(\.gguf)$/i.exec(file.path);let parts=[file];let complete=true;
-    const special = recipe?.models.find(model => model.path === file.path);
-    if (special && recipe) {
-      const expected = recipe.alternatives.find(pin => {
+    const ista = recipe?.models.find(model => model.path === file.path);
+    const special = ista && recipe ? {model:ista, alternatives:recipe.alternatives} : externalPleRecipe(repo,revision,file.path);
+    if (special) {
+      const expected = special.alternatives.find(pin => {
         const entry = byPath.get(pin.path);
         return entry?.size === pin.size && entry.sha256 === pin.sha256;
       });
       const table = expected && byPath.get(expected.path);
       if (table) parts.push(table);
-      complete = file.sha256 === special.sha256 && file.size === special.size
+      complete = file.sha256 === special.model.sha256 && file.size === special.model.size
         && !!table;
     } else if(match){const count=Number(match[3]);if(Number(match[2])!==1||count<2||count>256)continue;parts=[];for(let n=1;n<=count;n++){const p=byPath.get(`${match[1]}-${String(n).padStart(5,'0')}-of-${match[3]}${match[4]}`);if(p)parts.push(p);else complete=false}}
     if(isNativeStrata(file.path)){

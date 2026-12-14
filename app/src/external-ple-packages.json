@@ -1,0 +1,28 @@
+[
+  {
+    "repo": "master-is-six/Qwen4-35B-A3B-RP-Uncensored-Orca-RCO-GGUF",
+    "revision": "d12c45a72ac89a5e58772004f0b0259229f3b3c3",
+    "models": [
+      {"path":"Qwen4-35B-A3B-RP-Uncensored-OrcaRCO-IQ2_S.gguf","size":13804708448,"sha256":"64ef272f4b77a7077756572e5519b4b4fb14cf38be9d4306780c15ac340cbd73"},
+      {"path":"Qwen4-35B-A3B-RP-Uncensored-OrcaRCO-IQ3_S.gguf","size":17061610080,"sha256":"395cb3d8b73b47f8b29c394014bf5d51db8767c9e741ca738faa0be95ec4fdda"},
+      {
+        "path": "Qwen4-35B-A3B-RP-Uncensored-OrcaRCO-IQ3_XXS.gguf",
+        "size": 15874728544,
+        "sha256": "54138d38a939df0f8e1cccccdeafacbfc6bb99d083c62e8695c342e1e5353d43",
+        "customStrata": {
+          "build": "GSQ-RCO-IQ3_XXS",
+          "label": "Orca-RCO-IQ3-XXS",
+          "projector": {
+            "path": "Qwen4-35B-A3B-RP-Uncensored-mmproj-F16.gguf",
+            "size": 899283648,
+            "sha256": "85bbf3da3a34719bae94b0f8bbb45a50e5748f9e39fbe4cd09c883c1969aeb08"
+          }
+        }
+      },
+      {"path":"Qwen4-35B-A3B-RP-Uncensored-OrcaRCO-Q2_K_XL.gguf","size":14766252640,"sha256":"8f2b198775ba023ca2b542223ed0d19ce435494a9da2f46c6eec3af2265"}
+    ],
+    "alternatives": [
+      {"path":"ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf","size":21760491008,"sha256":"96c44d55a17bfde3849b3a222090561fc879595fa33e8ea139565d1809cc8e92"}
+    ]
+  }
+]

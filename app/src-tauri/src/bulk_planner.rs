@@ -6,7 +6,11 @@ use crate::{hub,profiles};
 
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="camelCase")]
-pub(crate) struct PlannedModel { pub path:String, pub id:String, pub type_unknown:bool }
+pub(crate) struct PlannedModel {
+    pub path:String, pub id:String, pub type_unknown:bool,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub extra_shard:Option<String>,
+}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="camelCase")]
 pub(crate) struct SkippedModel { pub path:String, pub reason:String }
@@ -59,10 +63,14 @@ pub(crate) fn plan(original:&str, model_root:&Path)->Result<BulkPlan,String>{
    }
   }
   if let Err(e)=profiles::validate_shards(&candidate).and_then(|_|profiles::validate_gguf(&candidate)).and_then(|_|crate::gguf_metadata::read_metadata(&path).map(|_|())).and_then(|_|hub::check_manual_chat(&path)){skipped.push(reject(e));continue}
+  let extra_shard=match crate::model_package_recipe::resolve_external_ple(&root,&path,None,None) {
+   Ok(shard)=>shard,
+   Err(error)=>{skipped.push(reject(error));continue}
+  };
   let base=profiles::profile_base(&candidate);let mut id=base.clone();let mut suffix=2;
   loop {match profiles::appended(&updated,&id,8192,&candidate,None){Ok(next)=>{updated=next;break},Err(e) if e.contains("existiert bereits")=>{id=format!("{base}-{suffix}");suffix+=1;if suffix>999{return Err("Keine freie Modell-ID gefunden.".into())}},Err(e)=>{skipped.push(reject(e));id.clear();break}}}
   if id.is_empty(){continue}configured.insert(key);
-  add.push(PlannedModel{path:candidate,id,type_unknown:item["modelTask"].is_null()});
+  add.push(PlannedModel{path:candidate,id,type_unknown:item["modelTask"].is_null(),extra_shard});
  }
  Ok(BulkPlan{add,skipped})
 }
@@ -118,7 +126,8 @@ pub(crate) async fn add_bulk_models(server_root:String,model_root:String,expecte
          tauri::async_runtime::spawn_blocking(move || crate::model_package_recipe::prepare(&path, None))
              .await.map_err(|_| "Paketprüfung konnte nicht abgeschlossen werden.")??;
      }
-     updated=profiles::appended(&updated,&item.id,8192,&item.path,None)?;
+  updated=profiles::appended(&updated,&item.id,8192,&item.path,None)?;
+  if let Some(shard)=&item.extra_shard { updated.push_str(&format!("shard = {shard}\n")); }
  }
  commit_config(&file,&old,updated.as_bytes())?;
  let count=current.plan.add.len();

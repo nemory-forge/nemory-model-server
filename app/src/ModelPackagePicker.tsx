@@ -1,19 +1,27 @@
 import { t } from "./language";
 import { useState } from "react";
 import { ChevronDown, Download } from "lucide-react";
-import { isExternalWeightFile, isNativeStrata, modelVariants, projectorFiles, requiresExternalWeights, strataPackageFiles, verifiedIstaRecipe, type CatalogFile } from "./catalog";
+import { externalPleRecipe, isExternalWeightFile, isNativeStrata, modelVariants, projectorFiles, requiresExternalWeights, strataPackageFiles, verifiedIstaRecipe, type CatalogFile } from "./catalog";
 type Props={repo?:string;revision?:string;files:CatalogFile[];pipeline:string|null;tags:string[]|null;incomplete:boolean;gated:boolean;hasToken:boolean;busy:boolean;slotsFull?:boolean;variant:string;projector:string;onVariant:(v:string)=>void;onProjector:(v:string)=>void;onDownload:(externalWeights:string[],strataProfile:boolean)=>void};
 const size=(n:number)=>`${(n/1024**3).toFixed(2)} GiB`;
 export function ModelPackagePicker(p:Props){
  const [expanded,setExpanded]=useState(false);
  const [shards,setShards]=useState<string[]>([]);
+ const [istaPle,setIstaPle]=useState("");
  const [strataProfile,setStrataProfile]=useState(false);
  const native = isNativeStrata(p.variant);
- const gsq=verifiedIstaRecipe(p.repo,p.revision)?.models.find(file=>file.path===p.variant);
+ const ista=verifiedIstaRecipe(p.repo,p.revision);
+ const gsq=ista?.models.find(file=>file.path===p.variant);
+ const knownExternal=externalPleRecipe(p.repo,p.revision,p.variant)?.model;
+ const verifiedCustom=knownExternal?.customStrata && p.files.some(file=>file.path===knownExternal.path
+   && file.size===knownExternal.size && file.sha256===knownExternal.sha256);
  const strataCompatible=!gsq?.strataBackends || gsq.strataBackends.includes("cuda");
  const prepareStrata=strataCompatible && strataProfile;
  const singleModelFile=t(native?"Native Strata-Datei":"Eine Modell-GGUF");
- const variants=modelVariants(p.files,p.repo,p.revision),projectors=native?[]:projectorFiles(p.files,p.variant||undefined),chosen=variants.find(v=>v.path===p.variant),extra=projectors.find(f=>f.path===p.projector);
+ const variants=modelVariants(p.files,p.repo,p.revision),projectors=native?[]:projectorFiles(p.files,p.variant||undefined),suggested=variants.find(v=>v.path===p.variant),extra=projectors.find(f=>f.path===p.projector);
+ const istaTables=gsq && ista ? ista.alternatives.flatMap(table => p.files.find(file=>file.path===table.path && file.size===table.size && file.sha256===table.sha256)??[]) : [];
+ const istaTable=istaTables.find(file=>file.path===istaPle)??istaTables[0];
+ const chosen=suggested && istaTable ? {...suggested,files:[suggested.files[0],istaTable],size:suggested.files[0].size+istaTable.size} : suggested;
  const externalFiles=native?strataPackageFiles(p.files,p.repo,p.variant)?.optional??[]:gsq?[]:p.files.filter(file=>isExternalWeightFile(file.path) && !chosen?.files.some(part=>part.path===file.path) &&
    (!file.path.toLowerCase().endsWith(".gguf_file") || requiresExternalWeights(p.variant) || chosen?.files.length===1));
  const selectedWeights=externalFiles.filter(file=>shards.includes(file.path));
@@ -24,10 +32,11 @@ export function ModelPackagePicker(p:Props){
  const extraReady=!p.projector||!!extra?.sha256&&/^[a-f0-9]{64}$/i.test(extra.sha256);
  const missingVision=!native&&vision&&projectors.length===0;
  const disabled=p.busy||p.slotsFull||p.incomplete||!chosen||!chosen.complete||!extraReady||!externalReady||(p.gated&&!p.hasToken);
- return <section className="package-picker" aria-labelledby="package-title"><div className="package-heading"><div><div className="eyebrow">{t("MODELLPAKET")}</div><h2 id="package-title">{t("Modell herunterladen")}</h2></div><button className="primary" disabled={disabled} onClick={()=>p.onDownload(selectedWeights.map(file=>file.path),prepareStrata)}><Download size={16}/>{p.busy?t("Wird vorbereitet …"):t("Modellpaket herunterladen")}</button></div>{p.slotsFull&&<p className="hint">{t("Es können höchstens zwei Downloads gleichzeitig laufen.")}</p>}
+ return <section className="package-picker" aria-labelledby="package-title"><div className="package-heading"><div><div className="eyebrow">{t("MODELLPAKET")}</div><h2 id="package-title">{t("Modell herunterladen")}</h2></div><button className="primary" disabled={disabled} onClick={()=>p.onDownload(istaTable?[istaTable.path]:selectedWeights.map(file=>file.path),prepareStrata)}><Download size={16}/>{p.busy?t("Wird vorbereitet …"):t("Modellpaket herunterladen")}</button></div>{p.slotsFull&&<p className="hint">{t("Es können höchstens zwei Downloads gleichzeitig laufen.")}</p>}
   {chosen?<div className="package-compact"><b>{chosen.recommended?t("Startvorschlag"):t("Gewählt")}: {chosen.quant}</b><small>{chosen.path}</small><small>{chosen.files.length>1?t("{0} Paketdateien",[chosen.files.length]):singleModelFile}{" "}{t("· Paketgröße")}{" "}{size(bytes)}</small>{extra&&<small>{t("Vision-Zusatz:")}{" "}{extra.path}{" "}{t("· Kompatibilität ungeprüft")}</small>}</div>:<p className="package-compact-message">{variants.length?t("Bitte unter „Dateien und Optionen“ eine Modellvariante auswählen."):t("Keine eindeutige Hauptmodell-Datei erkannt.")}</p>}
   {missingVision&&<div className="alert">{t("Keine passende Vision-Zusatzdatei erkannt. Das Textpaket ist verfügbar.")}</div>}
-  {chosen&&<p className="hint compact-hint">{t(native ? "Natives Strata-Format. Strata prüft die benötigten Zusatzdateien beim Einrichten." : "Strata-Eignung ungeprüft")}</p>}
+  {chosen&&<p className="hint compact-hint">{native ? t("Natives Strata-Format. Strata prüft die benötigten Zusatzdateien beim Einrichten.")
+    : verifiedCustom && chosen.complete ? t("Strata-Import unter NVIDIA CUDA geprüft.") : t("Strata-Eignung ungeprüft")}</p>}
   {chosen&&<label className="toggle-row"><input type="checkbox" checked={prepareStrata} disabled={p.busy||!strataCompatible}
     onChange={event=>setStrataProfile(event.target.checked)}/>{t("Nach dem Download als Strata-Profil einrichten")}</label>}
   {!strataCompatible&&<p className="hint">{t("Diese Modellvariante wird von Strata unter NVIDIA CUDA nicht unterstützt.")}</p>}
@@ -46,6 +55,11 @@ export function ModelPackagePicker(p:Props){
     <b>{t("Erkannte Pflichtdateien")}</b>
     <ul>{chosen.files.map(file => <li key={file.path}>{file.path}</li>)}</ul>
   </div>}
+  {istaTables.length>1&&<label className="field">{t("n-Gram-Zusatzdatei")}
+    <select value={istaTable?.path??""} onChange={event=>setIstaPle(event.target.value)}>
+      {istaTables.map(file=><option key={file.path} value={file.path}>{file.path} · {size(file.size)}</option>)}
+    </select>
+  </label>}
   {chosen?.recommended&&<p className="hint compact-hint">{t("Vorschlag anhand Dateiname und Dateigröße, nicht anhand einer gemessenen VRAM-Belegung. Die Kompatibilität ist nicht getestet.")}</p>}
   {projectors.length>0&&<label className="field">{t("Vision-Zusatzdatei")}<select aria-label={t("Vision-Zusatzdatei für Download")} value={p.projector} onChange={e=>p.onProjector(e.target.value)}><option value="">Text</option>{projectors.map(f=><option key={f.path} value={f.path}>{f.path} · {size(f.size)}{f.sha256?"":t(" · ohne Prüfsumme")}</option>)}</select><small>{t("Bitte anhand der Modellkarte prüfen, ob die Vision-Zusatzdatei zur gewählten Variante passt.")}</small></label>}
   {chosen&&externalFiles.length>0&&<fieldset>

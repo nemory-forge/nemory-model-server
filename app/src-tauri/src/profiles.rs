@@ -624,7 +624,7 @@ pub(crate) async fn auto_register_package(server_root:String,model_root:String,f
  }
  let candidate=dunce::canonicalize(&candidate).map_err(|_|"Modelldatei nicht lesbar.")?.to_string_lossy().into_owned();
  let snapshot=server_snapshot(server_root.clone()).await?;let entries=snapshot["profiles"].as_array().ok_or("Serverprofil-Liste nicht verfügbar.")?;
- for p in entries {if let Some(path)=p["path"].as_str(){if let Ok(resolved)=dunce::canonicalize(path){if resolved.to_string_lossy().eq_ignore_ascii_case(&candidate){
+ for p in entries.iter().filter(|profile| profile["runtime"] != "strata") {if let Some(path)=p["path"].as_str(){if let Ok(resolved)=dunce::canonicalize(path){if resolved.to_string_lossy().eq_ignore_ascii_case(&candidate){
   let id=p["id"].as_str().unwrap_or("").to_owned();
   if let Some(projector)=&projector {
    let actual=get_profile_settings(server_root.clone(),id.clone())?;
@@ -633,7 +633,21 @@ pub(crate) async fn auto_register_package(server_root:String,model_root:String,f
     return Err("Das Modell ist bereits vorhanden. Ordne die Vision-Zusatzdatei in den Modelleinstellungen zu.".into());
    }
   }
-  if let Some(shards)=&shards {
+  let required_shards = if crate::model_package_recipe::model(&candidate).is_some() {
+      if let Some(selected)=table.as_deref() {
+          let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;
+          let selected=dunce::canonicalize(selected).map_err(|_|"n-Gram-Datei nicht lesbar.")?;
+          if !selected.starts_with(root) {return Err("Die PLE-Datei liegt außerhalb des Modellordners.".into())}
+          let main=resolved.clone();
+          tauri::async_runtime::spawn_blocking(move||crate::model_package_recipe::prepare(&main,Some(&selected)))
+              .await.map_err(|_|"Paketprüfung konnte nicht abgeschlossen werden.")??;
+      }
+      shards.clone()
+  } else {
+      let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;
+      crate::model_package_recipe::resolve_external_ple(&root, &resolved, shards.as_deref(),table.as_deref())?
+  };
+  if let Some(shards)=&required_shards {
    let actual=get_profile_settings(server_root.clone(),id.clone())?;
    if actual.tuning.get("extraShard").and_then(serde_json::Value::as_str)!=Some(shards) {
     return Err("Das Modell ist bereits vorhanden. Ordne die externen Gewichte in den Modelleinstellungen zu.".into());
@@ -667,6 +681,15 @@ async fn create_local_package(server_root:String,id:String,context:u32,model_roo
  if !file.starts_with(&root)||!file.is_file(){return Err("Die Modelldatei liegt nicht im gewählten Modellordner.".into())}
  hub::check_manual_chat(&file)?;
  let projector=match projector {Some(p) if !p.is_empty()=>{let value=dunce::canonicalize(p).map_err(|_|"Zusatzdatei nicht lesbar.")?;if !value.starts_with(&root)||!value.is_file(){return Err("Die Zusatzdatei liegt nicht im gewählten Modellordner.".into())}if !value.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.to_ascii_lowercase().contains("mmproj")){return Err("Bitte eine mmproj-Zusatzdatei wählen.".into())}Some(value.to_string_lossy().into_owned())},_=>None};
+ let (shards,table) = if crate::model_package_recipe::model(&file.to_string_lossy()).is_some() {
+     (shards,table)
+ } else {
+     let resolved = crate::model_package_recipe::resolve_external_ple(&root,&file,shards.as_deref(),table.as_deref())?;
+     if resolved.is_none() && requires_external_weights(&file.to_string_lossy()) {
+         return Err("Dieses Modell benötigt eine externe PLE-GGUF-Datei.".into());
+     }
+     (resolved,None)
+ };
  if let Some(shards)=&shards {
      let tuning=crate::runtime_profile::Tuning::from([("extraShard".into(), serde_json::Value::String(shards.clone()))]);
      crate::runtime_profile::validate(&tuning,None)?;

@@ -1,0 +1,3 @@
+- The catalog associates verified Qwen4 packages with their external PLE tables. Manual import also detects compatible local PLE files. Vision is optional.
+- Orca-RCO IQ3_XXS with the published Q8_0 PLE table can be set up for llama.cpp or Strata on NVIDIA CUDA. Drafting and Loop are disabled for this Strata profile.
+- Completed downloads can be verified again and reused for profile setup. Existing files are preserved.

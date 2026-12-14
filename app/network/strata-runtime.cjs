@@ -320,6 +320,7 @@ function bindModel(directory, source, modelPath) {
 }
 
 function findDraftPacks(source, control, directory) {
+  if (source.nmsBinding?.customGguf) throw Error(dflashRequired);
   const recipe = serverFields.drafting.dflash2.families[source.nmsBinding?.family];
   if (!recipe?.engines.includes(source.exe) || !source.nmsBinding?.modelRoot) throw Error(dflashRequired);
   const models = fs.realpathSync(source.nmsBinding.modelRoot);
