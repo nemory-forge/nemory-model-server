@@ -825,8 +825,9 @@ describe("Modellkatalog",()=>{
   fireEvent.click(await screen.findByRole("button",{name:"Meine Modelle"}));
   expect(await screen.findByText("Aus, Niedrig, Mittel, Sehr hoch · Standard: Sehr hoch")).toBeTruthy();
   fireEvent.click(screen.getByRole("button",{name:"Einstellungen für qwen3.8-27b-8k"}));
-  const select=await screen.findByLabelText("Nachdenken (Reasoning)",{selector:"select"});
-  expect(within(select).getAllByRole("option").map(option=>option.textContent)).toEqual(["Automatisch","Aus","Niedrig","Mittel","Sehr hoch"]);
+  const dialog=await screen.findByRole("dialog",{name:"Modelleinstellungen"});
+  const select=within(dialog).getByLabelText<HTMLSelectElement>("Nachdenken (Reasoning)",{selector:"select"});
+  expect(Array.from(select.options,option=>option.label)).toEqual(["Automatisch","Aus","Niedrig","Mittel","Sehr hoch"]);
   fireEvent.change(select,{target:{value:'"low"'}});
   fireEvent.click(screen.getByRole("button",{name:"Speichern"}));
   await answerConfirmation("Bestätigen");
