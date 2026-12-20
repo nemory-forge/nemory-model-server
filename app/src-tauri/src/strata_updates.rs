@@ -126,8 +126,7 @@ impl Installed {
                     manifest["id"] == id && manifest["entrypoint"] == entry.as_str() && manifest["version"] == version.as_str()
                         && manifest["platform"] == WINDOWS && manifest["backend"] == "cuda"
                         && manifest["files"].as_array().is_some_and(|files| {
-                            files.iter().any(|file| file["path"] == entry.as_str() && file["bytes"].as_u64().unwrap_or(0)>0)
-                                && (id != "strata-q4-lite" || files.iter().any(|file| file["path"] == "strata-q4-lite.exe"))
+                            listed_engine_entry(entry, files)
                                 && files.iter().all(|file| file["path"].as_str().is_some_and(|path| {
                                     crate::hub::safe_path(path).is_ok() && fs::metadata(folder.join(path))
                                         .is_ok_and(|metadata| metadata.is_file()
@@ -194,8 +193,8 @@ mod tests {
         let _cleanup = Staging(directory.clone(),false);
         let record = Installed {
             sequence:149,generation:"version-149-0000000000000001".into(),control_version:"0.1.75.2".into(),
-            engine_version:"0.1.73".into(),qwen4_version:"0.1.75.1".into(),
-            engine_entry:"strata.exe".into(),qwen4_entry:"strata-q4-lite.exe".into(),
+            engine_version:"0.1.84".into(),qwen4_version:"0.1.84".into(),
+            engine_entry:"strata.exe".into(),qwen4_entry:"strata.exe".into(),
         };
         fs::write(directory.join(RECORD),serde_json::to_vec(&record).unwrap()).unwrap();
         let root = directory.join("managed").join(&record.generation);
@@ -219,6 +218,42 @@ mod tests {
         fs::write(root.join("components/shapes/q4_lite/engine/managed/support.dll"), b"x").unwrap();
         assert!(!record.ready(&directory));
         assert_eq!(installed(&directory).unwrap().sequence,149);
+    }
+
+    #[test]
+    fn strata_qwen4_update_verifies_the_declared_engine_entry() {
+        use sha2::{Digest, Sha256};
+        let checksum = |bytes: &[u8]| Sha256::digest(bytes).iter()
+            .map(|byte| format!("{byte:02x}")).collect::<String>();
+
+        let directory = std::env::temp_dir().join(format!("nms-strata-entry-{:016x}", getrandom::u64().unwrap()));
+        fs::create_dir(&directory).unwrap();
+        let _cleanup = Staging(directory.clone(), false);
+        let engine = b"engine";
+        fs::write(directory.join("strata.exe"), engine).unwrap();
+        let manifest = serde_json::json!({
+            "id": "strata-q4-lite", "backend": "cuda", "version": "0.1.84", "platform": WINDOWS,
+            "entrypoint": "strata.exe",
+            "files": [{"path": "strata.exe", "bytes": engine.len(), "sha256": checksum(engine)}]
+        });
+        let package = |manifest: &serde_json::Value| {
+            let bytes = serde_json::to_vec(manifest).unwrap();
+            fs::write(directory.join("engine-component.json"), &bytes).unwrap();
+            serde_json::from_value::<Package>(serde_json::json!({
+                "platform": WINDOWS, "format": "tar.gz", "sha256": "", "size": 0, "url": "",
+                "backend": "cuda", "version": "0.1.84", "shape": "q4_lite",
+                "manifest_sha256": checksum(&bytes)
+            })).unwrap()
+        };
+        assert_eq!(engine_entry(&directory, &package(&manifest)).unwrap(), "strata.exe");
+
+        fs::write(directory.join("strata.exe"), b"broken").unwrap();
+        assert!(engine_entry(&directory, &package(&manifest)).is_err());
+
+        let mut missing_entry = manifest;
+        missing_entry["entrypoint"] = serde_json::json!("unlisted.exe");
+        assert!(engine_entry(&directory, &package(&missing_entry)).unwrap_err()
+            .contains("nicht in der geprüften Dateiliste"));
     }
 
     #[test]
@@ -392,6 +427,12 @@ fn extract(archive: &Path, folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn listed_engine_entry(entry: &str, files: &[serde_json::Value]) -> bool {
+    entry.ends_with(".exe") && files.iter().any(|file| {
+        file["path"] == entry && file["bytes"].as_u64().is_some_and(|size| size > 0)
+    })
+}
+
 fn engine_entry(folder: &Path, pkg: &Package) -> Result<String, String> {
     let manifest = folder.join("engine-component.json");
     crate::hub::verify_checksum(&manifest, pkg.manifest_sha256.as_deref().ok_or("Engine-Prüfsumme fehlt.")?)?;
@@ -403,8 +444,7 @@ fn engine_entry(folder: &Path, pkg: &Package) -> Result<String, String> {
     }
     let entry = data["entrypoint"].as_str().ok_or("Strata-Engine-Programm fehlt.")?;
     let files = data["files"].as_array().ok_or("Strata-Engine-Dateiliste fehlt.")?;
-    if !entry.ends_with(".exe") || !files.iter().any(|file| file["path"] == entry)
-        || pkg.shape == "q4_lite" && !files.iter().any(|file| file["path"] == "strata-q4-lite.exe") {
+    if !listed_engine_entry(entry, files) {
         return Err("Strata-Engine-Programm ist nicht in der geprüften Dateiliste.".into());
     }
     for file in files {

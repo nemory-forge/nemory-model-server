@@ -389,6 +389,11 @@ test('model labels leave context in limits and quantization in its own field',()
     {displayName:'Qwen 3.8 27B',quantization:'IQ3_S'});
   assert.deepEqual(modelDisplayFields('GPT OSS 20B','profile',undefined,'GPT-OSS-20B-MXFP4-00001-of-00002.gguf'),
     {displayName:'GPT OSS 20B',quantization:'MXFP4'});
+  const orca = 'Qwen4-35B-A3B-RP-Uncensored-OrcaRCO';
+  assert.deepEqual(modelDisplayFields('Bf16_Src','orca-strata','BF16',orca+'-IQ3_XXS.gguf'),
+    {displayName:orca,quantization:'IQ3_XXS'});
+  assert.deepEqual(modelDisplayFields('FP16-source','custom-profile','F16'),
+    {displayName:'custom-profile',quantization:'F16'});
 });
 
 test('applies the verified Reasoning default to chats and preflight while honoring an explicit choice',async t=>{

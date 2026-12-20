@@ -607,6 +607,7 @@ export const english = {
   "Modelleinstellungen": "Model settings",
   "Einstellungen für {0}": "Settings for {0}",
   "Modellname (GGUF)": "Model name (GGUF)",
+  "Modellname (Dateiname)": "Model name (from filename)",
   "Anbieter (GGUF)": "Provider (GGUF)",
   "Modellfamilie (GGUF)": "Model family (GGUF)",
   "Modelltyp (Hugging Face)": "Model type (Hugging Face)",

@@ -820,6 +820,24 @@ describe("Modellkatalog",()=>{
   const previous=backend.invoke.getMockImplementation()!;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>name==="model_metadata"?{gguf:{"general.name":"Qwen Beispiel","general.architecture":"qwen","general.base_model.0.organization":"Qwen","general.size_label":"27B","qwen.context_length":32768},source:null}:previous(name,args));
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Meine Modelle"}));expect(await screen.findByText("Qwen Beispiel")).toBeTruthy();expect(screen.getByText("Qwen")).toBeTruthy();expect(screen.getByText(/27B · GGUF-Größenangabe/)).toBeTruthy();expect(screen.getByRole("region",{name:/Meine Modelle – scrollbar/})).toBeTruthy();
  });
+ it("uses the Orca filename when the gateway and GGUF return a source precision label",async()=>{
+  const model="Qwen4-35B-A3B-RP-Uncensored-OrcaRCO";
+  const file=model+"-IQ3_XXS.gguf";
+  const id="qwen4-35b-a3b-rp-uncensored-orcarco-iq3_xxs-strata";
+  backend.data.profiles=[{...initial().profiles[0],id,path:"D:/models/"+file,
+    runtime:"strata",displayName:"Bf16_Src",quantization:"IQ3_XXS"}];
+  const previous=backend.invoke.getMockImplementation()!;
+  backend.invoke.mockImplementation(async (name,args)=>name==="model_metadata"
+    ? {gguf:{"general.name":"Bf16_Src"},source:null}
+    : previous(name,args));
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Meine Modelle"}));
+  expect(await screen.findByRole("heading",{name:model+" · IQ3_XXS"})).toBeTruthy();
+  expect(await screen.findByText("Modellname (Dateiname)")).toBeTruthy();
+  expect(screen.getAllByText(file).length).toBeGreaterThan(0);
+  expect(screen.getAllByText(id,{selector:".facts b"}).length).toBeGreaterThan(0);
+  expect(screen.queryByText("Bf16_Src",{exact:false})).toBeNull();
+ });
  it("shows a spinner while reading local capability metadata and settles when the read fails", async () => {
   const previous = backend.invoke.getMockImplementation()!;
   let rejectMetadata: (error: Error) => void = () => {};
@@ -1630,11 +1648,11 @@ it("keeps Strata in the runtime table and rereads its local status using the sha
   expect(table.queryByRole("button",{name:/Strata.*installieren/i})).toBeNull();
 });
 
-it("checks installed Strata at startup and on the shared schedule, and updates it with the other runtimes",async()=>{
+it.each(["0.1.78","0.1.85"])("updates Strata Control %s with the other runtimes",async controlVersion=>{
   const fallback=backend.invoke.getMockImplementation()!;
   const installed={controlVersion:"0.1.78",engineVersion:"0.1.73",qwen4Version:"0.1.77"};
   const current={...installed,installed:true,updateAvailable:false,sequence:154};
-  const update={...current,qwen4Version:"0.1.78",updateAvailable:true,sequence:155};
+  const update={...current,controlVersion,qwen4Version:"0.1.78",updateAvailable:true,sequence:155};
   let offer=current;
   backend.invoke.mockImplementation(async(name,args)=>{
     if(name==="get_strata_runtime_status") return {controlFound:true,runtimeReady:true,controlVersion:installed.controlVersion,managed:installed};
@@ -1649,12 +1667,13 @@ it("checks installed Strata at startup and on the shared schedule, and updates i
   expect(await row.findByText("Aktuell")).toBeTruthy();
   offer=update;
   await act(async()=>{for(const receive of [...backend.updateListeners])receive();});
-  expect(await row.findByText("Qwen4 0.1.78")).toBeTruthy();
+  expect(await row.findByText(controlVersion==="0.1.78" ? "Qwen4 0.1.78" : controlVersion)).toBeTruthy();
   expect(await screen.findByText("Ein Update für Strata ist verfügbar.")).toBeTruthy();
   fireEvent.click(screen.getByRole("button",{name:"Alle aktualisieren"}));
   await answerConfirmation("Installieren");
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("install_strata_update",expect.objectContaining({expectedSequence:155})));
   expect(await row.findByText("Aktuell")).toBeTruthy();
+  expect(row.getByText(controlVersion)).toBeTruthy();
 });
 
 it("shows a failed Strata feed check for an installed runtime and retries it manually",async()=>{

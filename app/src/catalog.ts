@@ -182,10 +182,23 @@ export type ConfirmedCapabilities = {
   audioOutput?: boolean;
 };
 
-export function profileDisplayLabel(profile: { id: string; displayName?: string | null; quantization?: string | null }): string {
+export function isGgufSourceLabel(name: unknown): boolean {
+  return typeof name === "string" && /^(?:BF16|F(?:P)?(?:16|32))[\s._-]+(?:src|source)$/i.test(name.trim());
+}
+
+export function profileDisplayLabel(profile: { id: string; displayName?: string | null; quantization?: string | null; path?: string | null }): string {
   const name = profile.displayName?.trim();
-  const base = name && name !== profile.id ? name : profile.id.replace(/-\d+k(?=$|-\d+$)/i, "");
   const quantization = profile.quantization?.trim();
+  const sourceLabel = isGgufSourceLabel(name);
+  const filename = sourceLabel
+    ? profile.path?.split(/[\\/]/).pop()?.replace(/(?:-\d{5}-of-\d{5})?\.gguf$/i,"")
+    : undefined;
+  const suffix = quantization && `-${quantization}`;
+  const fileTitle = filename && suffix && filename.toLowerCase().endsWith(suffix.toLowerCase())
+    ? filename.slice(0,-suffix.length)
+    : filename;
+  const title = sourceLabel ? fileTitle : name;
+  const base = title && title !== profile.id ? title : profile.id.replace(/-\d+k(?=$|-\d+$)/i, "");
   const normalized = (value: string) => value.toUpperCase().replace(/[-_ ]+/g,"_");
   return quantization && !normalized(base).endsWith(normalized(quantization)) ? `${base} · ${quantization}` : base;
 }

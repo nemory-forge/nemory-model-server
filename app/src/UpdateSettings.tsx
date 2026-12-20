@@ -164,15 +164,16 @@ export function RuntimeUpdateSettings({ serverRoot, strataOffer, strataError, st
     };
     void invoke<StrataInstallation>("get_strata_runtime_status", {serverRoot}).then(finish, () => finish(null));
     return () => {active = false;};
-  }, [serverRoot, strataCheck, strataOffer?.installed, strataOffer?.controlVersion, strataOffer?.repairRequired]);
+  }, [serverRoot, strataCheck, strataOffer?.installed, strataOffer?.controlVersion, strataOffer?.repairRequired, strataOffer?.updateAvailable]);
   const strata = strataResult?.root === serverRoot && strataResult?.check === strataCheck ? strataResult.status : undefined;
   const strataLabel = !serverRoot || strata === null ? t("Status nicht verfügbar") : strata === undefined ? t("Wird geprüft …")
     : strata.repairRequired ? t("Installation unvollständig")
     : strata.runtimeReady ? t("Stand unbekannt") : strata.controlFound ? t("Strata Control gefunden") : t("Strata Control fehlt");
 
-  const strataIsCurrent = !!(strataOffer?.installed && !strataOffer.updateAvailable);
+  const verifiedStrata = strataOffer?.installed && !strataOffer.updateAvailable ? strataOffer : null;
+  const strataIsCurrent = !!verifiedStrata;
   const strataAction = t(strataOffer?.repairRequired ? "Strata reparieren" : strataOffer?.installed ? "Strata aktualisieren" : "Strata installieren");
-  const strataVersion = strata?.controlVersion ?? strata?.managed?.controlVersion;
+  const strataVersion = verifiedStrata?.controlVersion ?? strata?.controlVersion ?? strata?.managed?.controlVersion;
   const strataTarget = strataOffer && strata?.managed && strataVersion===strataOffer.controlVersion
     ? [
       strata.managed.engineVersion!==strataOffer.engineVersion && t("Engine {0}",[strataOffer.engineVersion]),

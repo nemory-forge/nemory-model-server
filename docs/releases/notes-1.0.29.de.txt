@@ -1,0 +1,2 @@
+- Strata-Laufzeitupdates akzeptieren das im geprüften Paketmanifest angegebene Startprogramm. Aktuelle CUDA-Pakete lassen sich installieren. Die Laufzeitübersicht zeigt danach sofort die neue Version.
+- Meine Modelle verwendet für GGUF-Dateien mit generischen Metadaten wie „Bf16_Src“ den Modellnamen aus dem Dateinamen. Das betrifft zum Beispiel Orca-RCO IQ3_XXS.

@@ -1,0 +1,2 @@
+- Strata runtime updates accept the executable declared in the verified package manifest. Current CUDA packages can be installed, and the runtime settings show the new version immediately.
+- My Models uses the filename for GGUF models with generic metadata labels such as “Bf16_Src”. This includes Orca-RCO IQ3_XXS.

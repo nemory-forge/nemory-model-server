@@ -121,11 +121,13 @@ function label(value) {
 }
 
 const quantizationSuffix = /(?:[\s._-]+)((?:UD-)?(?:IQ[1-9]_[A-Z0-9_]+|Q[1-9]_(?:K_(?:XS|S|M|L|XL)|[01]|[A-Z0-9_]+)|MXFP4|NVFP4|BF16|F16|F32|TQ[12]_0))$/i;
+const sourcePrecisionLabel = /^(?:BF16|F(?:P)?(?:16|32))[\s._-]+(?:src|source)$/i;
 
 function modelDisplayFields(name, id, quantization, file) {
   const clean = value => value.replace(/\.gguf$/i,'').replace(/(?:[-–—_\s]+(?:ctx[-_\s]*)?\d+k)(?:[-_]\d+)?$/i,'');
   const filename = file && clean(path.basename(file).replace(/-\d{5}-of-\d{5}(?=\.gguf$)/i,''));
-  const title = clean(label(name) ?? id);
+  const embeddedName = label(name);
+  const title = clean((sourcePrecisionLabel.test(embeddedName ?? '') ? filename : embeddedName) || id);
   const suffix = quantizationSuffix.exec(title);
   const fileQuantization = filename && quantizationSuffix.exec(filename)?.[1];
   const format = fileQuantization?.toUpperCase() ?? label(quantization) ?? suffix?.[1]?.toUpperCase();
