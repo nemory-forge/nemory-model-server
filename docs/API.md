@@ -12,7 +12,9 @@ Seit 1.0.14 nutzen der Modellkatalog und die Serververwaltung einheitliche `/v1`
 | `GET /v1/models/{id}` | Einzelnes Modellprofil im selben Format wie ein Eintrag in `data` |
 | `POST /v1/chat/completions` | Chat, Streaming, Tool-Aufrufe und Reasoning, soweit das Profil sie unterstützt |
 | `POST /v1/embeddings` | Vektoren für passende Profile |
-| `POST /v1/responses`, `POST /v1/completions` | Bestehende Kompatibilitätsrouten. Der Funktionsumfang hängt von Profil und Laufzeit ab. |
+| `POST /v1/responses` | Zustandslose Responses für unterstützte Profile |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens` | Anthropic-kompatible Nachrichten und Tokenzählung für unterstützte Profile |
+| `POST /v1/completions`, `POST /v1/rerank` | Textgenerierung und Reranking, soweit Profil und Laufzeit sie unterstützen |
 
 Chat und Katalog verwenden OpenAI-kompatible Pfade. Die Profilverwaltung ist eine NMS-Erweiterung. Verwende `/v1/server` und `/v1/models`. Die früheren Netzwerkpfade `/server-info.json` und `/models` liefern ab 1.0.15 HTTP 404 mit `route_not_found`. Ersetze `{id}` in Pfadvorlagen durch die URL-kodierte Profil-ID.
 
@@ -50,6 +52,7 @@ Pi verwendet `POST /v1/chat/completions` für llama.cpp und Strata. Der Wert von
 | `nmsReasoningSource` | `runtime_probe`, sobald ein gültiger praktischer Nachweis vorliegt. Der Nachweis kann Optionswerte, `{"mode":"fixed"}` oder `false` für bestätigte fehlende Unterstützung enthalten. |
 | `generationDefaults`, `contextOptions`, `contextProfiles` | Optionale Profilvorgaben, erlaubte Kontextgrößen und verwandte Profile derselben Datei |
 | `runtimeSettings` | Optional bei erkannter llama.cpp-Laufzeit. `supportedFields` nennt Optionen des Builds. `configured` nennt die Profilwerte, `loaded` erscheint bei geladenem Profil. `files` meldet die Zuordnung externer Gewichte und eines Entwurfsmodells als boolesche Werte. |
+| `nmsRuntime`, `nmsOperations` | Laufzeitkennung und gemeldete Operationen, soweit verfügbar. Strata-Profile bieten Chat Completions, zustandslose Responses und Anthropic Messages mit Tokenzählung. |
 | `architecture`, `context_length`, `created`, `owned_by`, `aliases`, `tags` | Kompatibilitätsangaben, soweit verfügbar. `context_length` kann die Modellangabe sein. Für den aktiven Kontext verwende `limits.activeContextTokens` oder den Token-Preflight. |
 
 Die Startargumente, das rohe Preset und lokale Datei- und Cache-Pfade des Workers bleiben intern. Die Windows-App liest interne Daten über ihren geschützten Loopback-Zugriff. Der öffentliche Katalogabruf liest Profile, ohne sie zu laden oder neu einzulesen.
@@ -74,7 +77,7 @@ Beim Laden kann der Gateway `model_extra_shard_required`, `model_auxiliary_file_
 | `POST /v1/profiles/{id}/load` | Regulär laden oder mit passender Freigabe temporäre Werte setzen |
 | `POST /v1/profiles/{id}/unload` | Profil entladen |
 | `GET /v1/profiles/{id}/load-status` | `state`, `gpuSlot` sowie optional `phase` und `reasoningVerification` |
-| `POST /v1/profiles/{id}/token-preflight` | Eingabetokens und aktiven Kontext einer Anfrage am bereits geladenen Modell ermitteln |
+| `POST /v1/profiles/{id}/token-preflight` | Eingabetokens und aktiven Kontext einer Anfrage am bereits geladenen llama.cpp-Modell ermitteln |
 | `POST /v1/profiles/{id}/load-preflight` | RAM und VRAM für einen möglichen Modellstart prüfen |
 | `GET /v1/cache` | Gesamtbelegung des SSD-Caches |
 | `GET`, `DELETE /v1/profiles/{id}/cache` | Cache für ein Profil abfragen oder löschen, optional mit `scope=session` |
@@ -102,8 +105,10 @@ Nach erfolgreichem Laden antwortet NMS mit HTTP 200, `success: true` und `reason
 | --- | --- |
 | `waiting` | Auftrag erfasst. Der GPU-Slot ist noch nicht frei oder eine laufende Anfrage hatte Vorrang. |
 | `checking` | NMS prüft die tatsächliche Modellausgabe. |
-| `complete` | `GET /v1/models/{id}` liefert das geprüfte Ergebnis mit `nmsReasoningSource: "runtime_probe"`. |
+| `complete` | Die Prüfung ist beendet. Für einen gültigen Nachweis liefert `GET /v1/models/{id}` das Ergebnis mit `nmsReasoningSource: "runtime_probe"`. |
 | `failed` | `error.code`, `error.message` und `error.request_id` sind verfügbar. Die Nachprüfung hat ein Zeitlimit von 60 Sekunden. |
+
+Ein Strata-Profil kann über denselben Ladepfad geladen werden. Für die Reasoning-Prüfung meldet es `state: "complete"`, `outcome: "unsupported"` und `verified: false`. Beachte außerdem `nmsOperations` für Token-Preflight, Embeddings, NMS-Promptcache-Verwaltung und temporäre Ladeüberschreibungen.
 
 Prüffehler verwenden `reasoning_verification_timeout`, `reasoning_verification_target_changed`, `reasoning_verification_inconclusive`, `reasoning_verification_unavailable`, `reasoning_verification_cache_protected` oder `reasoning_verification_failed`. Das Laden kann dabei bereits erfolgreich abgeschlossen sein. Ein gültiger Nachweis bleibt nach Entladen und Neustart erhalten, solange Modelldatei und Chatvorlage zusammenpassen.
 

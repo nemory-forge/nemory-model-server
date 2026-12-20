@@ -2,7 +2,9 @@
 
 Nemory Model Server unterstützt vorbereitete Strata-Profile auf Windows mit einer einzelnen NVIDIA-GPU und dem verwalteten NMS-Gateway. Ein Modell kann als llama.cpp-Profil und als Strata-Profil geführt werden. Die Auswahl der Laufzeit und Stratas Überschreibungen sind je Profil gespeichert.
 
-## Verzeichnis für eine isolierte Installation
+## Installation und Updates
+
+Öffne **Einstellungen → Laufzeiten & Updates → Auf Updates prüfen** und wähle in der Strata-Zeile **Strata installieren**, **Strata aktualisieren** oder **Strata reparieren**, je nach Status. NMS fragt die signierte Strata-Release-Quelle ab und aktiviert eine Version erst nach Prüfung des Feeds, der Größen und Prüfsummen sowie der Engine-Dateilisten. Die Verwaltung umfasst Strata Control, die allgemeine Strata-CUDA-Engine und die Qwen4-CUDA-Engine.
 
 Unter dem NMS-Serverordner erwartet das Gateway:
 
@@ -22,11 +24,11 @@ Für kompatible Qwen4-Profile lädt NMS fehlende DFlash2-Gewichte beim Speichern
 
 Die Suche liest das Register aus der installierten Strata-Control-Version und bietet dokumentierte, für CUDA oder die CPU relevante Einstellungen an. Ein Treffer im Register belegt keine Unterstützung durch die gewählte Modell- und Engine-Kombination. Die Startkonfiguration aus Strata Control bestimmt die Modell- und Hardwarebasis.
 
-Unter **Laufzeiten & Updates → Auf Updates prüfen** fragt NMS die signierte Strata-Release-Quelle ab. Ein Update wird erst nach Prüfung des Feeds, der Größen und Prüfsummen sowie der Engine-Dateilisten aktiviert. Fehlen Dateien einer verwalteten Version, bietet NMS eine Reparatur an. Die Verwaltung umfasst Strata Control, die allgemeine Strata-CUDA-Engine und die Qwen4-CUDA-Engine.
+## Modellpakete und lokale Dateien
 
 Im **Modellkatalog** findet der Formatfilter „Strata“ entsprechend gekennzeichnete Repositories. Mit der vollständigen Repository-ID öffnet NMS auch Pakete ohne Format-Tag. Bei der Paketwahl lässt sich ein Strata-Profil anfordern. Unter **Meine Modelle** prüft **Für Strata prüfen** vorhandene Dateien mit Strata Controls lesendem Importplan. **Strata-Profil einrichten** bereitet ein passendes Paket ohne Modellstart vor.
 
-Bei Qwen4-GSQ-RCO enthält das Katalogpaket eine Hauptdatei und eine geprüfte PLE-Tabelle. Sind Q8 und BF16 verfügbar, lässt sich die Tabelle unter **Dateien und Optionen** auswählen. Q8 ist vorausgewählt. Beim lokalen Import erkennt NMS dieselbe Tabelle auch unter Stratas Q6-Dateinamen. Die von Strata vorbereiteten Kopien liegen im Test- beziehungsweise Serverordner. Die GSQ-RCO-Q2_K_XL-Variante kann als GGUF-Paket heruntergeladen werden. Die Einrichtung für Strata erfordert ein von Strata unterstütztes Backend.
+Bei den unterstützten ISTA-GSQ-RCO-Varianten enthält das Katalogpaket eine Hauptdatei und eine geprüfte PLE-Tabelle. Sind Q8 und BF16 verfügbar, lässt sich die Tabelle unter **Dateien und Optionen** auswählen. Q8 ist bei diesen Paketen vorausgewählt. Beim lokalen Import erkennt NMS die passende Tabelle auch unter Stratas Q6-Dateinamen. Die Einrichtung als Strata-Profil setzt Unterstützung durch Strata Control und die installierte Engine voraus.
 
 Bei ISTA-Einzeldownloads richtet NMS das Profil ein, sobald die verifizierte Hauptdatei und eine verifizierte n-Gram-Tabelle derselben Repository-Revision vorliegen. Eine einzeln geladene Vision-Datei lässt sich anschließend im Modellprofil zuordnen.
 
@@ -34,7 +36,7 @@ Für Qwen4-GGUFs mit ausgelagerter PLE-Tabelle liest NMS im Modellkatalog die GG
 
 Für Orca-RCO IQ3_XXS mit der veröffentlichten Q8_0-PLE-Tabelle nutzt NMS bei Bedarf Stratas Import für eigene GGUF-Dateien. Dafür muss die Qwen4-Engine ab 0.1.79 unter NVIDIA CUDA installiert sein. Vorausraten und Loop sind für dieses Strata-Profil deaktiviert. Bei anderen Varianten prüft Strata Control, welche Dateien es übernehmen kann.
 
-Steht ein vollständig geprüftes Paket auf **Einrichtung ausstehend**, kann NMS die Einrichtung mit den vorhandenen Dateien wiederholen. Für GGUF-Pakete ist dann auch **Mit llama.cpp einrichten** verfügbar. Das Profil wird angelegt, ohne das Modell sofort zu laden.
+Steht ein vollständig geprüftes Paket in **Downloads** auf **Einrichtung ausstehend**, wähle **Einrichtung erneut versuchen**. NMS prüft und verwendet die vorhandenen Dateien. Bei einem GGUF-Paket, das für Strata heruntergeladen wurde, steht auch **Mit llama.cpp einrichten** bereit. Das Profil lässt sich danach in **Meine Modelle** öffnen.
 
 ## API und Pi
 
@@ -44,6 +46,6 @@ In Pi wählst du die NMS-Profil-ID des vorbereiteten Strata-Modells. Verwende al
 
 ## Monitoring
 
-Unter **Monitoring → Live** stehen der Modellstatus, gemeldete Prompt- und Ausgaberaten sowie der Kontextfüllstand. Der Prompt-Cache zeigt die gemeldete Wiederverwendung des geladenen Profils. Die Detailansicht zeigt die letzten zehn abgeschlossenen Anfragen.
+Unter **Monitoring → Live** stehen der Modellstatus, gemeldete Prompt- und Ausgaberaten sowie der Kontextfüllstand. Der Prompt-Cache zeigt die gemeldete Wiederverwendung des geladenen Profils. **Monitoring → Anfragen** zeigt laufende Vorgänge und bis zu zehn beendete Anfragen. **Anfragen & Logs** enthält die Anfragedetails und die Suche per Anfrage-ID.
 
 Im Modellspeicher zeigt NMS den gemessenen VRAM und physischen RAM des Strata-Prozesses. Aufgeschlüsselte Cache- und Expertenwerte hängen von der installierten Engine ab. Dateizugriffe beziehen sich auf die letzte gemeldete Anfrage. Bei mehreren GPUs zeigt der Systemstatus jede erkannte Karte. Die llama.cpp-Profile können je nach GPU-Betriebsmodus getrennt oder gemeinsam auf mehreren GPUs laufen.

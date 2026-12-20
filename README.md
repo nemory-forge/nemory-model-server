@@ -2,6 +2,8 @@
 
 Nemory Model Server is a Windows desktop app for running local models with llama.cpp or Strata. It serves models to Nemory, the Pi coding agent, and other OpenAI-compatible clients.
 
+[Download the latest Windows x64 release](https://github.com/nemory-forge/nemory-model-server/releases/latest) · [English manual](app/ANLEITUNG.en.html) · [Deutsches Handbuch](app/ANLEITUNG.html)
+
 - Start, stop, and restart the server. Monitor generation speed, live GPU status, per-model memory placement, and API activity.
 - Import existing GGUF or Strata files or download models from the Hugging Face catalog.
 - Configure model profiles with separate API model IDs, context sizes, and GPU and memory settings.
@@ -20,17 +22,25 @@ Chat, streaming, tool calls, reasoning, and structured output depend on the sele
 ## Getting started
 
 1. Download the Windows x64 installer from [GitHub Releases](https://github.com/nemory-forge/nemory-model-server/releases) and select separate folders for server data and models in the first-run wizard.
-2. In **Settings → Runtime updates**, install CUDA for NVIDIA or Vulkan for compatible adapters. Under **Graphics devices for the model server**, configure up to five GPUs. In **Overview**, select **One GPU**, **One model per GPU**, or **One model across GPUs**. Sharing one model requires a common runtime across the selected devices. All modes use the same client API address.
-3. Add a local model under **My Models** or download a package from the **Model Catalog**. The catalog saves each package under the configured model folder by publisher and repository. Downloads are verified before the completed files are made available. Start the server and select the profile you want to use.
-4. Copy the base URL ending in `/v1` from **API & access** into the client. For HTTPS, import the exported public certificate into that client. If API keys are enabled, configure a bearer key in the client.
+2. In **Settings → Runtime updates**, install a llama.cpp CUDA or Vulkan runtime for your GPU, or install Strata for compatible models on one NVIDIA GPU. For llama.cpp, configure up to five devices under **Graphics devices for the model server**, then choose the GPU mode in **Overview**. Sharing one model across GPUs requires a common llama.cpp runtime across those devices.
+3. Add a local model under **My Models** or download a package from the **Model Catalog**. Start the server and load the profile you want to use, or select its API model ID in a client to request it.
+4. Copy the base URL ending in `/v1` from **API & Access** into the client. For HTTPS, trust the exported public certificate on that client. If API keys are enabled, configure a bearer key. llama.cpp and Strata share the same NMS address.
 
-The app and installer support English and German. The app includes the manual, also available in [English](app/ANLEITUNG.en.html) and [German](app/ANLEITUNG.html).
+The app, installer, and built-in manual support English and German.
 
-Install Strata under **Settings → Runtime updates** to run a compatible model on one NVIDIA GPU via the same NMS API. Select **Check for Strata** on a local model or request a Strata profile in the catalog. See [Strata setup and supported features](docs/strata-integration.md).
+## Model packages and downloads
 
-Open **Monitoring → Live** for prompt and output speeds, model memory, context usage, and cache totals since the model loaded. **Requests & logs** lets you inspect individual requests.
+The catalog stores files by publisher and repository under the model folder configured in **Settings**. Partial files use the `.nms-part` suffix until the download passes verification. Under **Downloads**, you can check progress, transfer speed, and profile setup separately.
 
-For Qwen4 GGUF packages with external n-gram weights, Vision is optional. NMS verifies the selected PLE table when setting up the profile. Orca-RCO IQ3_XXS with the published Q8_0 PLE table can use llama.cpp or Strata's custom GGUF import on NVIDIA CUDA (Qwen4 engine 0.1.79 or later). Drafting and Loop are unavailable for this Strata profile. If setup is pending after the files have been verified, retry with the existing files or select **Set up with llama.cpp** for a GGUF package.
+For Strata, request a Strata profile in the catalog or select **Check for Strata** on a local model under **My Models**.
+
+For Qwen4 GGUFs that require an external n-gram table (PLE), NMS checks the GGUF headers from the selected Hugging Face revision before offering matching tables under **Files and options**. Vision is optional. For supported ISTA packages downloaded file by file, NMS sets up one profile once the model and matching table have both been verified from the same revision. You can assign a downloaded Vision projector later in **My Models**.
+
+If a verified package shows **Setup pending**, choose **Retry setup** in **Downloads** to use the files already on disk. A GGUF package that was downloaded for Strata also offers **Set up with llama.cpp**. See the [Strata guide](docs/strata-integration.md) for Orca-RCO requirements and drafting limitations.
+
+## Monitoring
+
+Open **Monitoring → Live** for activity, prompt and output speeds, model memory, system status, and context usage for llama.cpp and Strata. **Requests** shows active operations, up to ten recent finished requests, and reported cache reuse totals. **Requests & logs** provides request details and log search by request ID.
 
 ## Connecting Pi
 
@@ -103,9 +113,9 @@ The tested hardware combination is one NVIDIA card and an AMD integrated GPU. Te
 
 ## Releases
 
-Download installers from [GitHub Releases](https://github.com/nemory-forge/nemory-model-server/releases). See the [release notes](docs/releases/) in English and German.
+Download installers and their matching release notes from [GitHub Releases](https://github.com/nemory-forge/nemory-model-server/releases). The repository keeps the [release notes](docs/releases/) in English and German.
 
-The app checks GitHub Releases for signed updates starting with version 1.0.21. The same Windows installer is used for fresh installations and updates. To move from 1.0.20 or earlier, run the signed installer once over the existing installation. For an offline upgrade, keep the matching `.exe.sig` beside the installer.
+The app checks GitHub Releases for updates starting with version 1.0.21. Fresh installs and upgrades use the same Windows installer. To move from 1.0.20 or earlier, run the latest installer once over the existing installation. For an offline upgrade, keep the matching `.exe.sig` beside the installer. NMS uses that signature to verify the update package. Windows publisher trust is checked separately.
 
 ## Development
 

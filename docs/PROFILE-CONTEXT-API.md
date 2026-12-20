@@ -6,6 +6,9 @@ Der aktuelle Vertrag verwendet die versionierten Pfade aus der [API-Übersicht](
 
 `GET /v1/server` meldet den Endpunkt unter
 `capabilities.tokenPreflight: {"path":"/v1/profiles/{id}/token-preflight","requiresLoadedModel":true}`.
+Die exakte Prüfung gilt für llama.cpp. Bei einem geladenen Strata-Profil antwortet sie mit HTTP 501
+und `strata_endpoint_unavailable`. Stratas Anthropic-Tokenzählung ist unter
+`POST /v1/messages/count_tokens` verfügbar.
 Sende per POST denselben Text-Chat-Body wie an `/v1/chat/completions`, mit der Profil-ID im URL-Pfad,
 `messages` und gegebenenfalls Werkzeugdefinitionen, Werkzeughistorie und Reasoning-Vorgaben.
 Es gelten die normalen Chat-Zugriffsrechte. Das Profil muss bereits geladen sein. Die Prüfung
@@ -92,7 +95,7 @@ HTTP und HTTPS liefern denselben lesenden Modellkatalog. Nemory kann die Angaben
 
 ## Kontextwahl in Windows und Nemory
 
-Die Windows-App bietet **Standard**, **4K**, **8K**, **16K** und eine direkte Zahleneingabe. **Standard** setzt die Profilkonfiguration auf `0` und übernimmt damit den Modell- oder Serverstandard. Clients lesen die gültigen Optionen für das ausgewählte Profil aus `contextOptions` und prüfen ihre Schreibberechtigung über `capabilities.contextManagement.authorized`.
+Bei llama.cpp bietet die Windows-App **Standard**, **4K**, **8K**, **16K**, **32K**, **64K**, **128K**, **256K**, **512K**, **1 Mio.** und eine direkte Zahleneingabe. **Standard** setzt die Profilkonfiguration auf `0` und übernimmt den Modell- oder Serverstandard. Clients lesen die für das Profil gültigen Optionen aus `contextOptions` und prüfen ihre Schreibberechtigung über `capabilities.contextManagement.authorized`. Den Strata-Kontext legst du in den Modelleinstellungen in NMS fest. Bei automatischer Kontextwahl dient der dort gewählte Wert als Obergrenze.
 
 - **Vorhandenes Profil auswählen.** Nemory sendet die gewünschte Modell-ID im Feld `model`.
 - **Benutzerdefinierten Wert speichern.** Eine eigene Verwaltungsoperation ändert die Kontextgröße des ausgewählten Windows-Profils. Beispielsweise speichert Nemory `12000` Token für dieses Profil. Die API-ID bleibt stabil. Das Windows-Einstellungsfenster zeigt den gespeicherten Wert nach dem Neuladen an.
@@ -169,4 +172,4 @@ Unter **API & Zugang → API-Schlüssel → Schlüssel bearbeiten** schaltet **E
 
 Gespeicherte Einstellungen umfassen auch Top-P, Top-K, Min-P, Wiederholungsstrafe, Seed, Flash Attention, KV-Cache-Format sowie Profilgrenzen für RAM und Prompt-Cache. Der `reasoning`-Profilwert erlaubt den Laufzeitstandard und `auto`. Für einzelne Chat-Anfragen gibt der Client die vom konkreten Modell unterstützten Sampling- und Reasoning-Parameter direkt mit. Die Profildaten und die Profil-ID bleiben dabei erhalten.
 
-Eine dauerhafte Änderung der geladenen Backend-Einstellungen entlädt das betroffene Modell, wenn es inaktiv ist. Die Antwort meldet `applyOnNextLoad`. Änderungen von Anzeigename oder Beschreibung werden direkt im Katalog sichtbar. Laufende Anfragen haben Vorrang. Ein temporärer Ladevorgang prüft den Speicher erneut und stellt bei einem Fehler die vorherige Konfiguration und zwischenzeitlich entladene Modelle wieder her, soweit das Backend verfügbar bleibt. Fehler sind über `error.code` und die `X-Request-ID` in der Aktivitätsansicht nachvollziehbar.
+Eine dauerhafte Änderung der geladenen Backend-Einstellungen entlädt das betroffene Modell, wenn es inaktiv ist. Die Antwort meldet `applyOnNextLoad`. Änderungen von Anzeigename oder Beschreibung werden direkt im Katalog sichtbar. Laufende Anfragen haben Vorrang. Ein temporärer Ladevorgang prüft den Speicher erneut und stellt bei einem Fehler die vorherige Konfiguration und zwischenzeitlich entladene Modelle wieder her, soweit das Backend verfügbar bleibt. Fehler sind über `error.code` und die `X-Request-ID` unter **Monitoring → Anfragen & Logs** nachvollziehbar.

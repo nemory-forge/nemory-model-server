@@ -4,7 +4,7 @@
 
 - Windows x64 with Microsoft Edge WebView2 Runtime for running development builds.
 - Node.js 24 with npm, Rust with the `x86_64-pc-windows-msvc` target, Visual Studio C++ Build Tools, and the Windows SDK.
-- Python 3.10 or newer for packaging and packaging tests. For the same tool versions as GitHub, see the [Windows build workflow](../.github/workflows/windows-build.yml).
+- Python 3.10 or newer for packaging and packaging tests, and PowerShell 7.4 or newer for the installer build script. For the pinned CI tool versions, see the [Windows build workflow](../.github/workflows/windows-build.yml).
 - [cargo-about 0.9.3](https://github.com/EmbarkStudios/cargo-about/releases/tag/0.9.3) to generate the Rust dependency licenses for the installer. Put `cargo-about.exe` on PATH or pass its path as `--cargo-about` when packaging.
 
 Run the commands in PowerShell. Start at the repository root. The following commands run the UI build and tests that do not require a model server.
@@ -37,7 +37,7 @@ Use an empty `build/hosted` output directory for each run. The installer, checks
 
 ### Package from prepared inputs
 
-Use these steps when the build inputs are already available locally. First run `npm ci` and `npm run build` in `app` as above. Then run this from the repository root in a dedicated PowerShell session with an empty build-output location.
+Use these steps when the build inputs are already available locally. First run `npm ci` and `npm run build` in `app` as above. Make sure the app, Cargo, and Tauri versions match. Then run this from the repository root in a dedicated PowerShell session with an empty build-output location.
 
 ```powershell
 $releaseVersion = (Get-Content -LiteralPath app/package.json -Raw | ConvertFrom-Json).version
@@ -45,14 +45,13 @@ $buildRoot = Join-Path (Get-Location) 'build'
 New-Item -ItemType Directory -Path $buildRoot -Force | Out-Null
 
 $env:NMS_BUILD_VERSION = $releaseVersion
-$env:TAURI_CONFIG = @{ version = $releaseVersion } | ConvertTo-Json -Compress
 
 $env:CARGO_TARGET_DIR = Join-Path $buildRoot 'app'
-cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path app/src-tauri/Cargo.toml --features tauri/custom-protocol
+cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path app/src-tauri/Cargo.toml --bin app --features tauri/custom-protocol
 if ($LASTEXITCODE -ne 0) { throw 'App build failed.' }
 
 $env:CARGO_TARGET_DIR = Join-Path $buildRoot 'installer'
-cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path app/src-tauri/Cargo.toml --features self-installer,tauri/custom-protocol
+cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path app/src-tauri/Cargo.toml --bin app --features self-installer,tauri/custom-protocol
 if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
 
 $env:CARGO_TARGET_DIR = Join-Path $buildRoot 'mdns'
@@ -84,7 +83,7 @@ Tests that use a real server, models, or Windows installer fixtures are marked i
 
 ## Signed updates
 
-For an official build, set `NMS_UPDATE_PUBLIC_KEY` to the production **public** update key before running the Cargo commands. The official updater reads [the latest GitHub release manifest](https://github.com/nemory-forge/nemory-model-server/releases/latest/download/latest.json). Publication signs the executable and binds its version in the signed comment. The update feed, package filename, and signer must match the app's configuration. Keep private signing keys and passwords out of the source and build payload. Local test fixtures use a dedicated public verification key and signature.
+For an official build, set `NMS_UPDATE_PUBLIC_KEY` to the production **public** update key in the existing Tauri public-key format before running the Cargo commands. The official updater reads [the latest GitHub release manifest](https://github.com/nemory-forge/nemory-model-server/releases/latest/download/latest.json). Publication signs the executable and binds its version in the signed comment. The update feed, package filename, and signer must match the app's configuration. Keep private signing keys and passwords out of the source and build payload. Local test fixtures use a dedicated public verification key and signature.
 
 The standalone installer and the updater use the same executable, named `nemory-model-server_x64-setup.exe` for distribution. Publish it with the German and English release notes for that exact version.
 
