@@ -13,7 +13,7 @@ Nemory Model Server is a Windows desktop app for running local models with llama
 
 Chat, streaming, tool calls, reasoning, and structured output depend on the selected model, its template, and the installed runtime. The client executes tools.
 
-Screenshots of the app using example data.
+Screenshots from Nemory Model Server 1.0.30 on Windows.
 
 ![Nemory Model Server overview showing a loaded Qwen4 Strata profile](docs/images/nms-server-overview.jpg)
 
