@@ -76,8 +76,9 @@ export function fileBadges(path: string): Badge[] {
 
 export const requiresExternalWeights = (path:string) => /(?:^|[-_])no[-_]ple(?:[-_.]|$)/i.test(path.split(/[\\/]/).pop() ?? "");
 export function isExternalWeightFile(path:string) {
-  const name=path.split(/[\\/]/).pop() ?? "";
-  return !requiresExternalWeights(path) && /(?:^|[-_])(?:ple|engram|ngram)(?:[-_.]|$)/i.test(name);
+  const [name="",directory=""]=path.split(/[\\/]/).reverse();
+  return !requiresExternalWeights(path) && (/^(?:ple|engram|n-?gram)$/i.test(directory)
+    || /(?:^|[-_])(?:ple|engram|n-?gram)(?:[-_.]|$)/i.test(name));
 }
 
 export function isAuxiliaryModelFile(path:string):boolean {

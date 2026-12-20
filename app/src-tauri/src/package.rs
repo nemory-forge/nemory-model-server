@@ -50,6 +50,33 @@ fn stopped(id:&str,cancel:&AtomicBool){
 fn projector(path:&str)->bool {path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase().contains("mmproj")}
 fn get_entry<'a>(entries:&'a [Value],path:&str)->Result<&'a Value,String>{entries.iter().find(|e|e["type"]=="file"&&e["path"].as_str()==Some(path)).ok_or_else(||format!("Datei in der gewählten Revision nicht gefunden: {path}"))}
 fn verified_entry<'a>(entries:&'a [Value],path:&str)->Result<&'a Value,String>{let e=get_entry(entries,path)?;let sha=e.pointer("/lfs/oid").and_then(Value::as_str).ok_or_else(||format!("Keine SHA-256-Prüfsumme für {path}."))?;if sha.len()!=64||!sha.chars().all(|c|c.is_ascii_hexdigit())||!e["size"].as_u64().is_some_and(|n|n>0){return Err(format!("Ungültige Dateiinformationen für {path}."))}Ok(e)}
+fn append_projector(entries: &[Value], model: &str, extra: Option<&str>, files: &mut Vec<String>) -> Result<(), String> {
+    if let Some(path) = extra {
+        hub::safe_path(path)?;
+        let same_directory = path.rsplit_once('/').map(|(dir, _)| dir)
+            == model.rsplit_once('/').map(|(dir, _)| dir);
+        if !projector(path) || !path.to_ascii_lowercase().ends_with(".gguf") || files.iter().any(|file| file == path)
+            || (path.contains('/') && !same_directory)
+        {
+            return Err("Bitte eine erkennbare mmproj-Datei aus dem Varianten- oder Repository-Ordner auswählen.".into());
+        }
+        verified_entry(entries, path)?;
+        files.push(path.to_owned());
+    }
+    Ok(())
+}
+
+fn detected_ple_files(
+    entries: &[Value], model: &str, extra: Option<&str>, weights: &[String], plan: &crate::ple_catalog::Plan,
+) -> Result<(Vec<String>, String), String> {
+    let table = plan.tables.iter().find(|table| weights.is_empty() || weights == [table.as_str()])
+        .ok_or("Keine passende n-Gram-Datei in dieser Revision bestätigt. Prüfe die Modellkarte und importiere die Dateien manuell.")?;
+    verified_entry(entries, model)?;
+    verified_entry(entries, table)?;
+    let mut files = vec![model.to_owned(), table.clone()];
+    append_projector(entries, model, extra, &mut files)?;
+    Ok((files, table.clone()))
+}
 fn package_files(entries:&[Value],model:&str,extra:Option<&str>,weights:&[String])->Result<Vec<String>,String>{
  hub::safe_path(model)?;if !model.to_ascii_lowercase().ends_with(".gguf")||profiles::auxiliary_gguf_file(model){return Err("Bitte ein eigenständiges Hauptmodell auswählen; diese Datei ist eine Zusatzdatei oder ihr Zweck ist unklar.".into())}
  let first=profiles::auto_candidate(model)?.ok_or("Die gewählte Datei ist kein eigenständiges Modell.")?;if first.replace('\\',"/")!=model{return Err("Bitte den ersten Teil der Modellvariante auswählen.".into())}
@@ -60,8 +87,7 @@ fn package_files(entries:&[Value],model:&str,extra:Option<&str>,weights:&[String
      None => vec![model.to_owned()],
  };
  for f in &files {verified_entry(entries,f)?;}
- let model_dir=model.rsplit_once('/').map(|x|x.0).unwrap_or("");let same_dir=|p:&str|p.rsplit_once('/').map(|x|x.0).unwrap_or("")==model_dir;
- if let Some(p)=extra {hub::safe_path(p)?;if !projector(p)||!p.to_ascii_lowercase().ends_with(".gguf")||(!same_dir(p)&&p.contains('/')){return Err("Bitte eine erkennbare mmproj-Datei aus dem Varianten- oder Repository-Ordner auswählen.".into())}verified_entry(entries,p)?;files.push(p.to_owned());}
+ append_projector(entries, model, extra, &mut files)?;
  if weights.is_empty() && profiles::requires_external_weights(model) {
      return Err("Dieses Modell benötigt eine externe PLE-GGUF-Datei.".into());
  }
@@ -199,7 +225,13 @@ async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<Strin
  let pipeline=hub::model_pipeline(&meta);
  let tags=hub::model_tags(&meta);
  let (entries,truncated)=hub::tree_files(&c,&repo,&revision).await?;if truncated{return Err("Die Dateiliste ist unvollständig; das Paket kann nicht sicher zusammengestellt werden.".into())}
- let files=resolve_files(&entries,&repo,&revision,&model,extra.as_deref(),&weights)?;
+ let ple = crate::ple_catalog::resolve(&c, &repo, &revision, &entries, &model).await?;
+ let (files, detected_table) = if ple.required {
+     let (files, table) = detected_ple_files(&entries, &model, extra.as_deref(), &weights, &ple)?;
+     (files, Some(table))
+ } else {
+     (resolve_files(&entries,&repo,&revision,&model,extra.as_deref(),&weights)?, None)
+ };
  let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;
  change(id,|j|{
      j.total=files.len();
@@ -280,7 +312,9 @@ async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<Strin
  if stop.load(Ordering::Acquire){stopped(id,&cancel);return Ok(())}
  let ista = repo.eq_ignore_ascii_case(&crate::model_package_recipe::RECIPE.repo)
      && crate::model_package_recipe::model(&model).is_some();
- let external = if ista {
+ let external = if let Some(table) = &detected_table {
+     vec![table]
+ } else if ista {
      crate::model_package_recipe::RECIPE.alternatives.iter().filter(|table| files.contains(&table.path)).map(|table| &table.path).collect()
  } else if let Some((recipe,_)) = crate::model_package_recipe::external_ple_recipe(&repo,&revision,&model) {
      recipe.alternatives.iter().filter(|table| files.contains(&table.path)).map(|table| &table.path).collect::<Vec<_>>()
@@ -319,7 +353,11 @@ async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<Strin
      tauri::async_runtime::spawn_blocking(move||crate::model_package_recipe::external_qwen4_ple(&main).map(|layout|layout.is_some()))
          .await.map_err(|_|"PLE-Prüfung konnte nicht abgeschlossen werden.")??
  } else { false };
- let (shards, table) = if ista { (None, shards.into_iter().next()) } else { ((!shards.is_empty()).then(||shards.join(",")), None) };
+ let (shards, table) = if ista || detected_table.is_some() {
+     (None, shards.into_iter().next())
+ } else {
+     ((!shards.is_empty()).then(||shards.join(",")), None)
+ };
  let result = if external_ple_required {
      Err("Wähle die passende externe PLE-GGUF-Datei für dieses Paket aus.".into())
  } else {

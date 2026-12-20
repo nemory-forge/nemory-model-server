@@ -28,7 +28,9 @@ Im **Modellkatalog** findet der Formatfilter „Strata“ entsprechend gekennzei
 
 Bei Qwen4-GSQ-RCO enthält das Katalogpaket eine Hauptdatei und eine geprüfte PLE-Tabelle. Sind Q8 und BF16 verfügbar, lässt sich die Tabelle unter **Dateien und Optionen** auswählen. Q8 ist vorausgewählt. Beim lokalen Import erkennt NMS dieselbe Tabelle auch unter Stratas Q6-Dateinamen. Die von Strata vorbereiteten Kopien liegen im Test- beziehungsweise Serverordner. Die GSQ-RCO-Q2_K_XL-Variante kann als GGUF-Paket heruntergeladen werden. Die Einrichtung für Strata erfordert ein von Strata unterstütztes Backend.
 
-Für lokale Qwen4-Einzeldateien prüft NMS, ob die PLE-Tabelle im GGUF enthalten ist. Fehlt sie, sucht NMS im Modellordner und in dessen PLE-Unterordnern nach einer Tabelle mit passender Geometrie. Bei mehreren passenden Tabellen ist eine Auswahl nötig. Für eine bekannte Hugging-Face-Revision kann NMS die erforderliche Datei bereits im Katalog anhand der veröffentlichten Prüfsummen zuordnen. Der Vision-Projektor bleibt optional.
+Bei ISTA-Einzeldownloads richtet NMS das Profil ein, sobald die verifizierte Hauptdatei und eine verifizierte n-Gram-Tabelle derselben Repository-Revision vorliegen. Eine einzeln geladene Vision-Datei lässt sich anschließend im Modellprofil zuordnen.
+
+Für Qwen4-GGUFs mit ausgelagerter PLE-Tabelle liest NMS im Modellkatalog die GGUF-Köpfe aus derselben Hugging-Face-Revision. Es prüft die Tensorgröße und bei zweiteiligen Modellen zusätzlich die Kennung des zweiten Teils. Im Detailbereich lassen sich die bestätigten Tabellen auswählen. Bei einer mehrdeutigen Zuordnung zeigt der Katalog einen Hinweis zum manuellen Import. Für lokale Modelle prüft NMS die Tabellen im Modellordner und seinen PLE-Unterordnern. Der Vision-Projektor bleibt optional.
 
 Für Orca-RCO IQ3_XXS mit der veröffentlichten Q8_0-PLE-Tabelle nutzt NMS bei Bedarf Stratas Import für eigene GGUF-Dateien. Dafür muss die Qwen4-Engine ab 0.1.79 unter NVIDIA CUDA installiert sein. Vorausraten und Loop sind für dieses Strata-Profil deaktiviert. Bei anderen Varianten prüft Strata Control, welche Dateien es übernehmen kann.
 

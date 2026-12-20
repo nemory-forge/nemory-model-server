@@ -530,7 +530,7 @@ pub(crate) fn appended(original:&str,id:&str,context:u32,file:&str,projector:Opt
 }
 pub(crate) fn validate_gguf(file:&str)->Result<(),String>{use std::io::Read;let mut magic=[0u8;4];fs::File::open(file).and_then(|mut f|f.read_exact(&mut magic)).map_err(|_|"GGUF-Datei nicht lesbar.")?;if &magic!=b"GGUF"{return Err("Zusatzdatei ist keine unterstützte GGUF-Datei.".into())}Ok(())}
 pub(crate) fn validate_shards(file:&str)->Result<(),String>{
- if crate::model_package_recipe::model(file).is_some() {
+ if crate::model_package_recipe::ista_local(Path::new(file)) {
      return crate::model_package_recipe::check(Path::new(file));
  }
  let path=Path::new(file);let name=path.file_name().and_then(|n|n.to_str()).ok_or("Ungültiger Dateiname.")?;
@@ -551,8 +551,11 @@ pub(crate) fn requires_external_weights(path: &str) -> bool {
 }
 
 pub(crate) fn external_weight_file(path: &str) -> bool {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
-    !requires_external_weights(&name) && name.split(['-', '_', '.']).any(|part| matches!(part,"ple"|"engram"|"ngram"))
+    let mut parts = path.rsplit(['/', '\\']);
+    let name = parts.next().unwrap_or(path).to_ascii_lowercase();
+    let directory = parts.next().unwrap_or("").to_ascii_lowercase();
+    !requires_external_weights(&name) && (matches!(directory.as_str(), "ple" | "engram" | "ngram" | "n-gram")
+        || name.replace("n-gram", "ngram").split(['-', '_', '.']).any(|part| matches!(part,"ple"|"engram"|"ngram")))
 }
 
 pub(crate) fn external_gguf_file(path: &str) -> bool {
@@ -569,7 +572,7 @@ fn draft_model_file(path: &str) -> bool {
 
 pub(crate) fn auxiliary_gguf_file(path: &str) -> bool {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
-    external_weight_file(&name) || name.contains("mmproj") || draft_model_file(&name)
+    external_weight_file(path) || name.contains("mmproj") || draft_model_file(&name)
         || name.starts_with("mtp-") || name.contains("-mtp-") || name.ends_with("-mtp.gguf")
         || name.contains("tokenizer") || name.contains("vocab") || name.contains("lora") || name.contains("adapter")
 }
@@ -577,7 +580,7 @@ pub(crate) fn auxiliary_gguf_file(path: &str) -> bool {
 pub(crate) fn auto_candidate(file:&str)->Result<Option<String>,String>{
  if crate::model_package_recipe::native_strata(file){return Ok(None)}
  let path=Path::new(file);let name=path.file_name().and_then(|v|v.to_str()).ok_or("Modellname ist ungültig.")?;
- if auxiliary_gguf_file(name){return Ok(None)}
+ if auxiliary_gguf_file(file){return Ok(None)}
  if let Some((left,right))=name.rsplit_once("-of-") {
   let count=right.strip_suffix(".gguf").or_else(||right.strip_suffix(".GGUF")).ok_or("Ungültiger Name der Teildatei.")?;
   let (prefix,index)=left.rsplit_once('-').ok_or("Ungültiger Name der Teildatei.")?;
@@ -616,7 +619,7 @@ pub(crate) async fn auto_register_package(server_root:String,model_root:String,f
  if !Path::new(&candidate).is_file(){return Ok(AutoOutcome::AwaitingParts)}
  if table.is_none() {
      if let Err(e)=validate_shards(&candidate){
-         if e.contains("unvollständig") && crate::model_package_recipe::model(&candidate).is_none() {
+         if e.contains("unvollständig") && !crate::model_package_recipe::ista_local(Path::new(&candidate)) {
              return Ok(AutoOutcome::AwaitingParts)
          }
          return Err(e)
@@ -633,7 +636,7 @@ pub(crate) async fn auto_register_package(server_root:String,model_root:String,f
     return Err("Das Modell ist bereits vorhanden. Ordne die Vision-Zusatzdatei in den Modelleinstellungen zu.".into());
    }
   }
-  let required_shards = if crate::model_package_recipe::model(&candidate).is_some() {
+  let required_shards = if crate::model_package_recipe::ista_local(&resolved) {
       if let Some(selected)=table.as_deref() {
           let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;
           let selected=dunce::canonicalize(selected).map_err(|_|"n-Gram-Datei nicht lesbar.")?;
@@ -643,6 +646,13 @@ pub(crate) async fn auto_register_package(server_root:String,model_root:String,f
               .await.map_err(|_|"Paketprüfung konnte nicht abgeschlossen werden.")??;
       }
       shards.clone()
+  } else if let Some(selected) = table.as_deref().filter(|_| candidate.contains("-of-")) {
+      let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;
+      let selected=dunce::canonicalize(selected).map_err(|_|"n-Gram-Datei nicht lesbar.")?;
+      let main=resolved.clone();
+      tauri::async_runtime::spawn_blocking(move||crate::model_package_recipe::prepare_detected_split(&root,&main,&selected))
+          .await.map_err(|_| "Paketprüfung konnte nicht abgeschlossen werden.")??;
+      None
   } else {
       let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;
       crate::model_package_recipe::resolve_external_ple(&root, &resolved, shards.as_deref(),table.as_deref())?
@@ -681,8 +691,15 @@ async fn create_local_package(server_root:String,id:String,context:u32,model_roo
  if !file.starts_with(&root)||!file.is_file(){return Err("Die Modelldatei liegt nicht im gewählten Modellordner.".into())}
  hub::check_manual_chat(&file)?;
  let projector=match projector {Some(p) if !p.is_empty()=>{let value=dunce::canonicalize(p).map_err(|_|"Zusatzdatei nicht lesbar.")?;if !value.starts_with(&root)||!value.is_file(){return Err("Die Zusatzdatei liegt nicht im gewählten Modellordner.".into())}if !value.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.to_ascii_lowercase().contains("mmproj")){return Err("Bitte eine mmproj-Zusatzdatei wählen.".into())}Some(value.to_string_lossy().into_owned())},_=>None};
- let (shards,table) = if crate::model_package_recipe::model(&file.to_string_lossy()).is_some() {
+ let (shards,table) = if crate::model_package_recipe::ista_local(&file) {
      (shards,table)
+ } else if let Some(selected) = table.as_deref().filter(|_| file.file_name().is_some_and(|name| name.to_string_lossy().contains("-of-"))) {
+     let selected=dunce::canonicalize(selected).map_err(|_|"n-Gram-Datei nicht lesbar.")?;
+     let main=file.clone();
+     let root_for_split=root.clone();
+     tauri::async_runtime::spawn_blocking(move||crate::model_package_recipe::prepare_detected_split(&root_for_split,&main,&selected))
+         .await.map_err(|_| "Paketprüfung konnte nicht abgeschlossen werden.")??;
+     (None,None)
  } else {
      let resolved = crate::model_package_recipe::resolve_external_ple(&root,&file,shards.as_deref(),table.as_deref())?;
      if resolved.is_none() && requires_external_weights(&file.to_string_lossy()) {
@@ -698,7 +715,7 @@ async fn create_local_package(server_root:String,id:String,context:u32,model_roo
  let table = table.map(|table| {
      let candidate = dunce::canonicalize(table).map_err(|_| "n-Gram-Datei nicht lesbar.")?;
      if !candidate.starts_with(&root) || !candidate.is_file()
-         || crate::model_package_recipe::model(&file.to_string_lossy()).is_none() {
+         || !crate::model_package_recipe::ista_local(&file) {
          return Err("Wähle eine passende n-Gram-Datei innerhalb des Modellordners.");
      }
      Ok(candidate)
@@ -730,7 +747,7 @@ async fn create_profile(server_root:String,id:String,context:u32,model:String,pr
  hub::check_manual_chat(Path::new(&model))?;
  if let Some(ref path)=projector {validate_gguf(path)?;}
  validate_gguf(&model).map_err(|_|"Die Modelldatei ist keine lesbare GGUF-Datei.")?;
- if crate::model_package_recipe::model(&model).is_some() {
+ if crate::model_package_recipe::ista_local(Path::new(&model)) {
      let path = PathBuf::from(&model);
      tauri::async_runtime::spawn_blocking(move || crate::model_package_recipe::prepare(&path, table.as_deref()))
          .await.map_err(|_| "Paketprüfung konnte nicht abgeschlossen werden.")??;

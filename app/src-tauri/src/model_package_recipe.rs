@@ -83,6 +83,15 @@ pub(crate) fn model(path: &str) -> Option<&'static File> {
     RECIPE.models.iter().find(|file| file.path.eq_ignore_ascii_case(name))
 }
 
+pub(crate) fn ista_local(main: &Path) -> bool {
+    let Some(name) = main.to_str() else { return false };
+    let Some(pin) = model(name) else { return false };
+    if let Some(info) = crate::hub::local_info(main) {
+        return info["repo"].as_str().is_some_and(|repo| repo.eq_ignore_ascii_case(&RECIPE.repo));
+    }
+    main.metadata().is_ok_and(|metadata| metadata.len() == pin.size)
+}
+
 fn alias(main: &Path) -> PathBuf {
     main.with_file_name(main.file_name().unwrap().to_string_lossy().replace(
         "-00001-of-00002.", "-00002-of-00002.",
@@ -141,11 +150,13 @@ pub(crate) fn prepare(main: &Path, selected: Option<&Path>) -> Result<(), String
     let destination = alias(main);
     if source != destination {
         if destination.exists() {
-            return crate::hub::verify_checksum(&destination, &table.sha256)
-                .map_err(|_| "Am Ziel liegt bereits ein anderer zweiter Modellteil. Die Datei bleibt erhalten.".into());
+            crate::hub::verify_checksum(&destination, &table.sha256)
+                .map_err(|_| "Am Ziel liegt bereits ein anderer zweiter Modellteil. Die Datei bleibt erhalten.")?;
+        } else {
+            std::fs::hard_link(&source, &destination)
+                .map_err(|error| format!("Zweiter Modellteil konnte nicht verknüpft werden: {error}"))?;
         }
-        std::fs::hard_link(source, destination)
-            .map_err(|error| format!("Zweiter Modellteil konnte nicht verknüpft werden: {error}"))?;
+        crate::hub::record_split_alias(&source, &destination)?;
     }
     Ok(())
 }
@@ -159,8 +170,10 @@ pub(crate) struct LocalPlePlan {
 
 pub(crate) fn external_qwen4_ple(main: &Path) -> Result<Option<crate::gguf_metadata::Qwen4Ple>, String> {
     let name = main.file_name().and_then(|n| n.to_str()).ok_or("Ungültiger Modellname.")?;
-    if native_strata(name) || split_parts(name)?.is_some()
-        || !crate::gguf_metadata::read_metadata(main).is_ok_and(|meta| meta["general.architecture"] == "qwen4exp")
+    if native_strata(name) || split_parts(name)?.is_some_and(|parts|
+        parts.len() != 2 || main.with_file_name(&parts[1]).exists())
+        || !crate::gguf_metadata::read_metadata(main).is_ok_and(|meta|
+            meta["general.architecture"].is_null() || meta["general.architecture"] == "qwen4exp")
     {
         return Ok(None);
     }
@@ -180,7 +193,35 @@ fn compatible_table(root: &Path, main: &Path, layout: &crate::gguf_metadata::Qwe
     {
         return false;
     }
-    crate::gguf_metadata::qwen4_ple(table).is_ok_and(|header| header.is_some_and(|header| layout.accepts(&header)))
+    let split = main.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.contains("-of-"));
+    crate::gguf_metadata::qwen4_ple(table).is_ok_and(|header| header.is_some_and(|header| {
+        if split { layout.accepts_second_part(&header) } else { layout.accepts(&header) }
+    }))
+}
+
+pub(crate) fn prepare_detected_split(root: &Path, main: &Path, table: &Path) -> Result<(), String> {
+    let name = main.file_name().and_then(|name| name.to_str()).ok_or("Ungültiger Modellname.")?;
+    let parts = split_parts(name)?.filter(|parts| parts.len() == 2).ok_or("Nur der zweite Teil eines zweiteiligen Modells kann durch die n-Gram-Datei bereitgestellt werden.")?;
+    let layout = crate::gguf_metadata::qwen4_ple(main)?.ok_or("PLE-Geometrie der Hauptdatei fehlt.")?;
+    if !compatible_table(root, main, &layout, table) {
+        return Err("Die ausgewählte Datei ist kein passender zweiter PLE-Modellteil.".into());
+    }
+    let destination = main.with_file_name(&parts[1]);
+    if table == destination {
+        return Ok(());
+    }
+    match std::fs::hard_link(table, &destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !destination.symlink_metadata().is_ok_and(|metadata| metadata.is_file())
+                || crate::hub::file_sha256(table, |_| Ok(()))? != crate::hub::file_sha256(&destination, |_| Ok(()))?
+            {
+                return Err("Am Ziel liegt bereits ein anderer zweiter Modellteil. Die Datei bleibt erhalten.".into());
+            }
+        }
+        Err(_) => return Err("Zweiter Modellteil konnte nicht verknüpft werden.".into()),
+    }
+    crate::hub::record_split_alias(table, &destination)
 }
 
 fn nearby_tables(root: &Path, main: &Path, layout: &crate::gguf_metadata::Qwen4Ple) -> Result<Vec<PathBuf>, String> {
@@ -292,6 +333,10 @@ mod tests {
     use std::fs;
 
     fn gguf(path: &Path, table: bool, width: u32) {
+        write_gguf(path, table, width, None);
+    }
+
+    fn write_gguf(path: &Path, table: bool, width: u32, split: Option<u32>) {
         fn string(bytes: &mut Vec<u8>, value: &str) {
             bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
             bytes.extend_from_slice(value.as_bytes());
@@ -299,18 +344,29 @@ mod tests {
         let mut bytes = b"GGUF".to_vec();
         bytes.extend_from_slice(&3u32.to_le_bytes());
         bytes.extend_from_slice(&1u64.to_le_bytes());
-        bytes.extend_from_slice(&4u64.to_le_bytes());
-        string(&mut bytes, "general.architecture");
-        bytes.extend_from_slice(&8u32.to_le_bytes());
-        string(&mut bytes, "qwen4exp");
-        for (key, value) in [
-            ("qwen4exp.embedding_length_per_layer_input", width),
-            ("qwen4exp.ple.head_offsets", 0),
-            ("qwen4exp.ple.head_vocab_sizes", 4),
-        ] {
-            string(&mut bytes, key);
-            bytes.extend_from_slice(&4u32.to_le_bytes());
-            bytes.extend_from_slice(&value.to_le_bytes());
+        let has_geometry = !table || split.is_none();
+        let fields = u64::from(has_geometry) * 4 + u64::from(split.is_some()) * 3;
+        bytes.extend_from_slice(&fields.to_le_bytes());
+        if has_geometry {
+            string(&mut bytes, "general.architecture");
+            bytes.extend_from_slice(&8u32.to_le_bytes());
+            string(&mut bytes, "qwen4exp");
+            for (key, value) in [
+                ("qwen4exp.embedding_length_per_layer_input", width),
+                ("qwen4exp.ple.head_offsets", 0),
+                ("qwen4exp.ple.head_vocab_sizes", 4),
+            ] {
+                string(&mut bytes, key);
+                bytes.extend_from_slice(&4u32.to_le_bytes());
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        if let Some(part) = split {
+            for (key, value) in [("split.no", part), ("split.count", 2), ("split.tensors.count", 2)] {
+                string(&mut bytes, key);
+                bytes.extend_from_slice(&4u32.to_le_bytes());
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
         }
         string(&mut bytes, if table { "per_layer_token_embd.weight" } else { "token_embd.weight" });
         bytes.extend_from_slice(&2u32.to_le_bytes());
@@ -320,6 +376,30 @@ mod tests {
         bytes.extend_from_slice(&0u64.to_le_bytes());
         bytes.resize(bytes.len().next_multiple_of(32) + width as usize * 8, 0);
         fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn links_verified_ple_second_part_without_overwriting_other_files() {
+        let root = std::env::temp_dir().join(format!("nms-ple-split-{}", getrandom::u64().unwrap()));
+        fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let main = root.join("vendor-model-00001-of-00002.gguf");
+        let table = root.join("vendor-ngram.gguf");
+        let alias = root.join("vendor-model-00002-of-00002.gguf");
+        write_gguf(&main, false, 32, Some(0));
+        write_gguf(&table, true, 32, Some(0));
+        assert!(prepare_detected_split(&root, &main, &table).is_err());
+        write_gguf(&table, true, 64, Some(1));
+        assert!(prepare_detected_split(&root, &main, &table).is_err());
+        write_gguf(&table, true, 32, Some(1));
+        fs::write(&alias, b"other").unwrap();
+        assert!(prepare_detected_split(&root, &main, &table).is_err());
+        assert_eq!(fs::read(&alias).unwrap(), b"other");
+        fs::remove_file(&alias).unwrap();
+        prepare_detected_split(&root, &main, &table).unwrap();
+        assert_eq!(fs::read(&alias).unwrap(), fs::read(&table).unwrap());
+        assert!(prepare_detected_split(&root, &main, &table).is_ok());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

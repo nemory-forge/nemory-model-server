@@ -517,6 +517,34 @@ describe("Modellkatalog",()=>{
   fireEvent.click(toggle);expect(screen.getByRole("button",{name:/Dateien und Optionen ausblenden/}).getAttribute("aria-expanded")).toBe("true");expect(screen.getByRole("combobox",{name:"Vision-Zusatzdatei für Download"})).toHaveProperty("value","");fireEvent.change(screen.getByRole("combobox",{name:"Vision-Zusatzdatei für Download"}),{target:{value:"mmproj-Q8.gguf"}});fireEvent.click(screen.getByRole("button",{name:/Dateien und Optionen ausblenden/}));expect(screen.queryByRole("combobox",{name:"Vision-Zusatzdatei für Download"})).toBeNull();expect(screen.getByText(/Vision-Zusatz: mmproj-Q8/)).toBeTruthy();fireEvent.click(button);
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_package_download",expect.objectContaining({repo:"publisher/example-GGUF",modelFile:"variant/model-Q4_K_M-00001-of-00002.gguf",projectorFile:"mmproj-Q8.gguf",hfToken:null})));await waitFor(()=>{const persisted=localStorage.getItem("nmsPackagePlan");expect(persisted).toBeTruthy();expect(persisted).not.toContain("hfToken");});
  });
+ it("offers only verified external n-gram tables for an otherwise incomplete GGUF package",async()=>{
+  const repo="publisher/example-GGUF";
+  const revision="a".repeat(40);
+  const modelFile="Model-Q4_K_M-00001-of-00002.gguf";
+  const table="ngram/Model-ngram-Q8_0.gguf";
+  const unrelated="ngram/Another-ngram-BF16.gguf";
+  const previous=backend.invoke.getMockImplementation()!;
+  let resolveHeader!:(plan:{required:boolean;tables:string[]})=>void;
+  const header=new Promise(resolve=>{resolveHeader=resolve;});
+  backend.invoke.mockImplementation(async(name,args)=>{
+   if(name==="hub_details")return {id:repo,revision,gated:false,pipeline:"text-generation",card:null,
+    tags:[],gguf:null,readme:null,limitReached:false,files:[modelFile,table,unrelated].map(path=>({path,size:100,sha256:"a".repeat(64)}))};
+   if(name==="inspect_hub_ple")return header;
+   return previous(name,args);
+  });
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Modellkatalog"}));
+  fireEvent.change(screen.getByPlaceholderText(/Modelle suchen/),{target:{value:"example"}});
+  fireEvent.click(screen.getByRole("button",{name:"Suchen"}));
+  fireEvent.click(await screen.findByRole("button",{name:new RegExp(repo)}));
+  const download=await screen.findByRole("button",{name:"Modellpaket herunterladen"}) as HTMLButtonElement;
+  expect(download.disabled).toBe(true);
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("inspect_hub_ple",{repo,revision,modelFile,hfToken:null}));
+  await act(async()=>resolveHeader({required:true,tables:[table]}));
+  await waitFor(()=>expect(download.disabled).toBe(false));
+  fireEvent.click(download);
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_package_download",expect.objectContaining({modelFile,externalWeights:[table]})));
+ });
  it("offers the saved package after restarting the app without storing the HF token",async()=>{
   const plan={repo:"publisher/example-GGUF",revision:"a".repeat(40),modelFile:"model-Q4_K_M.gguf",projectorFile:null,modelRoot:"D:\\NMS-Fixture\\Models",serverRoot:"D:\\NMS-Fixture\\Server"};localStorage.setItem("nmsPackagePlan",JSON.stringify(plan));
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Downloads"}));fireEvent.click(await screen.findByRole("button",{name:"Paket fortsetzen"}));

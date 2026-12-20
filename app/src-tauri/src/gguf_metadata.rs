@@ -1,11 +1,11 @@
 use serde_json::{json, Map, Value};
-use std::{collections::BTreeMap, fs::File, io::{BufReader, Read, Seek}, path::Path};
+use std::{collections::BTreeMap, fs::File, io::{BufReader, Cursor, Read, Seek}, path::Path};
 
 fn u32le(r:&mut impl Read)->Result<u32,String>{let mut b=[0;4];r.read_exact(&mut b).map_err(|_|"GGUF-Metadaten unvollständig")?;Ok(u32::from_le_bytes(b))}
 fn u64le(r:&mut impl Read)->Result<u64,String>{let mut b=[0;8];r.read_exact(&mut b).map_err(|_|"GGUF-Metadaten unvollständig")?;Ok(u64::from_le_bytes(b))}
 fn string(r:&mut impl Read,max:u64)->Result<String,String>{let n=u64le(r)?;if n>max{return Err("GGUF-Text zu lang".into())}let mut b=vec![0;n as usize];r.read_exact(&mut b).map_err(|_|"GGUF-Text unvollständig")?;String::from_utf8(b).map_err(|_|"GGUF-Text ungültig".into())}
-fn skip(r:&mut BufReader<File>,n:u64)->Result<(),String>{if n>256*1024*1024{return Err("GGUF-Metadaten zu groß".into())}r.seek_relative(n as i64).map_err(|_|"GGUF-Daten unvollständig".into())}
-fn value(r:&mut BufReader<File>,kind:u32)->Result<Option<Value>,String>{
+fn skip(r:&mut impl Seek,n:u64)->Result<(),String>{if n>256*1024*1024{return Err("GGUF-Metadaten zu groß".into())}r.seek_relative(n as i64).map_err(|_|"GGUF-Daten unvollständig".into())}
+fn value(r:&mut (impl Read + Seek),kind:u32)->Result<Option<Value>,String>{
  match kind {
   8=>Ok(Some(Value::String(string(r,1024*1024)?))),
   4=>Ok(Some(json!(u32le(r)?))),10=>Ok(Some(json!(u64le(r)?))),
@@ -26,22 +26,41 @@ const PLE_VOCAB: &str = "qwen4exp.ple.head_vocab_sizes";
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Qwen4Ple {
     geometry: BTreeMap<String, Vec<u64>>,
+    expected_shape: Option<(u64, u64)>,
+    table_shape: Option<(u64, u64)>,
+    split: [Option<u64>; 3],
+    tensor_count: u64,
     pub(crate) has_table: bool,
     pub(crate) standalone_table: bool,
 }
 
 impl Qwen4Ple {
     pub(crate) fn accepts(&self, table: &Self) -> bool {
-        !self.has_table && table.standalone_table && self.geometry == table.geometry
+        let shape_matches = self.expected_shape.zip(table.table_shape)
+            .is_some_and(|((width, rows), (columns, padded_rows))| width == columns
+                && padded_rows.checked_sub(rows).is_some_and(|padding| padding < 65_536));
+        let geometry_matches = table.geometry.iter().all(|(key, value)| self.geometry.get(key) == Some(value));
+        !self.has_table && table.standalone_table && shape_matches && geometry_matches
+    }
+
+    pub(crate) fn accepts_second_part(&self, table: &Self) -> bool {
+        self.accepts(table) && self.split[0] == Some(0) && self.split[1] == Some(2)
+            && table.split == [Some(1), Some(2), self.split[2]]
+            && self.split[2] == self.tensor_count.checked_add(1)
     }
 }
 
-fn ple_numbers(reader: &mut BufReader<File>, kind: u32) -> Result<Vec<u64>, String> {
+fn ple_numbers(reader: &mut impl Read, kind: u32) -> Result<Vec<u64>, String> {
     let (kind, count) = if kind == 9 { (u32le(reader)?, u64le(reader)?) } else { (kind, 1) };
     if count > 256 {
         return Err("GGUF-PLE-Metadaten sind zu groß.".into());
     }
     (0..count).map(|_| match kind {
+        2 | 3 => {
+            let mut value = [0; 2];
+            reader.read_exact(&mut value).map_err(|_| "GGUF-PLE-Metadaten unvollständig.")?;
+            Ok(u64::from(u16::from_le_bytes(value)))
+        }
         4 | 5 => u32le(reader).map(u64::from),
         10 | 11 => u64le(reader),
         _ => Err("GGUF-PLE-Metadaten haben einen ungültigen Typ.".into()),
@@ -51,15 +70,27 @@ fn ple_numbers(reader: &mut BufReader<File>, kind: u32) -> Result<Vec<u64>, Stri
 /// Read Qwen4 PLE metadata and the bounded GGUF tensor directory. Weight data
 /// stays on disk. A matching layout is not an engine compatibility claim.
 pub(crate) fn qwen4_ple(path: &Path) -> Result<Option<Qwen4Ple>, String> {
-    if read_metadata(path)?["general.architecture"] != "qwen4exp" {
+    let file = File::open(path).map_err(|_| "Modelldatei nicht lesbar.")?;
+    let size = file.metadata().map_err(|_| "Modelldatei nicht lesbar.")?.len();
+    read_qwen4_ple(BufReader::new(file), size)
+}
+
+pub(crate) fn qwen4_ple_prefix(bytes: &[u8], size: u64) -> Result<Option<Qwen4Ple>, String> {
+    read_qwen4_ple(Cursor::new(bytes), size)
+}
+
+fn read_qwen4_ple(mut reader: impl Read + Seek, size: u64) -> Result<Option<Qwen4Ple>, String> {
+    let (tensors, fields) = header_counts(&mut reader)?;
+    if tensors == 0 {
         return Ok(None);
     }
-    let (mut reader, size, tensors, fields) = open_header(path)?;
     if tensors > 100_000 {
         return Err("Zu viele GGUF-Tensoren.".into());
     }
     let mut geometry = BTreeMap::new();
     let mut alignment = 32u64;
+    let mut architecture = None;
+    let mut split = [None; 3];
     for _ in 0..fields {
         let key = string(&mut reader, 4096)?;
         let kind = u32le(&mut reader)?;
@@ -73,6 +104,13 @@ pub(crate) fn qwen4_ple(path: &Path) -> Result<Option<Qwen4Ple>, String> {
             if geometry.insert(key, numbers).is_some() {
                 return Err("GGUF-PLE-Metadaten sind mehrfach definiert.".into());
             }
+        } else if key == "general.architecture" {
+            architecture = value(&mut reader, kind)?;
+            if architecture.as_ref().and_then(Value::as_str) != Some("qwen4exp") {
+                return Ok(None);
+            }
+        } else if let Some(index) = ["split.no", "split.count", "split.tensors.count"].iter().position(|name| *name == key) {
+            split[index] = ple_numbers(&mut reader, kind)?.first().copied();
         } else if key == "general.alignment" {
             alignment = value(&mut reader, kind)?.and_then(|v| v.as_u64())
                 .filter(|n| n.is_power_of_two() && *n <= 4096)
@@ -81,16 +119,19 @@ pub(crate) fn qwen4_ple(path: &Path) -> Result<Option<Qwen4Ple>, String> {
             value(&mut reader, kind)?;
         }
     }
-    let Some(width) = geometry.get(PLE_WIDTH).and_then(|values| values.first()).copied().filter(|n| *n > 0) else {
-        return Ok(None);
-    };
+    let width = geometry.get(PLE_WIDTH).and_then(|values| values.first()).copied().filter(|n| *n > 0);
     let rows = geometry.get(PLE_OFFSETS).zip(geometry.get(PLE_VOCAB))
         .filter(|(offsets, vocab)| !offsets.is_empty() && offsets.len() == vocab.len())
         .and_then(|(offsets, vocab)| offsets.iter().zip(vocab).map(|(offset, count)| offset.checked_add(*count))
             .collect::<Option<Vec<_>>>())
         .and_then(|ends| ends.into_iter().max())
-        .filter(|n| *n > 0)
-        .ok_or("GGUF-PLE-Geometrie ist unvollständig.")?;
+        .filter(|n| *n > 0);
+    if tensors != 1 && (architecture.is_none() || width.is_none()) {
+        return Ok(None);
+    }
+    if width.is_some() && rows.is_none() {
+        return Err("GGUF-PLE-Geometrie ist unvollständig.".into());
+    }
     let mut table = None;
     for _ in 0..tensors {
         let name = string(&mut reader, 4096)?;
@@ -105,7 +146,7 @@ pub(crate) fn qwen4_ple(path: &Path) -> Result<Option<Qwen4Ple>, String> {
             return Err("Die GGUF-Datei enthält mehrere PLE-Tabellen.".into());
         }
     }
-    let mut standalone_table = false;
+    let mut table_shape = None;
     if let Some((shape, kind, offset)) = &table
         && tensors == 1
     {
@@ -122,14 +163,21 @@ pub(crate) fn qwen4_ple(path: &Path) -> Result<Option<Qwen4Ple>, String> {
         let position = reader.stream_position().map_err(|_| "GGUF-Position unbekannt.")?;
         let end = position.checked_next_multiple_of(alignment).and_then(|start| start.checked_add(*offset))
             .and_then(|start| columns.checked_div(block)?.checked_mul(*padded_rows)?.checked_mul(bytes)?.checked_add(start));
-        if *columns != width || *padded_rows < rows || !columns.is_multiple_of(block)
+        if width.is_some_and(|width| *columns != width) || rows.is_some_and(|rows| *padded_rows < rows)
+            || *columns == 0 || *padded_rows == 0 || !columns.is_multiple_of(block)
             || !end.is_some_and(|end| end <= size)
         {
             return Err("Die PLE-Tabelle ist unvollständig oder hat eine unpassende Geometrie.".into());
         }
-        standalone_table = true;
+        table_shape = Some((*columns, *padded_rows));
     }
-    Ok(Some(Qwen4Ple { geometry, has_table: table.is_some(), standalone_table }))
+    if width.is_none() && table_shape.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Qwen4Ple {
+        geometry, expected_shape: width.zip(rows), table_shape, split, tensor_count: tensors,
+        has_table: table.is_some(), standalone_table: table_shape.is_some(),
+    }))
 }
 
 pub(crate) fn template_capabilities(template: &str) -> Value {
@@ -169,8 +217,14 @@ pub(crate) fn template_capabilities(template: &str) -> Value {
 }
 
 fn open_header(path: &Path) -> Result<(BufReader<File>, u64, u64, u64), String> {
- let file=File::open(path).map_err(|_|"Modelldatei nicht lesbar")?;let size=file.metadata().map_err(|_|"Modelldatei nicht lesbar")?.len();let mut r=BufReader::new(file);let mut magic=[0;4];r.read_exact(&mut magic).map_err(|_|"GGUF-Kopf unvollständig")?;if &magic!=b"GGUF"{return Err("Keine GGUF-Datei".into())}let version=u32le(&mut r)?;if !(2..=3).contains(&version){return Err("GGUF-Version nicht unterstützt".into())}let tensors=u64le(&mut r)?;let count=u64le(&mut r)?;if count>100_000{return Err("Zu viele GGUF-Metadaten".into())}
+ let file=File::open(path).map_err(|_|"Modelldatei nicht lesbar")?;let size=file.metadata().map_err(|_|"Modelldatei nicht lesbar")?.len();let mut r=BufReader::new(file);
+ let (tensors,count)=header_counts(&mut r)?;
  Ok((r,size,tensors,count))
+}
+
+fn header_counts(r: &mut impl Read) -> Result<(u64, u64), String> {
+ let mut magic=[0;4];r.read_exact(&mut magic).map_err(|_|"GGUF-Kopf unvollständig")?;if &magic!=b"GGUF"{return Err("Keine GGUF-Datei".into())}let version=u32le(r)?;if !(2..=3).contains(&version){return Err("GGUF-Version nicht unterstützt".into())}let tensors=u64le(r)?;let count=u64le(r)?;if count>100_000{return Err("Zu viele GGUF-Metadaten".into())}
+ Ok((tensors,count))
 }
 
 fn read_details(path: &Path, include_template: bool) -> Result<(Value, Value), String> {

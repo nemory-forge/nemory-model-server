@@ -885,6 +885,8 @@ export const english = {
   " · SHA-256 verfügbar": " · SHA-256 available",
   " · Teile oder Prüfsummen fehlen": " · Missing parts or checksums",
   "Vorschlag anhand Dateiname und Dateigröße, nicht anhand einer gemessenen VRAM-Belegung. Die Kompatibilität ist nicht getestet.": "Suggested based on filename and size. Verify VRAM usage and compatibility on your server.",
+  "n-Gram-Dateien werden geprüft …": "Checking n-gram files …",
+  "Keine passende n-Gram-Datei konnte bestätigt werden. Prüfe die Modellkarte und importiere die Dateien manuell.": "A compatible n-gram file could not be verified. Check the model card and import the files manually.",
   "Vision-Zusatzdatei": "Vision add-on",
   "Vision-Zusatzdatei für Download": "Vision add-on to download",
   "Bitte auswählen": "Select a file",

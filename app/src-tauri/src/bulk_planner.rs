@@ -51,7 +51,7 @@ pub(crate) fn plan(original:&str, model_root:&Path)->Result<BulkPlan,String>{
   // Every resolved shard must remain within the selected directory; do not
   // follow a secondary shard that redirects elsewhere.
   let filename=path.file_name().and_then(|s|s.to_str()).ok_or("Ungültiger Modellname.")?;
-  if crate::model_package_recipe::model(filename).is_none() {
+  if !crate::model_package_recipe::ista_local(&path) {
    let parts = match crate::model_package_recipe::split_parts(filename) {
     Ok(parts) => parts,
     Err(error) => {skipped.push(reject(error));continue}
@@ -121,7 +121,7 @@ pub(crate) async fn add_bulk_models(server_root:String,model_root:String,expecte
  if digest!=expected.config_sha256{return Err("Profilkonfiguration wurde geändert. Bitte erneut prüfen.".into())}
  let mut updated=std::str::from_utf8(&old).map_err(|_|"Profilkonfiguration ist nicht UTF-8.")?.to_owned();
  for item in &current.plan.add {
-     if crate::model_package_recipe::model(&item.path).is_some() {
+     if crate::model_package_recipe::ista_local(Path::new(&item.path)) {
          let path = PathBuf::from(&item.path);
          tauri::async_runtime::spawn_blocking(move || crate::model_package_recipe::prepare(&path, None))
              .await.map_err(|_| "Paketprüfung konnte nicht abgeschlossen werden.")??;

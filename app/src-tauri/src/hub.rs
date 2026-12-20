@@ -406,13 +406,36 @@ struct Manifest{repo:String,revision:String,file:String,size:u64,sha256:String}
 #[derive(Clone,Serialize,Deserialize,PartialEq)]
 struct ModelInfo {
     manifest: Manifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_alias: Option<String>,
     pipeline: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
 }
 fn info_path(file:&Path)->Result<PathBuf,String>{let name=file.file_name().and_then(|s|s.to_str()).ok_or("Dateiname ungültig.")?;Ok(file.with_file_name(format!("{name}.nms-info.json")))}
 fn chat_task(pipeline:Option<&str>)->bool {matches!(pipeline,Some("text-generation"|"conversational"|"image-text-to-text"))}
-fn read_info(file:&Path)->Result<Option<ModelInfo>,String>{let path=info_path(file)?;match fs::read(path){Ok(b)=>{let info:ModelInfo=serde_json::from_slice(&b).map_err(|_|"Gespeicherte Modellinformationen sind ungültig.")?;if Path::new(&info.manifest.file).file_name()!=file.file_name()||fs::metadata(file).map_err(|_|"Modelldatei nicht lesbar.")?.len()!=info.manifest.size{return Err("Gespeicherte Modellinformationen passen nicht zur Datei.".into())}Ok(Some(info))},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),Err(_)=>Err("Gespeicherte Modellinformationen sind nicht lesbar.".into())}}
+fn read_info(file:&Path)->Result<Option<ModelInfo>,String>{let path=info_path(file)?;match fs::read(path){Ok(b)=>{let info:ModelInfo=serde_json::from_slice(&b).map_err(|_|"Gespeicherte Modellinformationen sind ungültig.")?;if Path::new(info.local_alias.as_deref().unwrap_or(&info.manifest.file)).file_name()!=file.file_name()||fs::metadata(file).map_err(|_|"Modelldatei nicht lesbar.")?.len()!=info.manifest.size{return Err("Gespeicherte Modellinformationen passen nicht zur Datei.".into())}Ok(Some(info))},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),Err(_)=>Err("Gespeicherte Modellinformationen sind nicht lesbar.".into())}}
+/// Keep the remote identity when a verified PLE file supplies a numbered shard.
+pub(crate) fn record_split_alias(source: &Path, target: &Path) -> Result<(), String> {
+    let Some(mut info) = read_info(source)? else {return Ok(())};
+    info.local_alias = Some(target.file_name().and_then(|name| name.to_str()).ok_or("Ungültiger Name des zweiten Modellteils.")?.to_owned());
+    let path = info_path(target)?;
+    if let Some(existing) = read_info(target)? {
+        return if existing == info { Ok(()) } else { Err("Der zweite Modellteil hat bereits abweichende Herkunftsdaten.".into()) };
+    }
+    let bytes = serde_json::to_vec(&info).map_err(|_| "Herkunft des zweiten Modellteils konnte nicht gespeichert werden.")?;
+    let temporary = path.with_extension(format!("tmp-{}", new_job_id()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)
+        .map_err(|_| "Herkunft des zweiten Modellteils konnte nicht gespeichert werden.")?;
+    let written = file.write_all(&bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if written.and_then(|_| move_no_replace(&temporary, &path)).is_ok() {
+        return Ok(());
+    }
+    let _ = fs::remove_file(temporary);
+    if read_info(target)?.as_ref() == Some(&info) { Ok(()) }
+    else { Err("Herkunft des zweiten Modellteils konnte nicht gespeichert werden.".into()) }
+}
 pub(crate) fn local_info(file:&Path)->Option<Value>{read_info(file).ok().flatten().map(|i|json!({"repo":i.manifest.repo,"pipeline":i.pipeline,"revision":i.manifest.revision,"tags":i.tags}))}
 pub(crate) fn check_manual_chat(file:&Path)->Result<(),String>{
  let first=read_info(file)?;
@@ -506,7 +529,7 @@ pub(crate) async fn start_download_internal(repo:String,revision:String,file:Str
  if size-offset>crate::storage::free_space(&dir)?.0.saturating_sub(reserved){return Err("Nicht genug freier Speicherplatz für diesen und die laufenden Downloads.".into())}
  if !partial.exists(){let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|_|"Temporäre Datei konnte nicht erstellt werden.")?;f.flush().map_err(|_|"Temporäre Datei konnte nicht geschrieben werden.")?;fs::write(&manifest_path,serde_json::to_vec(&manifest).map_err(|_|"Metadatenfehler.")?).map_err(|_|"Downloadmetadaten konnten nicht gespeichert werden.")?;}
  let target_for_auto=target.clone();
- let info=ModelInfo{manifest:manifest.clone(),pipeline:pipeline.clone(),tags:model_tags(&metadata)};
+ let info=ModelInfo{local_alias:None,manifest:manifest.clone(),pipeline:pipeline.clone(),tags:model_tags(&metadata)};
  let needs_package=crate::profiles::requires_external_weights(&file)
      || crate::model_package_recipe::external_ple_recipe(&repo,&revision,&file).is_some();
  let auto_manifest=if server_root.is_some() && chat_task(pipeline.as_deref()) && !needs_package
@@ -545,13 +568,55 @@ pub(crate) async fn start_download_internal(repo:String,revision:String,file:Str
 }
 fn marker_path(file:&Path)->Result<PathBuf,String>{let name=file.file_name().and_then(|s|s.to_str()).ok_or("Dateiname ungültig.")?;Ok(file.with_file_name(format!("{name}.nms-auto.json")))}
 pub(crate) static PROFILE_REGISTRATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+async fn register_ista_files(
+    server_root: String, model_root: String, main: &Path, info: &ModelInfo,
+) -> Result<crate::profiles::AutoOutcome, String> {
+    let recipe = &*crate::model_package_recipe::RECIPE;
+    let Some(main_pin) = recipe.models.iter().find(|row| row.path == info.manifest.file
+        && row.size == info.manifest.size && row.sha256 == info.manifest.sha256) else {
+        return Err("Die Hauptdatei stimmt nicht mit der geprüften Paketregel überein.".into());
+    };
+    let parent = main.parent().ok_or("Modellordner fehlt.")?;
+    let root = dunce::canonicalize(&model_root).map_err(|_| "Modellordner nicht lesbar.")?;
+    let expected = root.join(&info.manifest.repo).join(&main_pin.path);
+    if main != expected || !chat_task(info.pipeline.as_deref()) {
+        return Err("Hauptdatei stimmt nicht mit den Registrierungsdaten überein.".into());
+    }
+    let marker = marker_path(main)?;
+    let Ok(data) = fs::read(&marker) else {return Ok(crate::profiles::AutoOutcome::AwaitingParts)};
+    if serde_json::from_slice::<Manifest>(&data).ok().as_ref() != Some(&info.manifest) {
+        return Err("Registrierungsdaten stimmen nicht mit der Hauptdatei überein.".into());
+    }
+    let table = recipe.alternatives.iter().find_map(|pin| {
+        let target = parent.join(&pin.path);
+        let path = dunce::canonicalize(&target).ok().filter(|path| *path == target)?;
+        let source = read_info(&path).ok().flatten()?.manifest;
+        (source.repo == info.manifest.repo && source.revision == info.manifest.revision &&
+            source.file == pin.path && source.size == pin.size && source.sha256 == pin.sha256).then_some(path)
+    });
+    let Some(table) = table else {return Ok(crate::profiles::AutoOutcome::AwaitingParts)};
+    let outcome = crate::profiles::auto_register_package(
+        server_root, model_root, main.to_string_lossy().into_owned(), None, None, Some(table.to_string_lossy().into_owned()),
+    ).await?;
+    if matches!(outcome, crate::profiles::AutoOutcome::Ready(_)) {
+        fs::remove_file(marker).map_err(|_| "Modell ist angelegt; Registrierungsmarkierung konnte nicht entfernt werden.")?;
+    }
+    Ok(outcome)
+}
+
 async fn register_file(server_root:String,model_root:String,file:PathBuf,reverify:bool)->Result<crate::profiles::AutoOutcome,String>{
  let _guard=PROFILE_REGISTRATION.lock().await;
  let Some(candidate)=crate::profiles::auto_candidate(&file.to_string_lossy())? else{return Ok(crate::profiles::AutoOutcome::Auxiliary)};
  let candidate=PathBuf::from(candidate);if !candidate.is_file(){return Ok(crate::profiles::AutoOutcome::AwaitingParts)}
- if let Err(e)=crate::profiles::validate_shards(&candidate.to_string_lossy()){if e.contains("unvollständig"){return Ok(crate::profiles::AutoOutcome::AwaitingParts)}return Err(e)}
  let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;
  let candidate=dunce::canonicalize(&candidate).map_err(|_|"Modelldatei nicht lesbar.")?;if !candidate.starts_with(&root){return Err("Datei liegt außerhalb des Modellordners.".into())}
+ if crate::model_package_recipe::model(&candidate.to_string_lossy()).is_some()
+     && let Some(info) = read_info(&candidate)?
+     && info.manifest.repo.eq_ignore_ascii_case(&crate::model_package_recipe::RECIPE.repo)
+ {
+     return register_ista_files(server_root, model_root, &candidate, &info).await;
+ }
+ if let Err(e)=crate::profiles::validate_shards(&candidate.to_string_lossy()){if e.contains("unvollständig"){return Ok(crate::profiles::AutoOutcome::AwaitingParts)}return Err(e)}
  let name=candidate.file_name().and_then(|n|n.to_str()).ok_or("Dateiname ungültig.")?;
  let mut files=Vec::new();
  if let Some((left,right))=name.rsplit_once("-of-") {let (prefix,_)=left.rsplit_once('-').ok_or("Ungültiger Dateiname.")?;let count=right.strip_suffix(".gguf").or_else(||right.strip_suffix(".GGUF")).and_then(|s|s.parse::<u32>().ok()).ok_or("Ungültige Teilanzahl.")?;if !(2..=256).contains(&count){return Err("Ungültige Teilanzahl.".into())}let ext=if right.ends_with(".GGUF"){".GGUF"}else{".gguf"};for n in 1..=count{files.push(candidate.with_file_name(format!("{prefix}-{n:05}-of-{count:05}{ext}")));}} else {files.push(candidate.clone())}
@@ -700,7 +765,7 @@ mod tests {
          let wake=active.wake.clone();
          jobs().lock().unwrap().push(active);
          let hash=Sha256::digest(body).iter().map(|byte|format!("{byte:02x}")).collect::<String>();
-         let info=ModelInfo{manifest:Manifest{repo:"a/b".into(),revision:"r".into(),file:format!("{id}.gguf"),size:body.len() as u64,sha256:hash.clone()},pipeline:None,tags:Vec::new()};
+         let info=ModelInfo{local_alias:None,manifest:Manifest{repo:"a/b".into(),revision:"r".into(),file:format!("{id}.gguf"),size:body.len() as u64,sha256:hash.clone()},pipeline:None,tags:Vec::new()};
          let written=target.clone();
          let partial_for_task=partial.clone();
          let task=tauri::async_runtime::spawn(async move {
@@ -799,7 +864,7 @@ mod tests {
   let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("pending-auto-test-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let dir=root.join("a/b");fs::create_dir_all(&dir).unwrap();
   struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(root.clone());
   let file=dir.join("test.gguf");let bytes=b"GGUF-test-data";fs::write(&file,bytes).unwrap();let hash=Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect::<String>();
-  let marker=marker_path(&file).unwrap();let m=Manifest{repo:"a/b".into(),revision:"1".repeat(40),file:"test.gguf".into(),size:bytes.len() as u64,sha256:hash};fs::write(&marker,serde_json::to_vec(&m).unwrap()).unwrap();fs::write(info_path(&file).unwrap(),serde_json::to_vec(&ModelInfo{manifest:m,pipeline:Some("text-generation".into()),tags:Vec::new()}).unwrap()).unwrap();
+  let marker=marker_path(&file).unwrap();let m=Manifest{repo:"a/b".into(),revision:"1".repeat(40),file:"test.gguf".into(),size:bytes.len() as u64,sha256:hash};fs::write(&marker,serde_json::to_vec(&m).unwrap()).unwrap();fs::write(info_path(&file).unwrap(),serde_json::to_vec(&ModelInfo{local_alias:None,manifest:m,pipeline:Some("text-generation".into()),tags:Vec::new()}).unwrap()).unwrap();
   let result=tauri::async_runtime::block_on(register_file(root.join("missing-server").to_string_lossy().into_owned(),root.to_string_lossy().into_owned(),file.clone(),true));
   assert!(result.is_err());assert!(marker.is_file());assert_eq!(fs::read(&file).unwrap(),bytes);
  }
@@ -807,7 +872,7 @@ mod tests {
   let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("mixed-revision-test-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let dir=root.join("a/b");fs::create_dir_all(&dir).unwrap();
   struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(root.clone());
   let bytes=b"GGUF-test";let digest=Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect::<String>();
-  for n in 1..=2 {let name=format!("model-{n:05}-of-00002.gguf");let file=dir.join(&name);fs::write(&file,bytes).unwrap();let m=Manifest{repo:"a/b".into(),revision:n.to_string().repeat(40),file:name,size:bytes.len() as u64,sha256:digest.clone()};fs::write(marker_path(&file).unwrap(),serde_json::to_vec(&m).unwrap()).unwrap();fs::write(info_path(&file).unwrap(),serde_json::to_vec(&ModelInfo{manifest:m,pipeline:Some("text-generation".into()),tags:Vec::new()}).unwrap()).unwrap();}
+  for n in 1..=2 {let name=format!("model-{n:05}-of-00002.gguf");let file=dir.join(&name);fs::write(&file,bytes).unwrap();let m=Manifest{repo:"a/b".into(),revision:n.to_string().repeat(40),file:name,size:bytes.len() as u64,sha256:digest.clone()};fs::write(marker_path(&file).unwrap(),serde_json::to_vec(&m).unwrap()).unwrap();fs::write(info_path(&file).unwrap(),serde_json::to_vec(&ModelInfo{local_alias:None,manifest:m,pipeline:Some("text-generation".into()),tags:Vec::new()}).unwrap()).unwrap();}
   assert!(check_manual_chat(&dir.join("model-00001-of-00002.gguf")).unwrap_err().contains("Herkunftsdaten"));
   let file=dir.join("model-00002-of-00002.gguf");let result=tauri::async_runtime::block_on(register_file(root.join("server").to_string_lossy().into_owned(),root.to_string_lossy().into_owned(),file,true));assert!(result.unwrap_err().contains("unterschiedlichen"));
  }
@@ -821,7 +886,7 @@ mod tests {
   let dir=Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("model-info-test-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir_all(&dir).unwrap();
   struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(dir.clone());
   let file=dir.join("model.gguf");fs::write(&file,b"GGUF").unwrap();assert!(check_manual_chat(&file).is_ok());
-  let info=ModelInfo{manifest:Manifest{repo:"a/b".into(),revision:"1".repeat(40),file:"model.gguf".into(),size:4,sha256:"0".repeat(64)},pipeline:Some("feature-extraction".into()),tags:Vec::new()};
+  let info=ModelInfo{local_alias:None,manifest:Manifest{repo:"a/b".into(),revision:"1".repeat(40),file:"model.gguf".into(),size:4,sha256:"0".repeat(64)},pipeline:Some("feature-extraction".into()),tags:Vec::new()};
   fs::write(info_path(&file).unwrap(),serde_json::to_vec(&info).unwrap()).unwrap();assert!(check_manual_chat(&file).unwrap_err().contains("feature-extraction"));
   fs::write(info_path(&file).unwrap(),b"invalid").unwrap();assert!(check_manual_chat(&file).is_err());
  }
