@@ -1,0 +1,2 @@
+- Der Modellkatalog erkennt passende externe Qwen4-n-Gram-Dateien anhand der GGUF-Köpfe derselben Hugging-Face-Revision. Er prüft die Tensorgröße und bei zweiteiligen Modellen zusätzlich die Kennung des zweiten Teils. Bestätigte Tabellen lassen sich unter „Dateien und Optionen“ auswählen.
+- Einzeln heruntergeladene ISTA-Hauptmodelle und n-Gram-Tabellen werden zu einem Profil zusammengeführt, sobald beide Dateien geprüft sind und zur selben Repository-Revision gehören. Vision bleibt optional.

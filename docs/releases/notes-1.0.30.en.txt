@@ -1,0 +1,2 @@
+- The model catalog identifies compatible external Qwen4 n-gram files using GGUF headers from the same Hugging Face revision. It checks the tensor dimensions and verifies the second shard for two-part models. You can select verified tables under Files and options.
+- Separately downloaded ISTA model and n-gram files create one profile once both files have been verified and belong to the same repository revision. Vision remains optional.
