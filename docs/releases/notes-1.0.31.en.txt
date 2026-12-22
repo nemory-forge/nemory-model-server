@@ -1,0 +1,3 @@
+- Loaded, compatible Qwen4 Strata profiles can use the existing NMS token preflight with the verified Strata Control 0.1.89 build. The check counts text chats, including tool replay and reasoning options, and returns the input tokens, active context, and remaining room for output.
+- NMS advertises exact token preflight only after verifying support for the loaded Strata profile. The check uses the existing NMS API and does not start generation.
+- Verified with Qwen4 Orca IQ3_XXS through the regular Nemory Code model picker. Preflight totals matched the input usage reported by Strata for tool replay with reasoning on and off.

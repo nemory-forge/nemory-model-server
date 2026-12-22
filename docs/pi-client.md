@@ -9,12 +9,16 @@
 3. Add the [example provider](#example-configuration) to `~/.pi/agent/models.json`. Merge it into the existing `providers` object if you already use Pi. Use the actual NMS URL and profile ID. Set `contextWindow` to the context available to this profile. If the runtime chooses a context at load time, check the active value in NMS or read `limits.activeContextTokens` from `GET /v1/models/{id}` when available. `maxTokens` caps Pi's output request separately and must fit within the remaining context and any server limit.
 4. In the PowerShell window where you will run Pi, [load the API key and certificate](#start-pi-from-powershell). Start `pi`, open `/model`, and choose the profile under `nms`. Use `pi --list-models nms` to check availability. If the model is missing, verify that Pi was started with the API key available. For a TLS error, check the PEM path and the hostname or IP address in the certificate.
 
+Pi uses the context limits you enter in its provider configuration. NMS also offers a [profile token preflight](PROFILE-CONTEXT-API.md#tokenprüfung-und-fähigkeitsangaben) for clients that call it before generation.
+
 ## Deutsch
 
 1. Starte Nemory Model Server. Kopiere unter **Meine Modelle** die genaue API-Modell-ID eines passenden llama.cpp- oder Strata-Profils.
 2. Kopiere unter **API & Zugang** die HTTPS-Basisadresse mit `/v1`, erstelle einen benannten API-Schlüssel für Pi und exportiere das öffentliche HTTPS-Zertifikat. Gleiche dessen SHA-256-Fingerabdruck mit dem in NMS angezeigten Wert ab. Der Host in der Adresse muss im Zertifikat stehen.
 3. Ergänze den [Beispielanbieter](#example-configuration) in `~/.pi/agent/models.json`. Wenn du Pi bereits nutzt, füge ihn zum vorhandenen Objekt `providers` hinzu. Trage die tatsächliche NMS-Adresse und Profil-ID ein. `contextWindow` entspricht dem verfügbaren Profilkontext. Wählt die Laufzeit den Kontext erst beim Laden, lies den aktiven Wert in NMS ab oder frage `limits.activeContextTokens` über `GET /v1/models/{id}` ab, sofern vorhanden. `maxTokens` begrenzt die von Pi angeforderte Ausgabe separat. Sie muss in den verbleibenden Kontext und in ein gegebenenfalls gesetztes Serverlimit passen.
 4. [Lade API-Schlüssel und Zertifikat](#start-pi-from-powershell) in das PowerShell-Fenster, in dem Pi laufen soll. Starte `pi`, öffne `/model` und wähle das Profil unter `nms`. Mit `pi --list-models nms` prüfst du, ob es verfügbar ist. Fehlt es, prüfe, ob der Schlüssel beim Pi-Start verfügbar war. Bei einem TLS-Fehler prüfe den PEM-Pfad und den Hostnamen oder die IP-Adresse im Zertifikat.
+
+Pi verwendet die Kontextgrenzen aus seiner Anbieterkonfiguration. Die [NMS-Tokenprüfung](PROFILE-CONTEXT-API.md#tokenprüfung-und-fähigkeitsangaben) steht Clients zur Verfügung, die sie vor der Generierung aufrufen.
 
 ## Example configuration
 

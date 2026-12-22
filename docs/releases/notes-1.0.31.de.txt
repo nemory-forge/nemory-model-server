@@ -1,0 +1,3 @@
+- Geladene, kompatible Qwen4-Strata-Profile können mit der geprüften Strata Control 0.1.89 den vorhandenen NMS-Token-Preflight nutzen. Er zählt Text-Chats einschließlich Werkzeug-Replay und Reasoning-Optionen und meldet Eingabetokens, aktiven Kontext und Restplatz für die Ausgabe.
+- NMS meldet die exakte Tokenprüfung erst nach erfolgreicher Prüfung für das geladene Strata-Profil. Der Preflight läuft über die bestehende NMS-API und startet keine Generierung.
+- Mit Qwen4 Orca IQ3_XXS über die reguläre Modellwahl von Nemory Code geprüft. Mit Reasoning an und aus stimmten die Preflight-Zahlen für das Werkzeug-Replay mit den von Strata gemeldeten Eingabetokens überein.

@@ -6,32 +6,43 @@ Der aktuelle Vertrag verwendet die versionierten Pfade aus der [API-Übersicht](
 
 `GET /v1/server` meldet den Endpunkt unter
 `capabilities.tokenPreflight: {"path":"/v1/profiles/{id}/token-preflight","requiresLoadedModel":true}`.
-Die exakte Prüfung gilt für llama.cpp und für geladene Qwen4-Profile mit der geprüften
-Strata Control 0.1.89. Bei Strata meldet `nmsOperations.exactTokenPreflight` die Unterstützung
-des geladenen Profils. Fehlt sie, antwortet der Endpunkt für geladene Strata-Profile mit HTTP 501
-und `strata_endpoint_unavailable`. Stratas Anthropic-Tokenzählung ist unter `POST /v1/messages/count_tokens` verfügbar.
-Sende per POST denselben Text-Chat-Body wie an `/v1/chat/completions`, mit der Profil-ID im URL-Pfad,
-`messages` und gegebenenfalls Werkzeugdefinitionen, Werkzeughistorie und Reasoning-Vorgaben.
-Es gelten die normalen Chat-Zugriffsrechte. Das Profil muss bereits geladen sein. Die Prüfung
-startet keine Inferenz und lässt den Besitzer des Prompt-Caches unverändert.
+Bei llama.cpp ist der Token-Preflight für geladene Profile verfügbar. Für Strata prüft der
+NMS-Gateway beim Laden eines kompatiblen Qwen4-Profils die freigegebene Strata-Control-Version
+0.1.89, die geprüfte Serverdatei und die Antwort des Tokenizers. Clients prüfen am geladenen
+Profil in `GET /v1/models` den Wert `nmsOperations.exactTokenPreflight: true`. Die Route existiert
+bereits in NMS 1.0.30 für llama.cpp. Strata benötigt einen neueren NMS-Build mit dieser Erweiterung.
+
+Sende an `POST /v1/profiles/{id}/token-preflight` denselben Text-Chat-Body wie an
+`POST /v1/chat/completions`. Setze die URL-kodierte Profil-ID in den Pfad und sende dieselben
+`messages`, `tools`, `tool_choice` und Reasoning-Vorgaben, soweit sie in der geplanten Anfrage
+vorkommen. Beim Werkzeug-Replay gehören der frühere Assistentenaufruf sowie das dazugehörige
+Werkzeugergebnis in `messages`. Die üblichen Chat-Zugriffsrechte gelten. Der Preflight löst weder
+einen Modellstart noch eine Generierung aus und verändert den Besitzer des Prompt-Caches nicht.
 
 Bei Strata verwendet NMS intern Stratas Chat-Tokenizer und dieselbe wiederhergestellte
 Reasoning-Historie wie Chat Completions. Die Prüfung verändert dabei die Reihenfolge der
 gespeicherten Reasoning-Einträge nicht. Sie bestätigt die Kontextgröße beim geladenen Modell.
-Der Text-Preflight erwartet einen vollständigen Chat einschließlich Werkzeug-Replay und antwortet
-bei MCP, Bildern oder dem Fortsetzen einer unfertigen Assistentenantwort mit HTTP 400.
+Der Text-Preflight erwartet einen vollständigen Chat. Bilder, serverseitiges Strata-MCP und das
+Fortsetzen einer unfertigen Assistentenantwort werden abgewiesen. Die Anthropic-Zählroute für
+Messages bleibt separat unter `POST /v1/messages/count_tokens` verfügbar.
 
 ```json
-{"model":"test-qwen-4b","inputTokens":334,"activeContextTokens":8192,"availableOutputTokens":7858}
+{"model":"example-qwen4-profile","inputTokens":334,"activeContextTokens":8192,"availableOutputTokens":7858}
 ```
 
 `availableOutputTokens` ist der verbleibende Platz im aktiven Kontextfenster. Ein separates
-Ausgabelimit des Profils oder der Anfrage gilt weiterhin. Der Preflight liefert weder
-Nachrichtentexte noch das gerenderte Prompt zurück. Ein ungeladenes oder schlafendes Profil
-liefert HTTP 409 `model_not_loaded`, eine ungültige Textanfrage HTTP 400 `token_preflight_invalid`
-und eine fehlgeschlagene Zählung oder Kontextabfrage HTTP 502 `token_preflight_failed`.
-Die Einzelrouten `/apply-template` und `/tokenize` laden im verwalteten Gateway ebenfalls kein
-Modell und ändern den Cache-Besitzer nicht.
+Ausgabelimit des Profils oder der Anfrage gilt weiterhin. Die Antwort enthält Zahlen und die
+Profil-ID. Nachrichtentexte, gerenderte Prompts und einzelne Token-IDs bleiben intern.
+
+| HTTP | Fehlercode | Bedeutung |
+| --- | --- | --- |
+| 400 | `token_preflight_invalid` | Die Text-Chat-Anfrage oder eine ihrer Optionen wird für diese Prüfung nicht unterstützt. |
+| 409 | `model_not_loaded` | Das Profil ist ungeladen oder schläft. |
+| 501 | `strata_endpoint_unavailable` | Das geladene Strata-Profil bietet keine geprüfte Chat-Tokenzählung. |
+| 502 | `token_preflight_failed` | Die Eingabetokenzahl oder der aktive Kontext konnte nicht verifiziert werden. |
+
+Die Einzelrouten `/apply-template` und `/tokenize` für llama.cpp laden im verwalteten Gateway
+ebenfalls kein Modell und ändern den Cache-Besitzer nicht. Der Strata-Tokenizer bleibt intern.
 
 Der Katalog veröffentlicht bestätigte Profilfähigkeiten aus `config/model-api-metadata.json`.
 `capabilities.reasoning` erscheint erst mit einem praktischen Nachweis. In diesem Fall ist

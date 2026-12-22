@@ -87,6 +87,8 @@ To check Strata's Qwen4 preflight, pass the trusted Strata Control 0.1.89 direct
 & (Join-Path $control 'python/python.exe') -s -B app/network/strata-token-preflight.test.py $control $tokenizer
 ```
 
+For live acceptance, use a separate NMS installation, a dedicated HTTPS certificate and API key, and a loaded Qwen4 profile that reports `nmsOperations.exactTokenPreflight: true`. Use a Nemory Code build with the Strata-enabled picker. In each reasoning mode, compare the preflight count with the input usage for both the initial chat request and the follow-up containing the tool call and result. Verify that unloading the model clears the advertised capability. See the [API contract](PROFILE-CONTEXT-API.md#tokenprüfung-und-fähigkeitsangaben) and [Strata compatibility notes](strata-integration.md#tokenprüfung-für-text-chats).
+
 ## Signed updates
 
 For an official build, set `NMS_UPDATE_PUBLIC_KEY` to the production **public** update key in the existing Tauri public-key format before running the Cargo commands. The official updater reads [the latest GitHub release manifest](https://github.com/nemory-forge/nemory-model-server/releases/latest/download/latest.json). Publication signs the executable and binds its version in the signed comment. The update feed, package filename, and signer must match the app's configuration. Keep private signing keys and passwords out of the source and build payload. Local test fixtures use a dedicated public verification key and signature.

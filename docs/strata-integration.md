@@ -38,11 +38,19 @@ Für Orca-RCO IQ3_XXS mit der veröffentlichten Q8_0-PLE-Tabelle nutzt NMS bei B
 
 Steht ein vollständig geprüftes Paket in **Downloads** auf **Einrichtung ausstehend**, wähle **Einrichtung erneut versuchen**. NMS prüft und verwendet die vorhandenen Dateien. Bei einem GGUF-Paket, das für Strata heruntergeladen wurde, steht auch **Mit llama.cpp einrichten** bereit. Das Profil lässt sich danach in **Meine Modelle** öffnen.
 
-## API und Pi
+## API und Clients
 
-Über die bestehende NMS-Adresse und den NMS-API-Schlüssel laufen Chat Completions, zustandslose Responses und Anthropic Messages einschließlich deren Tokenzählung. `GET /v1/models` führt die Operationen unter `nmsOperations` am Profil auf. Geladene Qwen4-Profile mit der geprüften Strata Control 0.1.89 können den [gemeinsamen NMS-Token-Preflight](PROFILE-CONTEXT-API.md#tokenprüfung-und-fähigkeitsangaben) für Text-Chats mit Werkzeug-Replay nutzen. Ein Modellwechsel mit `verifyReasoning` meldet für Strata den Prüfstatus `unsupported`. Embeddings und die NMS-Promptcache-Verwaltung sind für Strata-Profile als nicht verfügbar gekennzeichnet.
+Über die bestehende NMS-Adresse und den NMS-API-Schlüssel laufen Chat Completions, zustandslose Responses und Anthropic Messages einschließlich deren Tokenzählung. `GET /v1/models` führt die Operationen unter `nmsOperations` am Profil auf. Ein Modellwechsel mit `verifyReasoning` meldet für Strata den Prüfstatus `unsupported`. Embeddings und die NMS-Promptcache-Verwaltung sind für Strata-Profile als nicht verfügbar gekennzeichnet.
 
 In Pi wählst du die NMS-Profil-ID des vorbereiteten Strata-Modells. Verwende als Basisadresse die NMS-HTTPS-Adresse mit `/v1`. Das Kontextfenster, die RAM-Reserve und den Modus fürs Vorausraten stellst du in NMS am Profil ein. Die [Pi-Anleitung](pi-client.md#deutsch) zeigt, wie du den Profilkontext im Client einträgst.
+
+### Tokenprüfung für Text-Chats
+
+Die gemeinsame NMS-Route `POST /v1/profiles/{id}/token-preflight` zählt die Eingabetokens eines geplanten Text-Chats einschließlich Werkzeug-Replay und Reasoning-Optionen. Sie meldet das aktive Kontextfenster und den Restplatz für die Ausgabe. Die Prüfung startet keine Inferenz. [API-Vertrag](PROFILE-CONTEXT-API.md#tokenprüfung-und-fähigkeitsangaben)
+
+Lade ein kompatibles Qwen4-Profil mit der geprüften Strata Control 0.1.89. Die Funktion erfordert einen NMS-Build mit Strata-Preflight. `GET /v1/models` muss für genau dieses Profil `nmsOperations.exactTokenPreflight: true` zurückgeben. In Nemory Code ist zusätzlich ein Build mit Strata-Unterstützung in der Modellwahl erforderlich. Die Pi-Einrichtung verwendet weiterhin die reguläre Chat-Completions-Route und die zum Profil passenden Kontext- und Ausgabelimits. [Pi-Einrichtung](pi-client.md#deutsch)
+
+Im lokalen Windows-Test stimmte die NMS-Zählung für Qwen4 Orca IQ3_XXS mit den gemeldeten Eingabetokens der Generierung überein. Das Profil hatte 8.192 aktive Kontexttokens. Der reguläre Nemory-Code-Picker verwendete den Preflight für die erste Anfrage und das anschließende Werkzeug-Replay mit `reasoning_effort` auf `high` und auf `none`.
 
 ## Monitoring
 

@@ -56,6 +56,14 @@ Discover LAN endpoints via `_nemory-nms._tcp.local.`, then request `GET /v1/serv
 
 For each saved chat, generate a random UUID and send that same header value with every chat request. Generate a fresh value for a new chat. Keep sending the conversation history as usual. NMS can reuse a compatible saved prompt prefix when the model is loaded again.
 
+## Token preflight for clients
+
+Load the profile before calling `POST /v1/profiles/{id}/token-preflight`. Send the same text messages, tools, tool results, and reasoning options as in the planned Chat Completions request. NMS returns the input token count, the active context window, and the space left for output. The profile's separate output limit still applies.
+
+NMS 1.0.30 supports this check with llama.cpp. Strata support requires a newer NMS build and a compatible loaded Qwen4 profile with the verified Strata Control 0.1.89 build. Check for `nmsOperations.exactTokenPreflight: true` on the profile in `GET /v1/models`. Nemory Code also needs a build with Strata preflight support in its model picker. The regular picker was tested with Qwen4 Orca IQ3_XXS, including tool call replay with reasoning enabled and disabled.
+
+[Token preflight API](docs/PROFILE-CONTEXT-API.md#tokenprüfung-und-fähigkeitsangaben) · [Strata setup and compatibility](docs/strata-integration.md#tokenprüfung-für-text-chats)
+
 ## Model profile metadata
 
 `GET /v1/models` lists profile IDs and their load states. The catalog reads the effective profile preset, the bounded GGUF header, and any matching download manifest. `limits.contextTokens` is the configured context. `limits.maxOutputTokens` is a separate configured output limit. The saved source revision and GGUF quantization are optional.
@@ -93,7 +101,7 @@ Record only values you have verified. This example represents a profile that acc
 
 Use the profile ID in lowercase as the key. `reasoning_effort` takes the confirmed string options and their default. Use `reasoning: false` only when lack of support has been verified. Reverify a changed profile before issuing a new fingerprint.
 
-See the [profile and context API](docs/PROFILE-CONTEXT-API.md) for context limits, delegated profile editing, load overrides, memory preflight, and prompt cache controls.
+See the [profile and context API](docs/PROFILE-CONTEXT-API.md) for token preflight, context limits, delegated profile editing, load overrides, memory preflight, and prompt cache controls.
 
 ## Request diagnostics
 
@@ -115,7 +123,7 @@ The tested hardware combination is one NVIDIA card and an AMD integrated GPU. Te
 
 ## Releases
 
-Download installers and their matching release notes from [GitHub Releases](https://github.com/nemory-forge/nemory-model-server/releases). The repository keeps the [release notes](docs/releases/) in English and German.
+Download installers and their matching release notes from [GitHub Releases](https://github.com/nemory-forge/nemory-model-server/releases). The repository keeps the [release notes](docs/releases/) in English and German. See the 1.0.31 notes in [English](docs/releases/notes-1.0.31.en.txt) and [German](docs/releases/notes-1.0.31.de.txt).
 
 The app checks GitHub Releases for updates starting with version 1.0.21. Fresh installs and upgrades use the same Windows installer. To move from 1.0.20 or earlier, run the latest installer once over the existing installation. For an offline upgrade, keep the matching `.exe.sig` beside the installer. NMS uses that signature to verify the update package. Windows publisher trust is checked separately.
 

@@ -52,7 +52,7 @@ Pi verwendet `POST /v1/chat/completions` für llama.cpp und Strata. Der Wert von
 | `nmsReasoningSource` | `runtime_probe`, sobald ein gültiger praktischer Nachweis vorliegt. Der Nachweis kann Optionswerte, `{"mode":"fixed"}` oder `false` für bestätigte fehlende Unterstützung enthalten. |
 | `generationDefaults`, `contextOptions`, `contextProfiles` | Optionale Profilvorgaben, erlaubte Kontextgrößen und verwandte Profile derselben Datei |
 | `runtimeSettings` | Optional bei erkannter llama.cpp-Laufzeit. `supportedFields` nennt Optionen des Builds. `configured` nennt die Profilwerte, `loaded` erscheint bei geladenem Profil. `files` meldet die Zuordnung externer Gewichte und eines Entwurfsmodells als boolesche Werte. |
-| `nmsRuntime`, `nmsOperations` | Laufzeitkennung und gemeldete Operationen, soweit verfügbar. Strata-Profile bieten Chat Completions, zustandslose Responses und Anthropic Messages mit Tokenzählung. |
+| `nmsRuntime`, `nmsOperations` | Laufzeitkennung und gemeldete Operationen, soweit verfügbar. Strata-Profile bieten Chat Completions, zustandslose Responses und Anthropic Messages mit Tokenzählung. `nmsRuntime: "strata"` und `nmsOperations.exactTokenPreflight: true` kennzeichnen ein geladenes Strata-Profil mit geprüfter Chat-Tokenzählung. |
 | `architecture`, `context_length`, `created`, `owned_by`, `aliases`, `tags` | Kompatibilitätsangaben, soweit verfügbar. `context_length` kann die Modellangabe sein. Für den aktiven Kontext verwende `limits.activeContextTokens` oder den Token-Preflight. |
 
 Die Startargumente, das rohe Preset und lokale Datei- und Cache-Pfade des Workers bleiben intern. Die Windows-App liest interne Daten über ihren geschützten Loopback-Zugriff. Der öffentliche Katalogabruf liest Profile, ohne sie zu laden oder neu einzulesen.
@@ -77,7 +77,7 @@ Beim Laden kann der Gateway `model_extra_shard_required`, `model_auxiliary_file_
 | `POST /v1/profiles/{id}/load` | Regulär laden oder mit passender Freigabe temporäre Werte setzen |
 | `POST /v1/profiles/{id}/unload` | Profil entladen |
 | `GET /v1/profiles/{id}/load-status` | `state`, `gpuSlot` sowie optional `phase` und `reasoningVerification` |
-| `POST /v1/profiles/{id}/token-preflight` | Eingabetokens und aktiven Kontext einer Textanfrage am geladenen Modell ermitteln. Strata meldet die Unterstützung je Profil mit `nmsOperations.exactTokenPreflight`. |
+| `POST /v1/profiles/{id}/token-preflight` | Eingabetokens und aktiven Kontext einer Textanfrage am geladenen Modell ermitteln. Siehe [Tokenprüfung und Fähigkeitsangaben](PROFILE-CONTEXT-API.md#tokenprüfung-und-fähigkeitsangaben) für Anfrage, Strata-Voraussetzungen und Fehlercodes. |
 | `POST /v1/profiles/{id}/load-preflight` | RAM und VRAM für einen möglichen Modellstart prüfen |
 | `GET /v1/cache` | Gesamtbelegung des SSD-Caches |
 | `GET`, `DELETE /v1/profiles/{id}/cache` | Cache für ein Profil abfragen oder löschen, optional mit `scope=session` |
