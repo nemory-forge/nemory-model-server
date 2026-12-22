@@ -60,7 +60,7 @@ For each saved chat, generate a random UUID and send that same header value with
 
 Load the profile before calling `POST /v1/profiles/{id}/token-preflight`. Send the same text messages, tools, tool results, and reasoning options as in the planned Chat Completions request. NMS returns the input token count, the active context window, and the space left for output. The profile's separate output limit still applies.
 
-NMS 1.0.30 supports this check with llama.cpp. Strata support requires a newer NMS build and a compatible loaded Qwen4 profile with the verified Strata Control 0.1.89 build. Check for `nmsOperations.exactTokenPreflight: true` on the profile in `GET /v1/models`. Nemory Code also needs a build with Strata preflight support in its model picker. The regular picker was tested with Qwen4 Orca IQ3_XXS, including tool call replay with reasoning enabled and disabled.
+NMS 1.0.30 supports this check with llama.cpp. NMS 1.0.31 adds it for compatible loaded Qwen4 profiles with the verified Strata Control 0.1.89 build. Check for `nmsOperations.exactTokenPreflight: true` on the profile in `GET /v1/models`. Nemory Code also needs a build with Strata preflight support in its model picker. The regular picker was tested with Qwen4 Orca IQ3_XXS, including tool call replay with reasoning enabled and disabled.
 
 [Token preflight API](docs/PROFILE-CONTEXT-API.md#tokenprüfung-und-fähigkeitsangaben) · [Strata setup and compatibility](docs/strata-integration.md#tokenprüfung-für-text-chats)
 
