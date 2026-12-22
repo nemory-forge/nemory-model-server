@@ -40,7 +40,7 @@ Steht ein vollständig geprüftes Paket in **Downloads** auf **Einrichtung ausst
 
 ## API und Pi
 
-Über die bestehende NMS-Adresse und den NMS-API-Schlüssel laufen Chat Completions, zustandslose Responses und Anthropic Messages einschließlich deren Tokenzählung. `GET /v1/models` führt die Operationen unter `nmsOperations` am Profil auf. Ein Modellwechsel mit `verifyReasoning` kann ein Strata-Profil laden und meldet dafür den Prüfstatus `unsupported`. Die exakte Chat-Token-Vorabprüfung, Embeddings und die NMS-Promptcache-Verwaltung sind für Strata-Profile als nicht verfügbar gekennzeichnet. Die Hardware- und Modellabnahme ist separat erforderlich.
+Über die bestehende NMS-Adresse und den NMS-API-Schlüssel laufen Chat Completions, zustandslose Responses und Anthropic Messages einschließlich deren Tokenzählung. `GET /v1/models` führt die Operationen unter `nmsOperations` am Profil auf. Geladene Qwen4-Profile mit der geprüften Strata Control 0.1.89 können den [gemeinsamen NMS-Token-Preflight](PROFILE-CONTEXT-API.md#tokenprüfung-und-fähigkeitsangaben) für Text-Chats mit Werkzeug-Replay nutzen. Ein Modellwechsel mit `verifyReasoning` meldet für Strata den Prüfstatus `unsupported`. Embeddings und die NMS-Promptcache-Verwaltung sind für Strata-Profile als nicht verfügbar gekennzeichnet.
 
 In Pi wählst du die NMS-Profil-ID des vorbereiteten Strata-Modells. Verwende als Basisadresse die NMS-HTTPS-Adresse mit `/v1`. Das Kontextfenster, die RAM-Reserve und den Modus fürs Vorausraten stellst du in NMS am Profil ein. Die [Pi-Anleitung](pi-client.md#deutsch) zeigt, wie du den Profilkontext im Client einträgst.
 

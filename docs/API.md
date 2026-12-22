@@ -77,7 +77,7 @@ Beim Laden kann der Gateway `model_extra_shard_required`, `model_auxiliary_file_
 | `POST /v1/profiles/{id}/load` | Regulär laden oder mit passender Freigabe temporäre Werte setzen |
 | `POST /v1/profiles/{id}/unload` | Profil entladen |
 | `GET /v1/profiles/{id}/load-status` | `state`, `gpuSlot` sowie optional `phase` und `reasoningVerification` |
-| `POST /v1/profiles/{id}/token-preflight` | Eingabetokens und aktiven Kontext einer Anfrage am bereits geladenen llama.cpp-Modell ermitteln |
+| `POST /v1/profiles/{id}/token-preflight` | Eingabetokens und aktiven Kontext einer Textanfrage am geladenen Modell ermitteln. Strata meldet die Unterstützung je Profil mit `nmsOperations.exactTokenPreflight`. |
 | `POST /v1/profiles/{id}/load-preflight` | RAM und VRAM für einen möglichen Modellstart prüfen |
 | `GET /v1/cache` | Gesamtbelegung des SSD-Caches |
 | `GET`, `DELETE /v1/profiles/{id}/cache` | Cache für ein Profil abfragen oder löschen, optional mit `scope=session` |

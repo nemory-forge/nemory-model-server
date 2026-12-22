@@ -6,13 +6,20 @@ Der aktuelle Vertrag verwendet die versionierten Pfade aus der [API-Übersicht](
 
 `GET /v1/server` meldet den Endpunkt unter
 `capabilities.tokenPreflight: {"path":"/v1/profiles/{id}/token-preflight","requiresLoadedModel":true}`.
-Die exakte Prüfung gilt für llama.cpp. Bei einem geladenen Strata-Profil antwortet sie mit HTTP 501
-und `strata_endpoint_unavailable`. Stratas Anthropic-Tokenzählung ist unter
-`POST /v1/messages/count_tokens` verfügbar.
+Die exakte Prüfung gilt für llama.cpp und für geladene Qwen4-Profile mit der geprüften
+Strata Control 0.1.89. Bei Strata meldet `nmsOperations.exactTokenPreflight` die Unterstützung
+des geladenen Profils. Fehlt sie, antwortet der Endpunkt für geladene Strata-Profile mit HTTP 501
+und `strata_endpoint_unavailable`. Stratas Anthropic-Tokenzählung ist unter `POST /v1/messages/count_tokens` verfügbar.
 Sende per POST denselben Text-Chat-Body wie an `/v1/chat/completions`, mit der Profil-ID im URL-Pfad,
 `messages` und gegebenenfalls Werkzeugdefinitionen, Werkzeughistorie und Reasoning-Vorgaben.
 Es gelten die normalen Chat-Zugriffsrechte. Das Profil muss bereits geladen sein. Die Prüfung
 startet keine Inferenz und lässt den Besitzer des Prompt-Caches unverändert.
+
+Bei Strata verwendet NMS intern Stratas Chat-Tokenizer und dieselbe wiederhergestellte
+Reasoning-Historie wie Chat Completions. Die Prüfung verändert dabei die Reihenfolge der
+gespeicherten Reasoning-Einträge nicht. Sie bestätigt die Kontextgröße beim geladenen Modell.
+Der Text-Preflight erwartet einen vollständigen Chat einschließlich Werkzeug-Replay und antwortet
+bei MCP, Bildern oder dem Fortsetzen einer unfertigen Assistentenantwort mit HTTP 400.
 
 ```json
 {"model":"test-qwen-4b","inputTokens":334,"activeContextTokens":8192,"availableOutputTokens":7858}

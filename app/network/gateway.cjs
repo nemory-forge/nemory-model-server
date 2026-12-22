@@ -1100,7 +1100,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     if (snapshot) await observeLoadedMemory(worker, snapshot.data);
   }
 
-  async function tokenPreflight(worker, id, payload, trace) {
+  async function tokenPreflight(worker, id, payload, trace, instance) {
     if (!Array.isArray(payload?.messages) || !payload.messages.length || payload.messages.some(message =>
       !message || typeof message.role !== 'string' ||
       (message.content != null && typeof message.content !== 'string' &&
@@ -1109,21 +1109,37 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     }
     const query = '?model=' + encodeURIComponent(id) + '&autoload=false';
     const request = {...payload,model:id};
+    if (instance && (payload.strata_mcp === true || payload.continue_final_message ||
+        (Object.hasOwn(payload,'add_generation_prompt') && payload.add_generation_prompt !== true))) {
+      throw new RoutedRequestError(400,'token_preflight_invalid','Die Strata-Tokenprüfung erwartet einen vollständigen Text-Chat ohne MCP oder Fortsetzung.');
+    }
     let inputTokens, activeContextTokens;
     try {
-      try {
-        const counted = await fetchJson(worker.port,chatCountPath + query,headers(),request,15000);
-        inputTokens = counted.input_tokens;
-      } catch (error) {
-        if (error.message !== 'HTTP 404' && error.message !== 'HTTP 501') throw error;
-        const rendered = await fetchJson(worker.port,'/apply-template' + query,headers(),request,15000);
-        if (typeof rendered.prompt !== 'string') throw Error('Unsupported prompt format');
-        const counted = await fetchJson(worker.port,'/tokenize' + query,headers(),
-          {model:id,content:rendered.prompt,parse_special:true,add_special:true},15000);
-        if (Array.isArray(counted.tokens)) inputTokens = counted.tokens.length;
+      if (instance) {
+        const auth = {authorization:'Bearer ' + instance.key};
+        const count = await fetchJson(instance.port,'/tokenize',auth,request,15000);
+        const slots = await fetchJson(instance.port,'/slots' + query,auth);
+        if (!Array.isArray(count.tokens) || count.tokens.length !== count.count ||
+            !Array.isArray(slots) || !slots.length || slots.some(slot => slot?.n_ctx !== count.max_model_len)) {
+          throw Error('Unverified Strata token count or active context');
+        }
+        inputTokens = count.count;
+        activeContextTokens = count.max_model_len;
+      } else {
+        try {
+          const counted = await fetchJson(worker.port,chatCountPath + query,headers(),request,15000);
+          inputTokens = counted.input_tokens;
+        } catch (error) {
+          if (error.message !== 'HTTP 404' && error.message !== 'HTTP 501') throw error;
+          const rendered = await fetchJson(worker.port,'/apply-template' + query,headers(),request,15000);
+          if (typeof rendered.prompt !== 'string') throw Error('Unsupported prompt format');
+          const counted = await fetchJson(worker.port,'/tokenize' + query,headers(),
+            {model:id,content:rendered.prompt,parse_special:true,add_special:true},15000);
+          if (Array.isArray(counted.tokens)) inputTokens = counted.tokens.length;
+        }
+        const props = await fetchJson(worker.port,'/props' + query,headers());
+        activeContextTokens = props?.default_generation_settings?.n_ctx;
       }
-      const props = await fetchJson(worker.port,'/props' + query,headers());
-      activeContextTokens = props?.default_generation_settings?.n_ctx;
       if (!Number.isSafeInteger(inputTokens) || inputTokens < 0 ||
           !Number.isSafeInteger(activeContextTokens) || activeContextTokens < 1) throw Error('Invalid token count');
     } catch (error) {
@@ -2069,7 +2085,9 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
         const runtimeSettings = runtimeProfiles?.get(model.id.toLowerCase());
         if (model.nmsRuntime === "strata") {
           metadata.nmsRuntime = "strata";
-          metadata.nmsOperations=strataOperations;
+          const exactTokenPreflight = model.status?.value === 'loaded' &&
+            strata.lookup(worker,model.id)?.exactTokenPreflight === true;
+          metadata.nmsOperations=exactTokenPreflight ? {...strataOperations,exactTokenPreflight} : strataOperations;
           // llama.cpp probes and cache records do not describe the Strata engine.
           for (const key of ['capabilities','generationDefaults','nmsReasoningSource','contextOptions','limits']) delete metadata[key];
           const context = strata.settingsFor(worker,model.id)?.settings?.context;
@@ -2329,13 +2347,16 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
             throw new RoutedRequestError(409,'model_not_loaded','Für die Tokenprüfung muss das Modell bereits geladen sein.');
           }
           if (res.destroyed) return;
-          if (strata?.settingsFor(worker,id) && url.pathname !== '/v1/messages/count_tokens') {
+          const isStrata = strata?.settingsFor(worker,id);
+          const instance = isStrata && strata.lookup(worker,id);
+          if (isStrata && url.pathname !== '/v1/messages/count_tokens' &&
+              (url.pathname !== tokenPreflightPath || instance?.exactTokenPreflight !== true)) {
             throw new RoutedRequestError(501,'strata_endpoint_unavailable','Diese API-Funktion ist für Strata in NMS noch nicht verfügbar.');
           }
           trace.model = id;
           if (url.pathname === tokenPreflightPath) {
             const effective=applyReasoningDefault(worker,id,payload);
-            return sendJson(res,200,await tokenPreflight(worker,id,effective,trace));
+            return sendJson(res,200,await tokenPreflight(worker,id,effective,trace,instance));
           }
           url.searchParams.set('model',id);
           url.searchParams.set('autoload','false');

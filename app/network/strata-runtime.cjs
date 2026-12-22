@@ -22,6 +22,8 @@ const reservedOptions = new Set(['host','port','gpu','gpus','gpu-roles','paralle
 const reservedEnv = /^STRATA_(?:API_|TELEMETRY_|ALLOWED_|TRUSTED_|CORS_|MCP|HOME$|PROFILE_DIR$|INSTALL_DIR$|RUNTIME_DIR$|STATE_DIR$|SETTINGS_FILE$|DOCUMENTS_DIR$|COMPONENTS_DIR$|UPDATE_FEED$)/;
 const fileOptions = new Set(['native','native-dense-gguf','pack','model','gguf','engram','ple-gguf','expert-profile','mtp','loop-adapter','mtp-draft-vocab','draft-model','tokenizer']);
 const dflashRequired = 'DFlash2 benötigt eine passende Strata-Engine und ein vollständiges Draft-Paket im Modellordner.';
+// The launcher adapts internal methods of this qualified Strata Control build.
+const qualifiedTokenizeServer = '982fce94f7ad1fef74da53541b83b0e5ffea039f73ddf2d25cf05f3373539535';
 
 function inside(folder, file) {
   const relative = path.relative(folder, file);
@@ -278,7 +280,7 @@ function runtimePaths(directory) {
   if (!/^version-[0-9]+-[a-f0-9]{16}$/.test(record.generation)) throw Error('Ungültiger Strata-Installationsstand.');
   const root = path.join(directory,'managed',record.generation);
   const components = path.join(root,'components');
-  return {control:path.join(root,'control'),components,component:{'strata-engine':path.join(components,'engine','managed',record.engineEntry),
+  return {control:path.join(root,'control'),controlVersion:record.controlVersion,components,component:{'strata-engine':path.join(components,'engine','managed',record.engineEntry),
     'strata-q4-lite':path.join(components,'shapes','q4_lite','engine','managed',record.qwen4Entry)}};
 }
 
@@ -419,7 +421,7 @@ function createStrataRuntime(root, {request, ownsListener}) {
     if (worker.mode !== 'single' || worker.devices?.length !== 1 || worker.backend !== 'cuda' || worker.device !== 'CUDA0') {
       throw Error('Strata benötigt in dieser Version den Einzel-GPU-Modus mit NVIDIA CUDA.');
     }
-    const {control,components,component} = runtimePaths(directory);
+    const {control,controlVersion,components,component} = runtimePaths(directory);
     const python = localFile(control, path.join(control, 'python', 'python.exe'));
     const server = localFile(control, path.join(control, 'serve', 'server.py'));
     const sourceFile = localFile(path.join(directory, 'profiles'), config.settings.runConfig);
@@ -459,7 +461,9 @@ function createStrataRuntime(root, {request, ownsListener}) {
     if (config.settings.server?.automatic_context && !qwen4) {
       throw Error('Die automatische Kontextwahl ist für dieses Strata-Profil nicht verfügbar.');
     }
-    return {control, components, python, server, run, draftPacks, resourceProfile, nativeQwen4, sourceFile, settings:config.settings};
+    const preflight = run.arch === 'qwen4exp_q4_lite' && controlVersion === '0.1.89' &&
+      createHash('sha256').update(fs.readFileSync(server)).digest('hex') === qualifiedTokenizeServer;
+    return {control, components, python, server, run, draftPacks, resourceProfile, nativeQwen4, sourceFile, settings:config.settings, preflight};
   }
   async function load(worker, id, launch, canceled) {
     if (active) throw Error('Ein NMS-Strata-Prozess läuft bereits.');
@@ -530,7 +534,8 @@ function createStrataRuntime(root, {request, ownsListener}) {
       STRATA_COMPONENTS_DIR:components, STRATA_DOCUMENTS_DIR:state});
     // Let Control bind its HTTP listener before loading either set of weights.
     // The explicit load below gives the model and Vision their own startup window.
-    const child = spawn(python, ['-s', server,'--engine','strata','--config',file,'--host','127.0.0.1',
+    const entry = launch.preflight ? ['-B',path.join(root,'strata-token-preflight.py'),server] : [server];
+    const child = spawn(python, ['-s',...entry,'--engine','strata','--config',file,'--host','127.0.0.1',
       '--port',String(port),'--offline','--strict-model','--lazy'], {cwd:control,env,windowsHide:true,stdio:'ignore'});
     const instance = {file, child, port, key, worker, id, state:'loading'};
     active = instance;
@@ -554,6 +559,13 @@ function createStrataRuntime(root, {request, ownsListener}) {
       const alreadyLoaded = response.data?.some(row => row.id === id && row.status?.value === 'loaded');
       const result = alreadyLoaded ? {loaded:true} : await request(port, '/v1/load', upstream, {model:id}, 300000);
       if (result.loaded !== true || failed || active !== instance || canceled()) throw Error('Strata konnte das Modell nicht laden.');
+      if (launch.preflight) {
+        const probe = await request(port, '/tokenize', upstream,
+          {model:id,messages:[{role:'user',content:'Token preflight'}]},4000).catch(() => null);
+        instance.exactTokenPreflight = Number.isSafeInteger(probe?.count) && probe.count > 0 &&
+          Array.isArray(probe.tokens) && probe.tokens.length === probe.count &&
+          Number.isSafeInteger(probe.max_model_len) && probe.max_model_len > 0;
+      }
       if (launch.draftPacks) {
         const metrics = await request(port, '/metrics', upstream);
         if (metrics.engine?.drafting !== 'dflash2') throw Error('Strata hat DFlash2 für dieses Modell nicht aktiviert.');

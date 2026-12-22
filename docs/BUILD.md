@@ -81,6 +81,12 @@ The resulting executable is `build/package/Nemory-Model-Server-Setup.exe`. Insta
 
 Tests that use a real server, models, or Windows installer fixtures are marked ignored. Set `NMS_TEST_SERVER_ROOT`, `NMS_TEST_MODEL_ROOT`, `NMS_TEST_LAN_ADDRESS`, or `NMS_TEST_TOOLS_ROOT` as required by the test. Use an isolated server for tests that change its configuration or load a model. Set `NMS_LEGACY_GATE_TEST_SECURITY` to a test certificate directory to enable the HTTPS gateway fixtures.
 
+To check Strata's Qwen4 preflight, pass the trusted Strata Control 0.1.89 directory and the Qwen4 profile's exported tokenizer directory. The test uses Strata's mock engine on an isolated loopback port and compares its Chat Completions usage with the tokenizer response. It exercises omitted reasoning and both automatic and forced tool selection with reasoning enabled and disabled.
+
+```powershell
+& (Join-Path $control 'python/python.exe') -s -B app/network/strata-token-preflight.test.py $control $tokenizer
+```
+
 ## Signed updates
 
 For an official build, set `NMS_UPDATE_PUBLIC_KEY` to the production **public** update key in the existing Tauri public-key format before running the Cargo commands. The official updater reads [the latest GitHub release manifest](https://github.com/nemory-forge/nemory-model-server/releases/latest/download/latest.json). Publication signs the executable and binds its version in the signed comment. The update feed, package filename, and signer must match the app's configuration. Keep private signing keys and passwords out of the source and build payload. Local test fixtures use a dedicated public verification key and signature.

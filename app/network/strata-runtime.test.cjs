@@ -149,9 +149,10 @@ test('gateway switches between simulated runtimes and keeps the Strata credentia
     if (req.url === '/tokenize') llama = 'loaded';
     return json(res,{success:true});
   }));
-  let seen, finishSlow;
+  let seen, finishSlow, context = 262144;
+  const counts = [];
   const port = await listen(http.createServer(async (req,res) => {
-    if (req.url.startsWith('/slots')) return json(res,[{id:0,is_processing:false}]);
+    if (req.url.startsWith('/slots')) return json(res,[{id:0,is_processing:false,n_ctx:context}]);
     if (req.url === '/metrics') {
       assert.equal(req.headers.authorization,'Bearer internal-key');
       return json(res,{
@@ -165,6 +166,11 @@ test('gateway switches between simulated runtimes and keeps the Strata credentia
     const payload = JSON.parse(body);
     const route = new URL(req.url,'http://localhost').pathname;
     seen = {key:req.headers.authorization,model:payload.model};
+    if (route === '/tokenize') {
+      counts.push({key:req.headers.authorization,payload});
+      const count = payload.reasoning_effort === 'none' ? 200 : 235;
+      return json(res,{count,tokens:Array(count).fill(42),max_model_len:262144});
+    }
     if (route === '/v1/messages/count_tokens') return json(res,{input_tokens:7});
     if (route === '/v1/responses') {
       return res.writeHead(200,{'content-type':'text/event-stream'}).end(
@@ -255,10 +261,47 @@ test('gateway switches between simulated runtimes and keeps the Strata credentia
   const unsupported = await post('/v1/profiles/study/token-preflight',{messages:[{role:'user',content:'test'}]});
   assert.equal(unsupported.status,501);
   assert.equal(llamaCalls.includes('/tokenize'),false);
+
+  instance.exactTokenPreflight = true;
+  const preflight = '/v1/profiles/study/token-preflight';
+  const model = await (await get('/v1/models/study')).json();
+  assert.equal(model.nmsOperations.exactTokenPreflight,true);
+  const replay = {
+    model:'study',
+    messages:[
+      {role:'user',content:'Read the fixture.'},
+      {role:'assistant',content:null,tool_calls:[{id:'call_1',type:'function',function:{name:'read_fixture',arguments:'{}'}}]},
+      {role:'tool',tool_call_id:'call_1',content:'42'},
+    ],
+    tools:[{type:'function',function:{name:'read_fixture',parameters:{type:'object',properties:{}}}}],
+  };
+  for (const [reasoning_effort,inputTokens] of [['none',200],['high',235]]) {
+    const body = {...replay,reasoning_effort};
+    const reply = await post(preflight,body);
+    assert.equal(reply.status,200);
+    assert.deepEqual(await reply.json(),{model:'study',inputTokens,activeContextTokens:262144,availableOutputTokens:262144-inputTokens});
+    assert.deepEqual(counts.at(-1),{key:'Bearer internal-key',payload:body});
+  }
+  const wrongKey = await fetch('http://127.0.0.1:'+gateway+preflight,{
+    method:'POST',headers:{...auth,authorization:'Bearer wrong'},body:JSON.stringify(replay),
+  });
+  assert.equal(wrongKey.status,401);
+  assert.equal((await post('/tokenize',replay)).status,501);
+  assert.ok((await post('/v1/tokenize',replay)).status >= 400);
+  assert.equal((await post(preflight,{...replay,add_generation_prompt:false})).status,400);
+  assert.equal(counts.length,2);
+  context = 131072;
+  const staleContext = await post(preflight,replay);
+  assert.equal(staleContext.status,502);
+  assert.equal((await staleContext.json()).error.code,'token_preflight_failed');
   const regular = await post('/v1/profiles/regular/load',{});
   assert.equal(regular.status,200,await regular.text());
   assert.equal(llama,'loaded');
   assert.equal(active,false);
+  const unloaded = await post(preflight,replay);
+  assert.equal(unloaded.status,409);
+  assert.equal((await unloaded.json()).error.code,'model_not_loaded');
+  assert.equal((await (await get('/v1/models/study')).json()).nmsOperations.exactTokenPreflight,false);
   assert.ok(llamaCalls.includes('/models/unload'));
   assert.ok(llamaCalls.includes('/tokenize'));
 });

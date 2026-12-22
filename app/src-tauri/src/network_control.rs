@@ -81,6 +81,7 @@ pub(crate) fn install(root:&str)->Result<(),String>{
  fs::write(p.join("network-gateway.cjs"),gateway_script()).map_err(|e|e.to_string())?;
  fs::write(p.join("gpu-runtime.cjs"),include_str!("../../network/gpu-runtime.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("strata-runtime.cjs"),include_str!("../../network/strata-runtime.cjs")).map_err(|e|e.to_string())?;
+ fs::write(p.join("strata-token-preflight.py"),include_str!("../../network/strata-token-preflight.py")).map_err(|e|e.to_string())?;
  fs::write(p.join("strata-qwen4-memory.py"),include_str!("../../network/strata-qwen4-memory.py")).map_err(|e|e.to_string())?;
  fs::write(p.join("log-retention.cjs"),include_str!("../../network/log-retention.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("prompt-cache.cjs"),include_str!("../../network/prompt-cache.cjs")).map_err(|e|e.to_string())?;
@@ -128,6 +129,7 @@ pub(crate) fn sync_discovery(root:&str,replace_helper:bool)->Result<(),String>{
   ("network-gateway.cjs",gateway.as_bytes()),
   ("gpu-runtime.cjs",include_bytes!("../../network/gpu-runtime.cjs").as_slice()),
   ("strata-runtime.cjs",include_bytes!("../../network/strata-runtime.cjs").as_slice()),
+  ("strata-token-preflight.py",include_bytes!("../../network/strata-token-preflight.py").as_slice()),
   ("strata-qwen4-memory.py",include_bytes!("../../network/strata-qwen4-memory.py").as_slice()),
   ("log-retention.cjs",include_bytes!("../../network/log-retention.cjs").as_slice()),
   ("prompt-cache.cjs",include_bytes!("../../network/prompt-cache.cjs").as_slice()),
