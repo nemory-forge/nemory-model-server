@@ -1,0 +1,3 @@
+- Exakter Token-Preflight für geprüfte Qwen4-Profile unter Strata Control 0.1.97. Die Zählung berücksichtigt die wiederhergestellte Reasoning-Historie beim erneuten Senden von Werkzeugaufrufen und Ergebnissen.
+- NMS prüft und meldet `medium` für Qwen4 unter Strata 0.1.97. Bei Chat Completions und Responses verwendet Qwen4 dafür dieselbe Einstellung wie bei `high`.
+- Die lokale API-Diagnose verarbeitet Dateien mit mehreren Schlüsseln und gibt ausschließlich den Status aus, auch bei Fehlern.

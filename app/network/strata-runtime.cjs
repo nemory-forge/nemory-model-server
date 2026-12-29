@@ -23,7 +23,10 @@ const reservedEnv = /^STRATA_(?:API_|TELEMETRY_|ALLOWED_|TRUSTED_|CORS_|MCP|HOME
 const fileOptions = new Set(['native','native-dense-gguf','pack','model','gguf','engram','ple-gguf','expert-profile','mtp','loop-adapter','mtp-draft-vocab','draft-model','tokenizer']);
 const dflashRequired = 'DFlash2 benötigt eine passende Strata-Engine und ein vollständiges Draft-Paket im Modellordner.';
 // The launcher adapts internal methods of this qualified Strata Control build.
-const qualifiedTokenizeServer = '982fce94f7ad1fef74da53541b83b0e5ffea039f73ddf2d25cf05f3373539535';
+const qualifiedTokenizeServers = new Map([
+  ['0.1.89','982fce94f7ad1fef74da53541b83b0e5ffea039f73ddf2d25cf05f3373539535'],
+  ['0.1.97','305586af81b647a666d23f3638978d5dcdf7e45c798b99361eaf78698e2e5a14'],
+]);
 
 function inside(folder, file) {
   const relative = path.relative(folder, file);
@@ -320,7 +323,7 @@ function createReasoningStore(directory) {
         return [resolved,size,mtimeMs,ctimeMs];
       });
       return createHash('sha256').update(JSON.stringify([
-        1,worker.device,worker.backend,controlVersion,config.settings,source,stamps,
+        controlVersion==='0.1.97' ? 2 : 1,worker.device,worker.backend,controlVersion,config.settings,source,stamps,
       ])).digest('hex');
     } catch { return undefined; }
   }
@@ -328,7 +331,7 @@ function createReasoningStore(directory) {
     if (!fingerprint) return;
     try {
       const proof = readSmallJson(proofPath(id));
-      const options = ['none','low','high','xhigh'].filter(value=>proof.options?.includes(value));
+      const options = ['none','low','medium','high','xhigh'].filter(value=>proof.options?.includes(value));
       if (proof.fingerprint === fingerprint && Array.isArray(proof.options) &&
           options.length === proof.options.length && options.includes('none') && options.length > 1) {
         return {parameter:'reasoning_effort',options};
@@ -537,9 +540,11 @@ function createStrataRuntime(root, {request, ownsListener}) {
     if (config.settings.server?.automatic_context && !qwen4) {
       throw Error('Die automatische Kontextwahl ist für dieses Strata-Profil nicht verfügbar.');
     }
-    const preflight = run.arch === 'qwen4exp_q4_lite' && controlVersion === '0.1.89' &&
-      createHash('sha256').update(fs.readFileSync(server)).digest('hex') === qualifiedTokenizeServer;
-    return {control, components, python, server, run, draftPacks, resourceProfile, nativeQwen4, sourceFile, settings:config.settings, preflight};
+    const tokenizeHash = qualifiedTokenizeServers.get(controlVersion);
+    const preflight = run.arch === 'qwen4exp_q4_lite' && !!tokenizeHash &&
+      createHash('sha256').update(fs.readFileSync(server)).digest('hex') === tokenizeHash;
+    return {control, components, python, server, run, draftPacks, resourceProfile, nativeQwen4, sourceFile,
+      settings:config.settings, preflight, scopedReasoning:preflight && controlVersion==='0.1.97'};
   }
   async function load(worker, id, launch, canceled) {
     if (active) throw Error('Ein NMS-Strata-Prozess läuft bereits.');
@@ -610,10 +615,12 @@ function createStrataRuntime(root, {request, ownsListener}) {
       STRATA_COMPONENTS_DIR:components, STRATA_DOCUMENTS_DIR:state});
     // Let Control bind its HTTP listener before loading either set of weights.
     // The explicit load below gives the model and Vision their own startup window.
-    const entry = launch.preflight ? ['-B',path.join(root,'strata-token-preflight.py'),server] : [server];
+    const entry = launch.preflight
+      ? ['-B',path.join(root,'strata-token-preflight.py'),...(launch.scopedReasoning ? ['--scoped-reasoning'] : []),server]
+      : [server];
     const child = spawn(python, ['-s',...entry,'--engine','strata','--config',file,'--host','127.0.0.1',
       '--port',String(port),'--offline','--strict-model','--lazy'], {cwd:control,env,windowsHide:true,stdio:'ignore'});
-    const instance = {file, child, port, key, worker, id, state:'loading', qualifiedQwen4:launch.preflight,
+    const instance = {file, child, port, key, worker, id, state:'loading', qualifiedQwen4:launch.preflight, scopedReasoning:launch.scopedReasoning,
       reasoningIdentity:reasoningIdentity(worker,id)};
     active = instance;
     let failed = false;
@@ -659,7 +666,8 @@ function createStrataRuntime(root, {request, ownsListener}) {
     if (reasoningFor(worker,id)) return true;
     const options = [];
     const auth = {authorization:'Bearer ' + instance.key};
-    const candidates = instance.qualifiedQwen4 ? ['none','low','high','xhigh'] : ['none','high'];
+    const candidates = instance.scopedReasoning ? ['none','low','medium','high','xhigh']
+      : instance.qualifiedQwen4 ? ['none','low','high','xhigh'] : ['none','high'];
     for (const effort of candidates) {
       if (canceled() || lookup(worker, id) !== instance) return false;
       try {

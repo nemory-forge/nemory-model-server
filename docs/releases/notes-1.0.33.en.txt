@@ -1,0 +1,3 @@
+- Enable exact token preflight for qualified Qwen4 profiles on Strata Control 0.1.97. Counts include restored reasoning history when replaying tool calls and results.
+- Verify and advertise `medium` for Qwen4 on Strata 0.1.97. Chat Completions and Responses use the same Qwen4 setting as `high`.
+- The local API diagnostic handles files with multiple keys and reports only a status, including when a request fails.

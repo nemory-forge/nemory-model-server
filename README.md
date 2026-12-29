@@ -60,7 +60,7 @@ For each saved chat, generate a random UUID and send that same header value with
 
 Load the profile before calling `POST /v1/profiles/{id}/token-preflight`. Send the same text messages, tools, tool results, and reasoning options as in the planned Chat Completions request. NMS returns the input token count, the active context window, and the space left for output. The profile's separate output limit still applies.
 
-NMS 1.0.30 supports this check with llama.cpp. NMS 1.0.31 adds it for compatible loaded Qwen4 profiles with the verified Strata Control 0.1.89 build. Check for `nmsOperations.exactTokenPreflight: true` on the profile in `GET /v1/models`. Nemory Code also needs a build with Strata preflight support in its model picker. The regular picker was tested with Qwen4 Orca IQ3_XXS, including tool call replay with reasoning enabled and disabled.
+NMS supports this check with llama.cpp and compatible loaded Qwen4 profiles on verified Strata Control builds. NMS 1.0.33 adds Strata Control 0.1.97 alongside 0.1.89. Check for `nmsOperations.exactTokenPreflight: true` on the profile in `GET /v1/models`. Nemory Code also needs a build with Strata preflight support in its model picker.
 
 [Token preflight API](docs/PROFILE-CONTEXT-API.md#tokenprüfung-und-fähigkeitsangaben) · [Strata setup and compatibility](docs/strata-integration.md#tokenprüfung-für-text-chats)
 
@@ -123,7 +123,7 @@ The tested hardware combination is one NVIDIA card and an AMD integrated GPU. Te
 
 ## Releases
 
-Download installers and their matching release notes from [GitHub Releases](https://github.com/nemory-forge/nemory-model-server/releases). The repository keeps the [release notes](docs/releases/) in English and German. See the 1.0.32 notes in [English](docs/releases/notes-1.0.32.en.txt) and [German](docs/releases/notes-1.0.32.de.txt).
+Download installers and their matching release notes from [GitHub Releases](https://github.com/nemory-forge/nemory-model-server/releases). The repository keeps the [release notes](docs/releases/) in English and German. See the 1.0.33 notes in [English](docs/releases/notes-1.0.33.en.txt) and [German](docs/releases/notes-1.0.33.de.txt).
 
 The app checks GitHub Releases for updates starting with version 1.0.21. Fresh installs and upgrades use the same Windows installer. To move from 1.0.20 or earlier, run the latest installer once over the existing installation. For an offline upgrade, keep the matching `.exe.sig` beside the installer. NMS uses that signature to verify the update package. Windows publisher trust is checked separately.
 
