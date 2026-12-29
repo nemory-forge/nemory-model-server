@@ -222,6 +222,14 @@ describe("Serversteuerung",()=>{
     fireEvent.click(screen.getByRole("button",{name:"Laden"}));await answerConfirmation("Bestätigen");
     await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("model_action",expect.objectContaining({action:"load",model:"qwen3.8-27b-16k"})));
   });
+  it("requests reasoning verification for the selected profile from My Models",async()=>{
+    render(<App/>);
+    fireEvent.click(await screen.findByRole("button",{name:"Meine Modelle"}));
+    fireEvent.click(await screen.findByRole("button",{name:"Reasoning prüfen"}));
+    await answerConfirmation("Bestätigen");
+    await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("model_action",
+      expect.objectContaining({action:"load",model:"qwen3.8-27b-8k",verifyReasoning:true})));
+  });
   it("uses the same confirmation for a stop requested from the notification area",async()=>{
     const previous=backend.invoke.getMockImplementation()!;let requested=true;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{if(name==="take_tray_stop"){const result=requested;requested=false;return result}return previous(name,args)});
     render(<App/>);await screen.findByRole("button",{name:"Übersicht"});expect(await screen.findByRole("dialog",{name:"Server wirklich stoppen?"})).toBeTruthy();await answerConfirmation("Abbrechen");expect(backend.invoke).not.toHaveBeenCalledWith("server_action",expect.objectContaining({action:"stop"}));

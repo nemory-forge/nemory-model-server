@@ -19,6 +19,7 @@ const {contextPath,ContextError,validContext,managementPermission,createContextC
 const {createProfileManagement, ProfileError, labels, record, managePath, duplicatePath, preflightPath, loadStatusPath, cachePath} = require('./profile-management.cjs');
 const {createPromptCache, cacheSession, cacheSessionHeader} = require('./prompt-cache.cjs');
 const responsesEndpoints = new Set(['/v1/responses', '/responses']);
+const responsesEffortLevels = ['none','minimal','low','medium','high','xhigh'];
 const anthropicMessagesPath = '/v1/messages';
 const chatCountPath = '/v1/chat/completions/input_tokens';
 const chatCompletionPaths = new Set(['/v1/chat/completions','/chat/completions']);
@@ -112,6 +113,50 @@ function networkModel(model,metadata) {
   }
   if (Object.keys(architecture).length) result.architecture=architecture;
   return result;
+}
+
+function responsesReasoningOptions(metadata) {
+  const reasoning = metadata?.capabilities?.reasoning;
+  if (metadata?.nmsReasoningSource !== 'runtime_probe' || metadata.nmsOperations?.responses === false || reasoning?.mode === 'fixed' ||
+      !Array.isArray(reasoning?.options)) return [];
+  if (reasoning.parameter === 'reasoning_effort') {
+    return responsesEffortLevels.filter(level => reasoning.options.includes(level));
+  }
+  if (reasoning.parameter === 'chat_template_kwargs.enable_thinking' &&
+      reasoning.options.includes(false) && reasoning.options.includes(true)) return ['none','high'];
+  return [];
+}
+
+function translateResponsesEffort(payload, metadata, nativeResponsesEffort) {
+  const effort = payload?.reasoning?.effort;
+  if (effort == null) return payload;
+  const options = responsesReasoningOptions(metadata);
+  if (!options.includes(effort)) {
+    const message = options.length ? `Unterstützte Werte für reasoning.effort: ${options.join(', ')}.` :
+      'Für dieses Profil ist keine Reasoning-Stufe für Responses bestätigt.';
+    throw new RoutedRequestError(400,'unsupported_reasoning_effort',message);
+  }
+  const {parameter} = metadata.capabilities.reasoning;
+  const template = payload.chat_template_kwargs;
+  const boolean = parameter === 'chat_template_kwargs.enable_thinking';
+  const value = boolean ? effort === 'high' : effort;
+  if ((Object.hasOwn(payload,'reasoning_effort') && (boolean || payload.reasoning_effort !== value)) ||
+      (record(template) && (
+        (Object.hasOwn(template,'enable_thinking') && (!boolean || template.enable_thinking !== value)) ||
+        (Object.hasOwn(template,'reasoning_effort') && (boolean || template.reasoning_effort !== value))))) {
+    throw new RoutedRequestError(400,'conflicting_reasoning_effort','reasoning.effort widerspricht einem direkt gesetzten Reasoning-Parameter.');
+  }
+  // Strata's Responses renderer reads the nested standard field itself.
+  if (nativeResponsesEffort) return payload;
+  if (boolean && Object.hasOwn(payload,'chat_template_kwargs') && !record(template)) {
+    throw new RoutedRequestError(400,'invalid_reasoning_parameters','chat_template_kwargs muss für die Reasoning-Übersetzung ein Objekt sein.');
+  }
+  const effective = {...payload,reasoning:{...payload.reasoning}};
+  delete effective.reasoning.effort;
+  if (!Object.keys(effective.reasoning).length) delete effective.reasoning;
+  if (boolean) effective.chat_template_kwargs = {...template,enable_thinking:value};
+  else effective.reasoning_effort = value;
+  return effective;
 }
 
 function sendNetworkCatalogue(res,data,detail) {
@@ -302,8 +347,9 @@ function readApiShape(trace, payload) {
   if (!trace || !payload || typeof payload !== 'object') return;
   if (typeof payload.model === 'string' && /^[A-Za-z0-9._/-]{1,160}$/.test(payload.model)) trace.model = payload.model;
   if (typeof payload.stream === 'boolean') trace.streaming = payload.stream;
-  if (['none','minimal','low','medium','high','xhigh','auto'].includes(payload.reasoning_effort)) {
-    trace.requestedReasoning = payload.reasoning_effort;
+  const effort = responsesEndpoints.has(trace.endpoint) ? payload.reasoning?.effort ?? payload.reasoning_effort : payload.reasoning_effort;
+  if (responsesEffortLevels.includes(effort) || effort === 'auto') {
+    trace.requestedReasoning = effort;
   }
   if (['text','json_object','json_schema'].includes(payload.response_format?.type)) {
     trace.responseFormat = payload.response_format.type;
@@ -1298,6 +1344,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
   }
 
   function proxyRequest(worker, req, res, bytes, pathname, id, payload) {
+    const instance = strata?.lookup(worker,id);
     if (chatCompletionPaths.has(pathname) && req.method==='POST') {
       const effective=applyReasoningDefault(worker,id,payload);
       if (effective!==payload) bytes=Buffer.from(JSON.stringify(effective));
@@ -1343,7 +1390,6 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
       res.once('finish', finish);
       res.once('close', finish);
     }
-    const instance = strata?.lookup(worker,id);
     if (instance) {
       if (bytes && req.method === 'POST') bytes = Buffer.from(JSON.stringify({...JSON.parse(bytes.toString('utf8')),model:instance.id}));
       if (pathname === '/chat/completions' || pathname === '/responses') req.url = '/v1' + req.url;
@@ -2087,9 +2133,14 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           metadata.nmsRuntime = "strata";
           const exactTokenPreflight = model.status?.value === 'loaded' &&
             strata.lookup(worker,model.id)?.exactTokenPreflight === true;
-          metadata.nmsOperations=exactTokenPreflight ? {...strataOperations,exactTokenPreflight} : strataOperations;
+          metadata.nmsOperations={...strataOperations,exactTokenPreflight,reasoningVerification:typeof strata.verifyReasoning==='function'};
           // llama.cpp probes and cache records do not describe the Strata engine.
           for (const key of ['capabilities','generationDefaults','nmsReasoningSource','contextOptions','limits']) delete metadata[key];
+          const reasoning = strata.reasoningFor?.(worker,model.id);
+          if (reasoning) {
+            metadata.capabilities = {reasoning};
+            metadata.nmsReasoningSource = 'runtime_probe';
+          }
           const context = strata.settingsFor(worker,model.id)?.settings?.context;
           if (context > 0) metadata.limits = {configuredContextTokens:context};
         }
@@ -2102,6 +2153,10 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           }
         }
         if (worker.devices?.length>1) metadata.nmsGpuDevices=worker.devices;
+        const responsesEfforts = responsesReasoningOptions(metadata);
+        if (responsesEfforts.length) {
+          metadata.capabilities = {...metadata.capabilities,reasoning:{...metadata.capabilities.reasoning,responsesEfforts}};
+        }
         Object.assign(metadata,modelDisplayFields(metadata.displayName ?? model.displayName,model.id,metadata.quantization ?? model.quantization));
         if (savedConfig) {
           const value=profileManagement.reasoningDefault(savedConfig,model.id);
@@ -2213,7 +2268,10 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
         const route=selectProfile(url.searchParams.get('model'));
         const model=(await list(route.worker)).data.find(model=>model.id===route.id);
         const phase=loadProgress.get(route.id);
-        const verification=strataProfile ? strataReasoningUnavailable : canVerifyReasoning ? reasoningStatus(route.worker,route.id) : undefined;
+        const verification=strataProfile ? (strata.reasoningFor?.(route.worker,route.id)
+          ? {state:'complete',verified:true,reused:true} : strata.lookup(route.worker,route.id)?.reasoningVerification ??
+            (strata.verifyReasoning ? undefined : strataReasoningUnavailable))
+          : canVerifyReasoning ? reasoningStatus(route.worker,route.id) : undefined;
         res.setHeader('Cache-Control','no-store');
         return sendJson(res,200,{model:route.id,gpuSlot:route.worker.slot,state:model?.status?.value ?? 'unknown',
           ...(phase && (phase!=='loaded' || model?.status?.value==='loaded') && {phase}),
@@ -2328,6 +2386,19 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
       let worker=route?.worker ?? workers[0];
       markWorker(trace,worker);
       if (!workerAvailable(worker)) throw Error('GPU-Instanz ist beendet.');
+      const responsesEffortRequested = req.method === 'POST' && responsesEndpoints.has(url.pathname) && payload?.reasoning?.effort != null;
+      if (responsesEffortRequested && !route) {
+        throw new RoutedRequestError(400,'model_required','Für reasoning.effort muss eine Modell-ID angegeben werden.');
+      }
+      const prepareResponsesBody = () => {
+        if (!responsesEffortRequested) return bytes;
+        const isStrata = strata?.settingsFor(worker,route.id);
+        const metadata = isStrata
+          ? {nmsReasoningSource:'runtime_probe',capabilities:{reasoning:strata.reasoningFor?.(worker,route.id)}}
+          : profileMetadata?.(worker,{id:route.id});
+        const effective=translateResponsesEffort(payload,metadata,!!isStrata);
+        return effective===payload ? bytes : Buffer.from(JSON.stringify(effective));
+      };
       if (req.method==='GET' && url.searchParams.get('autoload')==='false' && ['/props','/slots'].includes(url.pathname)) {
         if (route && strata?.settingsFor(worker,route.id) && !strata.lookup(worker,route.id)) {
           throw new RoutedRequestError(409,'model_not_loaded','Das Strata-Modell ist nicht geladen.');
@@ -2410,6 +2481,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           if (canceled()) return;
           if (diagnosticRoutes.has(trace.endpoint)) trace.workerWaitMs = Math.round(performance.now()-queuedAt);
           if (routes.get(selected)?.worker!==worker) throw profileBusy();
+          const forwardedBody = prepareResponsesBody();
           const explicitUnload = req.method==='POST' && url.pathname==='/models/unload';
           const extended=advancedIn(worker.slot);
           if (extended && (explicitLoad || (explicitUnload && route.id===extended.model) ||
@@ -2424,11 +2496,18 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           if (explicitLoad) {
             if (temporaryContexts.has(worker.slot) && !await exclusive(()=>restoreTemporary(worker,canceled))) return;
             if (await trackedLoad(worker,route.id,canceled)) {
-              // Older Nemory Code clients request a verification for all profiles.
-              // Complete their load workflow, without publishing an unverified reasoning capability.
-              const verification=payload?.verifyReasoning ? wantsStrata
-                ? strataReasoningUnavailable
-                : queueReasoning(worker,route.id,trace.requestId) : undefined;
+              let verification;
+              if (payload?.verifyReasoning) {
+                if (!wantsStrata) verification=queueReasoning(worker,route.id,trace.requestId);
+                else if (!strata.verifyReasoning) verification=strataReasoningUnavailable;
+                else {
+                  const instance=strata.lookup(worker,route.id);
+                  const verified=await strata.verifyReasoning(worker,route.id,canceled);
+                  verification=verified ? {state:'complete',verified:true}
+                    : {state:'complete',outcome:'inconclusive',verified:false};
+                  if (instance) instance.reasoningVerification=verification;
+                }
+              }
               sendJson(res,200,{success:true,...(verification && {reasoningVerification:verification})});
             }
             return;
@@ -2480,7 +2559,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           if (wantsStrata && !strata.lookup(worker,route.id)) {
             throw new RoutedRequestError(409,'model_not_loaded','Das Strata-Modell ist nicht geladen.');
           }
-          proxyRequest(worker,req,res,bytes,url.pathname,route.id,payload);
+          proxyRequest(worker,req,res,forwardedBody,url.pathname,route.id,payload);
         });
       } else if (!route && workers.length===1 && modelPost && inferenceEndpoints.has(url.pathname) &&
           (profileManagement || contextConfiguration || canVerifyReasoning)) {
@@ -2490,7 +2569,9 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           holdRequest(worker,res);
           proxyRequest(worker,req,res,bytes,url.pathname,undefined,payload);
         });
-      } else if (canLoad && budget) {
+      }
+      const forwardedBody = prepareResponsesBody();
+      if (canLoad && budget) {
         const rules = budget(worker);
         if (rules.size) {
           const models = (await list(worker)).data;
@@ -2501,7 +2582,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           if (profile && !['loaded','loading'].includes(current?.status?.value)) await checkOnce(id,profile,worker);
         }
       }
-      if (!res.destroyed) proxyRequest(worker,req,res,bytes,url.pathname,route?.id,payload);
+      if (!res.destroyed) proxyRequest(worker,req,res,forwardedBody,url.pathname,route?.id,payload);
     })().catch(error => {
       if (error instanceof RoutedRequestError || error instanceof ContextError || error instanceof ProfileError) return sendJson(res,error.status,{error:{code:error.code,message:error.message,details:error.details}});
       if (error instanceof MemoryAdmissionError) return sendJson(res,503,{

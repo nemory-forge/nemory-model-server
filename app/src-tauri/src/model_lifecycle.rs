@@ -94,7 +94,7 @@ pub(crate) fn set_model_lifecycle(server_root:String,settings:ModelLifecycle)->R
             let mut loaded=false;for _ in 0..200 {if let Ok(snapshot)=crate::server_snapshot(root_string.clone()).await{if snapshot["profiles"].as_array().is_some_and(|items|items.iter().any(|p|p["id"]=="second"&&p["state"]=="loaded")){loaded=true;break}}tokio::time::sleep(Duration::from_millis(100)).await}assert!(loaded,"Letztes Modell wurde nicht geladen");
             tokio::time::sleep(Duration::from_secs(7)).await;
             let snapshot=crate::server_snapshot(root_string.clone()).await.unwrap();let items=snapshot["profiles"].as_array().unwrap();let profile=items.iter().find(|p|p["id"]=="second").unwrap();assert_eq!(profile["state"],"sleeping");
-            crate::model_action(root_string.clone(),"second".into(),"load".into()).await.unwrap();
+            crate::model_action(root_string.clone(),"second".into(),"load".into(),None).await.unwrap();
             let mut woke=false;for _ in 0..100 {if let Ok(snapshot)=crate::server_snapshot(root_string.clone()).await{if snapshot["profiles"].as_array().is_some_and(|items|items.iter().any(|p|p["id"]=="second"&&p["state"]=="loaded")){woke=true;break}}tokio::time::sleep(Duration::from_millis(100)).await}assert!(woke,"Modell wurde nicht aufgeweckt");
             tokio::time::sleep(Duration::from_secs(7)).await;
             let sleeping=crate::server_snapshot(root_string.clone()).await.unwrap();assert!(sleeping["profiles"].as_array().unwrap().iter().any(|v|v["id"]=="second"&&v["state"]=="sleeping"));

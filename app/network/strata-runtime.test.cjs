@@ -6,7 +6,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const {prepareConfig, bindModel, foreignComputeProcess, resourceArgs} = require('./strata-runtime.cjs');
+const {createReasoningStore, prepareConfig, bindModel, foreignComputeProcess, resourceArgs} = require('./strata-runtime.cjs');
 const {multiGpuHandler} = require('./gateway.cjs');
 const {jsonRequest, splitPresets} = require('./gpu-runtime.cjs');
 
@@ -131,6 +131,45 @@ test('binds a prepared configuration to the exact selected model and detects cha
   assert.throws(()=>bindModel(directory,config,model),/geändert/);
 });
 
+test('Strata proof survives a new runtime and invalidates on model, template or Control changes', t => {
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'nms-strata-reasoning-'));
+  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+  const model=path.join(directory,'model.gguf');
+  const engine=path.join(directory,'strata.exe');
+  const manifest=path.join(directory,'nms-strata-active.json');
+  const configFile=path.join(directory,'profiles','model.json');
+  const control=path.join(directory,'managed','version-1-0000000000000000','control');
+  fs.mkdirSync(path.dirname(configFile),{recursive:true});
+  fs.mkdirSync(path.join(control,'serve'),{recursive:true});
+  fs.writeFileSync(model,'model');
+  fs.writeFileSync(engine,'engine');
+  fs.writeFileSync(configFile,JSON.stringify({exe:engine,args:['--native',model]}));
+  const version=controlVersion=>fs.writeFileSync(manifest,JSON.stringify({
+    generation:'version-1-0000000000000000',controlVersion,qwen4Entry:'strata.exe',engineEntry:'strata-engine.exe',
+  }));
+  version('0.1.89');
+  for (const file of ['server.py','frontend.py','responses.py','chat_template.jinja']) {
+    fs.writeFileSync(path.join(control,'serve',file),'test');
+  }
+  const worker={device:'CUDA0',backend:'cuda'};
+  const config={profile:new Map([['model',model]]),settings:{runConfig:configFile}};
+  let store=createReasoningStore(directory);
+  const fingerprint=store.identity(worker,config);
+  assert.match(fingerprint,/^[a-f0-9]{64}$/);
+  store.write('orca',fingerprint,['none','high']);
+  store=createReasoningStore(directory);
+  assert.deepEqual(store.read('orca',store.identity(worker,config)),{parameter:'reasoning_effort',options:['none','high']});
+  assert.equal(store.read('other-profile',fingerprint),undefined);
+  fs.appendFileSync(model,'new weights');
+  assert.equal(store.read('orca',store.identity(worker,config)),undefined);
+  store.write('orca',store.identity(worker,config),['none','high']);
+  fs.appendFileSync(path.join(control,'serve','chat_template.jinja'),'new template');
+  assert.equal(store.read('orca',store.identity(worker,config)),undefined);
+  store.write('orca',store.identity(worker,config),['none','high']);
+  version('0.1.90');
+  assert.equal(store.read('orca',store.identity(worker,config)),undefined);
+});
+
 test('gateway switches between simulated runtimes and keeps the Strata credential private', async t => {
   const listen = async server => {
     await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
@@ -149,7 +188,7 @@ test('gateway switches between simulated runtimes and keeps the Strata credentia
     if (req.url === '/tokenize') llama = 'loaded';
     return json(res,{success:true});
   }));
-  let seen, finishSlow, context = 262144;
+  let seen, seenResponses, finishSlow, context = 262144;
   const counts = [];
   const port = await listen(http.createServer(async (req,res) => {
     if (req.url.startsWith('/slots')) return json(res,[{id:0,is_processing:false,n_ctx:context}]);
@@ -173,6 +212,7 @@ test('gateway switches between simulated runtimes and keeps the Strata credentia
     }
     if (route === '/v1/messages/count_tokens') return json(res,{input_tokens:7});
     if (route === '/v1/responses') {
+      seenResponses=payload;
       return res.writeHead(200,{'content-type':'text/event-stream'}).end(
         'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":7,"output_tokens":2}}}\n\n');
     }
@@ -192,9 +232,11 @@ test('gateway switches between simulated runtimes and keeps the Strata credentia
     return json(res,{choices:[{message:{content:'simulated answer'}}]});
   }));
   const instance = {port,key:'internal-key',id:'study'};
+  let reasoningProof;
   const strata = {
     settingsFor:(_,id) => id === 'study' ? {} : null,
     lookup:(_,id) => active && (!id || id === 'study') ? instance : null,
+    reasoningFor:(_,id) => id === 'study' ? reasoningProof : undefined,
     list:(_,models) => ({data:models.data.map(row=>row.id === 'study' ?
       {...row,nmsRuntime:'strata',status:{value:active?'loaded':'unloaded'}} : row)}),
     prepare:() => ({}),
@@ -262,6 +304,28 @@ test('gateway switches between simulated runtimes and keeps the Strata credentia
   assert.equal(unsupported.status,501);
   assert.equal(llamaCalls.includes('/tokenize'),false);
 
+  strata.verifyReasoning = async () => {
+    instance.reasoning = {parameter:'reasoning_effort',options:['none','high']};
+    reasoningProof=instance.reasoning;
+    return true;
+  };
+  const checked = await post('/v1/profiles/study/load',{verifyReasoning:true});
+  assert.deepEqual((await checked.json()).reasoningVerification,{state:'complete',verified:true});
+  const checkedModel = await (await get('/v1/models/study')).json();
+  assert.deepEqual(checkedModel.capabilities.reasoning,{...instance.reasoning,responsesEfforts:['none','high']});
+  assert.equal(checkedModel.nmsReasoningSource,'runtime_probe');
+  for (const effort of ['none','high']) {
+    const body={model:'study',input:'fixture',reasoning:{effort,summary:'auto'},stream:true};
+    const reply=await post('/v1/responses',body);
+    assert.equal(reply.status,200);
+    assert.match(await reply.text(),/event: response.completed/);
+    assert.deepEqual(seenResponses,body);
+  }
+  const unsupportedEffort=await post('/v1/responses',{model:'study',input:'fixture',reasoning:{effort:'low'}});
+  assert.equal(unsupportedEffort.status,400);
+  assert.equal((await unsupportedEffort.json()).error.code,'unsupported_reasoning_effort');
+  assert.equal(checkedModel.nmsOperations.reasoningVerification,true);
+
   instance.exactTokenPreflight = true;
   const preflight = '/v1/profiles/study/token-preflight';
   const model = await (await get('/v1/models/study')).json();
@@ -301,7 +365,16 @@ test('gateway switches between simulated runtimes and keeps the Strata credentia
   const unloaded = await post(preflight,replay);
   assert.equal(unloaded.status,409);
   assert.equal((await unloaded.json()).error.code,'model_not_loaded');
-  assert.equal((await (await get('/v1/models/study')).json()).nmsOperations.exactTokenPreflight,false);
+  const unloadedModel=await (await get('/v1/models/study')).json();
+  assert.equal(unloadedModel.nmsOperations.exactTokenPreflight,false);
+  assert.deepEqual(unloadedModel.capabilities?.reasoning.responsesEfforts,['none','high']);
+  reasoningProof=undefined;
+  assert.equal((await (await get('/v1/models/study')).json()).capabilities?.reasoning,undefined);
+  const withoutProof=await post('/v1/responses',{model:'study',input:'fixture',reasoning:{effort:'high'},stream:true});
+  assert.equal(withoutProof.status,400);
+  assert.equal((await withoutProof.json()).error.code,'unsupported_reasoning_effort');
+  assert.equal(active,false);
+  assert.equal(llama,'loaded');
   assert.ok(llamaCalls.includes('/models/unload'));
   assert.ok(llamaCalls.includes('/tokenize'));
 });

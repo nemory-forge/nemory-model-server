@@ -284,6 +284,72 @@ function runtimePaths(directory) {
     'strata-q4-lite':path.join(components,'shapes','q4_lite','engine','managed',record.qwen4Entry)}};
 }
 
+function createReasoningStore(directory) {
+  const proofDirectory = path.join(directory,'reasoning');
+  const proofPath = id => path.join(proofDirectory,createHash('sha256').update(id).digest('hex')+'.json');
+  function identity(worker, config) {
+    try {
+      if (!config) return;
+      const {control,controlVersion,component} = runtimePaths(directory);
+      const configFile = localFile(path.join(directory,'profiles'),config.settings.runConfig);
+      const source = readSmallJson(configFile);
+      const model = fs.realpathSync(config.profile.get('model'));
+      bindModel(directory,source,model);
+      const entry = source.exe?.split('/');
+      const componentExe = entry?.[0].startsWith('component:') && component?.[entry[0].slice(10)];
+      const engine = componentExe && entry[1]
+        ? path.join(path.dirname(componentExe),entry[1].endsWith('.exe') ? entry[1] : entry[1]+'.exe')
+        : componentExe || source.exe;
+      const args = [...(source.args ?? []),...(source.user_args ?? [])];
+      const assets = args.flatMap((argument,index) => {
+        if (!argument.startsWith('--')) return [];
+        const [option,value] = argument.slice(2).split(/=(.*)/s,2);
+        const file = value ?? args[index+1];
+        return fileOptions.has(option) && file && !file.startsWith('--') ? [file] : [];
+      });
+      const files = [model,engine,source.tokenizer,...assets,
+        ...['server.py','frontend.py','responses.py','chat_template.jinja'].map(file=>path.join(control,'serve',file))];
+      if (source.tokenizer && fs.statSync(source.tokenizer).isDirectory()) {
+        for (const file of fs.readdirSync(source.tokenizer)) {
+          if (/\.(json|jinja|model|tiktoken)$/i.test(file)) files.push(path.join(source.tokenizer,file));
+        }
+      }
+      const stamps = [...new Set(files.filter(Boolean))].sort().map(file=>{
+        const resolved=fs.realpathSync(file);
+        const {size,mtimeMs,ctimeMs}=fs.statSync(resolved);
+        return [resolved,size,mtimeMs,ctimeMs];
+      });
+      return createHash('sha256').update(JSON.stringify([
+        1,worker.device,worker.backend,controlVersion,config.settings,source,stamps,
+      ])).digest('hex');
+    } catch { return undefined; }
+  }
+  function read(id, fingerprint) {
+    if (!fingerprint) return;
+    try {
+      const proof = readSmallJson(proofPath(id));
+      const options = ['none','low','high','xhigh'].filter(value=>proof.options?.includes(value));
+      if (proof.fingerprint === fingerprint && Array.isArray(proof.options) &&
+          options.length === proof.options.length && options.includes('none') && options.length > 1) {
+        return {parameter:'reasoning_effort',options};
+      }
+    } catch { /* Missing or unreadable proof stays unknown. */ }
+  }
+  function write(id, fingerprint, options) {
+    if (!fingerprint) return;
+    const file = proofPath(id);
+    const temporary = file+'.'+randomBytes(8).toString('hex')+'.tmp';
+    try {
+      fs.mkdirSync(proofDirectory,{recursive:true});
+      fs.writeFileSync(temporary,JSON.stringify({fingerprint,options}),{flag:'wx'});
+      fs.renameSync(temporary,file);
+    } catch {
+      try { fs.rmSync(temporary,{force:true}); } catch {}
+    }
+  }
+  return {identity,read,write};
+}
+
 function bindModel(directory, source, modelPath) {
   const model = fs.realpathSync(modelPath);
   const args = [...(source.args ?? []), ...(source.user_args ?? [])];
@@ -375,6 +441,7 @@ async function verifyLaunch({draftPacks, run}, canceled) {
 
 function createStrataRuntime(root, {request, ownsListener}) {
   const directory = path.join(root, 'strata');
+  const reasoningStore = createReasoningStore(directory);
   let active;
   const configFor = profile => {
     const raw = profile?.get(profileKey);
@@ -383,6 +450,15 @@ function createStrataRuntime(root, {request, ownsListener}) {
   const presets = worker => worker.presetPath ? readProfiles(worker.presetPath) : new Map();
   const settingsFor = (worker, id) => id ? configFor(presets(worker).get(id.toLowerCase())) : null;
   const lookup = (worker, id) => active?.worker === worker && (!id || active.id === id) ? active : null;
+  const reasoningIdentity = (worker,id) => reasoningStore.identity(worker,settingsFor(worker,id));
+  function reasoningFor(worker,id) {
+    const instance = lookup(worker,id);
+    const fingerprint = reasoningIdentity(worker,id);
+    if (instance) {
+      return fingerprint === instance.reasoningIdentity ? instance.reasoning ?? reasoningStore.read(id,fingerprint) : undefined;
+    }
+    return reasoningStore.read(id,fingerprint);
+  }
   const list = (worker, models) => {
     const entries = presets(worker);
     const listed = new Set(models.data.map(model => model.id.toLowerCase()));
@@ -537,7 +613,8 @@ function createStrataRuntime(root, {request, ownsListener}) {
     const entry = launch.preflight ? ['-B',path.join(root,'strata-token-preflight.py'),server] : [server];
     const child = spawn(python, ['-s',...entry,'--engine','strata','--config',file,'--host','127.0.0.1',
       '--port',String(port),'--offline','--strict-model','--lazy'], {cwd:control,env,windowsHide:true,stdio:'ignore'});
-    const instance = {file, child, port, key, worker, id, state:'loading'};
+    const instance = {file, child, port, key, worker, id, state:'loading', qualifiedQwen4:launch.preflight,
+      reasoningIdentity:reasoningIdentity(worker,id)};
     active = instance;
     let failed = false;
     child.once('error', () => { failed = true; });
@@ -576,7 +653,32 @@ function createStrataRuntime(root, {request, ownsListener}) {
       throw error;
     }
   }
-  return {settingsFor, lookup, list, prepare, verifyLaunch, load, stop};
+  async function verifyReasoning(worker, id, canceled) {
+    const instance = lookup(worker, id);
+    if (!instance || instance.state !== 'loaded') return false;
+    if (reasoningFor(worker,id)) return true;
+    const options = [];
+    const auth = {authorization:'Bearer ' + instance.key};
+    const candidates = instance.qualifiedQwen4 ? ['none','low','high','xhigh'] : ['none','high'];
+    for (const effort of candidates) {
+      if (canceled() || lookup(worker, id) !== instance) return false;
+      try {
+        const result = await request(instance.port, '/v1/chat/completions', auth, {
+          model:id, reasoning_effort:effort, temperature:0, max_tokens:128,
+          messages:[{role:'user',content:'Calculate (127 * 23) - (42 * 17). Give the number.'}],
+        }, 12000);
+        const message = result?.choices?.[0]?.message;
+        const thinks = typeof message?.reasoning_content === 'string' && !!message.reasoning_content.trim();
+        if (effort === 'none' ? !thinks && typeof message?.content === 'string' && !!message.content.trim() : thinks) options.push(effort);
+      } catch { /* An unsupported or unobservable level remains unknown. */ }
+    }
+    if (canceled() || lookup(worker, id) !== instance || !options.includes('none') || options.length < 2 ||
+        instance.reasoningIdentity !== reasoningIdentity(worker,id)) return false;
+    instance.reasoning = {parameter:'reasoning_effort',options};
+    reasoningStore.write(id,instance.reasoningIdentity,options);
+    return true;
+  }
+  return {settingsFor, lookup, list, prepare, verifyLaunch, load, stop, verifyReasoning, reasoningFor};
 }
 
-module.exports = {createStrataRuntime, prepareConfig, bindModel, foreignComputeProcess, resourceArgs};
+module.exports = {createStrataRuntime, createReasoningStore, prepareConfig, bindModel, foreignComputeProcess, resourceArgs};

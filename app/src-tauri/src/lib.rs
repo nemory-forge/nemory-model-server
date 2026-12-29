@@ -568,7 +568,7 @@ fn memory_admission_message(error: &Value) -> Option<&str> {
 }
 
 #[tauri::command]
-async fn model_action(server_root: String, model: String, action: String) -> Result<String, String> {
+async fn model_action(server_root: String, model: String, action: String, verify_reasoning: Option<bool>) -> Result<String, String> {
     let _guard=OperationGuard::acquire()?;
     if action != "load" && action != "unload" {return Err("Ungültige Aktion".into());}
     ownership::require_router(&server_root).await?;
@@ -613,6 +613,10 @@ async fn model_action(server_root: String, model: String, action: String) -> Res
     }
     if action=="load" { network_control::check_model_memory(&server_root, &model).await?; }
     let mut request=profile_action_request(&c,&base,&model,&action,gpus.managed())?;if let Some(k)=token{request=request.bearer_auth(k)}
+    if verify_reasoning == Some(true) {
+        if action != "load" || !gpus.managed() { return Err("Die Reasoning-Prüfung benötigt den verwalteten Modellserver.".into()); }
+        request=request.json(&json!({"verifyReasoning":true}));
+    }
     let result=request.send().await.map_err(|e|e.to_string())?;
     if !result.status().is_success(){
       let status=result.status();
@@ -621,6 +625,15 @@ async fn model_action(server_root: String, model: String, action: String) -> Res
       if let Some(message)=memory_admission_message(&error){return Err(message.into())}
       if message.contains("model limit reached"){return Err("Ein Modell lädt noch oder ist belegt. Bitte warten und erneut versuchen.".into())}
       return Err(format!("Server meldet HTTP {status}"));
+    }
+    if verify_reasoning == Some(true) {
+        let response = result.json::<Value>().await.map_err(|e|e.to_string())?;
+        if response.pointer("/reasoningVerification/verified") == Some(&Value::Bool(true)) {
+            return Ok("Reasoning geprüft".into());
+        }
+        if response.pointer("/reasoningVerification/verified") == Some(&Value::Bool(false)) {
+            return Ok("Reasoning konnte für dieses Profil nicht bestätigt werden.".into());
+        }
     }
     Ok("Anfrage angenommen".into())
 }
@@ -1446,13 +1459,13 @@ mod integration_tests {
         let test=std::panic::catch_unwind(|| tauri::async_runtime::block_on(async {
             let snap=server_snapshot(root.clone()).await.unwrap();
             assert_eq!(snap["profiles"].as_array().unwrap().iter().find(|p|p["id"]=="qwen3.8-27b-8k").unwrap()["state"],"loaded");
-            model_action(root.clone(),"qwen3.8-27b-8k".into(),"unload".into()).await.unwrap();
+            model_action(root.clone(),"qwen3.8-27b-8k".into(),"unload".into(),None).await.unwrap();
             for _ in 0..90 {let s=server_snapshot(root.clone()).await.unwrap();if s["profiles"].as_array().unwrap().iter().all(|p|p["state"]!="loaded"&&p["state"]!="unloading"){break}tokio::time::sleep(Duration::from_millis(500)).await;}
-            model_action(root.clone(),"qwen3.8-27b-16k".into(),"load".into()).await.unwrap();
+            model_action(root.clone(),"qwen3.8-27b-16k".into(),"load".into(),None).await.unwrap();
             let mut loaded=false;for _ in 0..100 {let s=server_snapshot(root.clone()).await.unwrap();if s["profiles"].as_array().unwrap().iter().any(|p|p["id"]=="qwen3.8-27b-16k" && p["state"]=="loaded" && p["loadedContext"]==16384){loaded=true;break}tokio::time::sleep(Duration::from_millis(500)).await;} assert!(loaded,"16K profile did not load");
         }));
         let restored=tauri::async_runtime::block_on(async {
-            model_action(root.clone(),"qwen3.8-27b-8k".into(),"load".into()).await?;
+            model_action(root.clone(),"qwen3.8-27b-8k".into(),"load".into(),None).await?;
             for _ in 0..100 {let s=server_snapshot(root.clone()).await?;if s["profiles"].as_array().unwrap().iter().any(|p|p["id"]=="qwen3.8-27b-8k"&&p["state"]=="loaded"&&p["loadedContext"]==8192){return Ok::<(),String>(())}tokio::time::sleep(Duration::from_millis(500)).await;}
             Err("8K-Profil konnte nicht wiederhergestellt werden".into())
         });
@@ -1546,7 +1559,7 @@ mod integration_tests {
        let body=json!({"model":"qwen3.8-27b-8k","messages":[{"role":"user","content":"Write a numbered list of two hundred cities."}],"reasoning_effort":"none","temperature":0,"max_tokens":256,"stream":true});
        let mut response=c.post("http://127.0.0.1:11111/v1/chat/completions").json(&body).send().await.unwrap();assert!(response.status().is_success());
        let mut output=String::new();for _ in 0..20{let chunk=response.chunk().await.unwrap().unwrap();output.push_str(&String::from_utf8_lossy(&chunk));if output.contains("content"){break}}
-       let err=model_action(crate::test_paths::SERVER.as_str().into(),"qwen3.8-27b-16k".into(),"load".into()).await.unwrap_err();assert!(err.contains("bearbeitet gerade"),"unexpected message: {err}");
+       let err=model_action(crate::test_paths::SERVER.as_str().into(),"qwen3.8-27b-16k".into(),"load".into(),None).await.unwrap_err();assert!(err.contains("bearbeitet gerade"),"unexpected message: {err}");
        while let Some(chunk)=response.chunk().await.unwrap(){output.push_str(&String::from_utf8_lossy(&chunk));}assert!(output.contains("[DONE]"));
        let snapshot=server_snapshot(crate::test_paths::SERVER.as_str().into()).await.unwrap();assert!(snapshot["profiles"].as_array().unwrap().iter().any(|p|p["id"]=="qwen3.8-27b-8k"&&p["state"]=="loaded"));
       });

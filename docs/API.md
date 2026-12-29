@@ -36,7 +36,8 @@ Pi verwendet `POST /v1/chat/completions` für llama.cpp und Strata. Der Wert von
     "reasoning": {
       "parameter": "chat_template_kwargs.enable_thinking",
       "options": [false, true],
-      "default": false
+      "default": false,
+      "responsesEfforts": ["none", "high"]
     }
   },
   "nmsReasoningSource": "runtime_probe"
@@ -66,6 +67,16 @@ Bei konfigurierten GPUs meldet `GET /v1/server` den Betriebsmodus als `gpuMode` 
 Beim kurzen Moduswechsel kann eine neue Anfrage HTTP 503 mit `gpu_mode_switching` erhalten und später wiederholt werden. Die speicherbezogene Vorprüfung kann `devices` mit den Schätzwerten pro Gerät und `insufficient_device_vram` ausweisen.
 
 Beim Laden kann der Gateway `model_extra_shard_required`, `model_auxiliary_file_missing`, `model_draft_required`, `profile_runtime_option_unsupported` oder `memory_policy_invalid` zurückgeben. Die Fehlerantwort enthält `error.request_id`. Bei einem fehlenden Zusatz steht in `error.details.field` gegebenenfalls das betroffene Feld.
+
+## Reasoning in Responses
+
+Für `POST /v1/responses` mit oder ohne Streaming wählt der Client das Profil über `model`. Sende `reasoning.effort` nur mit einem Wert aus `capabilities.reasoning.responsesEfforts` des gewählten Profils. Die Liste steht in `GET /v1/models/{id}` und `GET /v1/models`. Bei einem fehlenden Feld lässt der Client `reasoning.effort` weg. Das gilt auch für ältere Server, feste Stufen und Profile ohne bestätigte Einstellung.
+
+Für llama.cpp gibt NMS eine bestätigte Stufe unverändert als `reasoning_effort` weiter. Bei Profilen mit bestätigtem `chat_template_kwargs.enable_thinking` werden `none` und `high` in `false` und `true` übersetzt. Strata liest die bestätigte Stufe direkt aus `reasoning.effort`.
+
+Ohne `reasoning.effort` gilt das bisherige Verhalten der Laufzeit und des Profils. Direkt gesendete Laufzeitparameter werden weitergereicht. Ein widersprüchlicher Parameter neben `reasoning.effort` führt zu HTTP 400 mit `conflicting_reasoning_effort`. Eine unbestätigte Stufe führt zu HTTP 400 mit `unsupported_reasoning_effort`.
+
+`responsesEfforts` beschreibt die Annahme der Einstellung. Welche Reasoning-Elemente der Client in der Antwort erhält, hängt vom Responses-Handler der Laufzeit ab.
 
 ## Profilverwaltung und Cache
 
@@ -108,7 +119,7 @@ Nach erfolgreichem Laden antwortet NMS mit HTTP 200, `success: true` und `reason
 | `complete` | Die Prüfung ist beendet. Für einen gültigen Nachweis liefert `GET /v1/models/{id}` das Ergebnis mit `nmsReasoningSource: "runtime_probe"`. |
 | `failed` | `error.code`, `error.message` und `error.request_id` sind verfügbar. Die Nachprüfung hat ein Zeitlimit von 60 Sekunden. |
 
-Ein Strata-Profil kann über denselben Ladepfad geladen werden. Für die Reasoning-Prüfung meldet es `state: "complete"`, `outcome: "unsupported"` und `verified: false`. Beachte außerdem `nmsOperations` für Token-Preflight, Embeddings, NMS-Promptcache-Verwaltung und temporäre Ladeüberschreibungen.
+Strata nutzt denselben Ladepfad. Mit `verifyReasoning: true` prüft NMS am geladenen Modell, ob sich Reasoning gezielt ein- und ausschalten lässt. Bei den qualifizierten Qwen4-Profilen prüft NMS zusätzlich die Stufen `low` und `xhigh`. Nur beobachtete Optionen erscheinen unter `capabilities.reasoning`. Bei einem uneindeutigen Ergebnis meldet die Prüfung `outcome: "inconclusive"`. NMS speichert den Strata-Nachweis pro Profil und verwirft ihn bei einer Änderung der geprüften Profilkonfiguration, Modelldateien, Chatvorlage oder Laufzeit. In der App startet **Meine Modelle → Reasoning prüfen** die Prüfung.
 
 Prüffehler verwenden `reasoning_verification_timeout`, `reasoning_verification_target_changed`, `reasoning_verification_inconclusive`, `reasoning_verification_unavailable`, `reasoning_verification_cache_protected` oder `reasoning_verification_failed`. Das Laden kann dabei bereits erfolgreich abgeschlossen sein. Ein gültiger Nachweis bleibt nach Entladen und Neustart erhalten, solange Modelldatei und Chatvorlage zusammenpassen.
 

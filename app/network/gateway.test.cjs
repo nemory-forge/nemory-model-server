@@ -172,6 +172,93 @@ test('local edits and shared-file removal keep unrelated streams and presets act
   }
 });
 
+test('Responses maps Codex reasoning only for the selected profile with verified options',async()=>{
+  const {multiGpuHandler}=require('./gateway.cjs');
+  const options = {
+    effort:{parameter:'reasoning_effort',options:['none','low','high','auto']},
+    thinking:{parameter:'chat_template_kwargs.enable_thinking',options:[false,true]},
+    unverified:{parameter:'reasoning_effort',options:['low']},
+    fixed:{mode:'fixed'},
+  };
+  const seen=[];
+  const backend=http.createServer(async(req,res)=>{
+    const chunks=[];
+    for await (const chunk of req) chunks.push(chunk);
+    const payload=JSON.parse(Buffer.concat(chunks));
+    seen.push(payload);
+    if (payload.stream) {
+      return res.writeHead(200,{'content-type':'text/event-stream'})
+        .end('event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n');
+    }
+    return res.writeHead(200,{'content-type':'application/json'}).end('{"status":"completed"}');
+  });
+  const port=await listen(backend);
+  const guard=await multiGpuHandler([{port,slot:1}],{
+    keys:()=>[],headers:()=>({}),info:{},emit:()=>{},
+    fetchJson:async()=>({data:Object.keys(options).map(id=>({id,status:{value:'loaded'}}))}),
+    profileMetadata:(_,model)=>({
+      capabilities:{reasoning:options[model.id]},
+      nmsReasoningSource:model.id==='unverified' ? undefined : 'runtime_probe',
+    }),
+  });
+  const gateway=http.createServer(guard);
+  const base='http://127.0.0.1:'+await listen(gateway);
+  const post=(body,endpoint='/v1/responses')=>fetch(base+endpoint,{
+    method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({input:'fixture',...body}),
+  });
+  try {
+    const catalogue=(await (await fetch(base+'/v1/models')).json()).data;
+    for (const [id,expected] of [['effort',['none','low','high']],['thinking',['none','high']],['unverified',undefined],['fixed',undefined]]) {
+      assert.deepEqual(catalogue.find(model=>model.id===id).capabilities.reasoning.responsesEfforts,expected);
+      const detail=await (await fetch(base+'/v1/models/'+id)).json();
+      assert.deepEqual(detail.capabilities.reasoning.responsesEfforts,expected);
+    }
+    const stream=await post({model:'effort',reasoning:{effort:'low',summary:'auto'},stream:true});
+    assert.equal(stream.status,200);
+    assert.match(await stream.text(),/event: response.completed/);
+    assert.deepEqual(seen.at(-1),{input:'fixture',model:'effort',stream:true,reasoning:{summary:'auto'},reasoning_effort:'low'});
+    for (const [effort,expected] of [['none',false],['high',true]]) {
+      const response=await post({model:'thinking',reasoning:{effort},chat_template_kwargs:{custom:'keep'}},'/responses');
+      assert.equal(response.status,200);
+      await response.text();
+      assert.deepEqual(seen.at(-1),{input:'fixture',model:'thinking',chat_template_kwargs:{custom:'keep',enable_thinking:expected}});
+    }
+    for (const body of [
+      {model:'effort',reasoning:{summary:'auto'}},
+      {model:'effort',reasoning:{effort:null}},
+      {model:'unverified',reasoning_effort:'low'},
+      {model:'thinking',chat_template_kwargs:{enable_thinking:false}},
+    ]) {
+      const response=await post(body);
+      assert.equal(response.status,200);
+      await response.text();
+      assert.deepEqual(seen.at(-1),{input:'fixture',...body});
+    }
+    const agrees=await post({model:'effort',reasoning:{effort:'high'},reasoning_effort:'high'});
+    assert.equal(agrees.status,200);
+    await agrees.text();
+    assert.deepEqual(seen.at(-1),{input:'fixture',model:'effort',reasoning_effort:'high'});
+    const forwarded=seen.length;
+    for (const [model,effort,native,code] of [
+      ['effort','medium',{},'unsupported_reasoning_effort'],
+      ['effort','auto',{},'unsupported_reasoning_effort'],
+      ['thinking','low',{},'unsupported_reasoning_effort'],
+      ['unverified','low',{},'unsupported_reasoning_effort'],
+      ['fixed','high',{},'unsupported_reasoning_effort'],
+      ['effort','high',{reasoning_effort:'low'},'conflicting_reasoning_effort'],
+      ['thinking','none',{chat_template_kwargs:{enable_thinking:true}},'conflicting_reasoning_effort'],
+      [undefined,'high',{},'model_required'],
+    ]) {
+      const response=await post({model,reasoning:{effort},...native,stream:true});
+      assert.equal(response.status,400);
+      assert.equal((await response.json()).error.code,code);
+    }
+    assert.equal(seen.length,forwarded);
+  } finally {
+    await Promise.all([close(backend),close(gateway)]);
+  }
+});
+
 test('Responses accepts its terminal events without changing Chat Completions',async()=>{
   const events=[];
   const backend=http.createServer(async(req,res)=>{

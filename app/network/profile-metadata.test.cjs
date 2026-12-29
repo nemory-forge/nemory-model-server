@@ -266,11 +266,12 @@ test('a requested Reasoning check waits, shares its result across parallel loads
     }
     assert.deepEqual(status,{state:'complete',request_id:requestId,reused:false});
     assert.equal((await get(detail)).nmsReasoningSource,'runtime_probe');
-    assert.deepEqual((await get(detail)).capabilities.reasoning,boolReasoning);
+    const responsesReasoning={...boolReasoning,responsesEfforts:['none','high']};
+    assert.deepEqual((await get(detail)).capabilities.reasoning,responsesReasoning);
     assert.deepEqual((await (await post({verifyReasoning:true})).json()).reasoningVerification,{state:'complete',reused:true});
     assert.equal(loads,1);assert.equal(verified,1);
     loadedModel.status.value='unloaded';
-    assert.deepEqual((await get('/v1/models')).data[0].capabilities.reasoning,boolReasoning);
+    assert.deepEqual((await get('/v1/models')).data[0].capabilities.reasoning,responsesReasoning);
     assert.deepEqual(createProfileMetadata(f.root)(f.worker,{id}).capabilities.reasoning,boolReasoning);
 
     fs.appendFileSync(f.modelFile,Buffer.from([0]));
@@ -327,7 +328,7 @@ test('list and detail routes return confirmed reasoning without loading or conta
       assert.equal(model.id,id);
       assert.equal(model.nmsGpuSlot,1);
       assert.equal(model.nmsPromptCacheEnabled,true);
-      assert.deepEqual(model.capabilities.reasoning,boolReasoning);
+      assert.deepEqual(model.capabilities.reasoning,{...boolReasoning,responsesEfforts:['none','high']});
     }
     assert.equal(calls.length,4);
   } finally {

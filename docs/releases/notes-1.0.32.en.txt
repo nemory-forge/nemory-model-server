@@ -1,0 +1,3 @@
+- Verify a model's reasoning options from My Models. Confirmed Strata options remain visible after unloading or restarting NMS while the tested profile, model files, chat template, and runtime are unchanged.
+- Send standard `reasoning.effort` with `/v1/responses`, including streaming. NMS advertises supported values for each verified profile in `capabilities.reasoning.responsesEfforts` and rejects unsupported values or conflicting native settings.
+- Tested with tool replay on Qwen4 Orca and GSQ-RCO under Strata and Gemma 4 under llama.cpp. Reasoning output in Responses depends on the runtime. In the tested llama.cpp build, Gemma 4 accepted the setting without returning a separate reasoning item.
