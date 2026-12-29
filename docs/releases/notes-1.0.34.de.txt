@@ -1,0 +1,3 @@
+- Gruppierte Responses-Funktionswerkzeuge werden mit llama.cpp b13805 unterstützt. NMS erhält die ursprünglichen Werkzeugnamen, Namensräume und Aufruf-IDs in JSON-Antworten, Streams und bei der Wiederholung von Werkzeugaufrufen.
+- Die Responses-Eingabezählung verwendet dieselbe Werkzeugumsetzung wie die Generierung. Strata erhält die ursprünglichen Werkzeuggruppen.
+- Mit Qwen4 und Gemma 4 geprüft. Der Test mit Nemory Code V3 umfasste zwei echte Qwen4-Unteragenten und den gezielten Abbruch eines Unteragenten.

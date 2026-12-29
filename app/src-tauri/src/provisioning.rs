@@ -77,6 +77,7 @@ fn provision(payload:&Path,server:&Path,models:&Path,ip:Ipv4Addr)->Result<(),Str
   write_new(target.join("config/api-network.json"),serde_json::to_vec(&json!({"localEnabled":true,"lanEnabled":false,"lanAddress":ip.to_string(),"httpPort":11111,"httpsPort":11112,"internalPort":11113})).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
   write_new(target.join("launcher-v2.ps1"),include_str!("../../network/launcher-v2.ps1")).map_err(|e|e.to_string())?;
   write_new(target.join("network-gateway.cjs"),&crate::network_control::gateway_script()).map_err(|e|e.to_string())?;
+  write_new(target.join("responses-tools.cjs"),include_bytes!("../../network/responses-tools.cjs")).map_err(|e|e.to_string())?;
   write_new(target.join("gpu-runtime.cjs"),include_str!("../../network/gpu-runtime.cjs")).map_err(|e|e.to_string())?;
   write_new(target.join("strata-runtime.cjs"),include_str!("../../network/strata-runtime.cjs")).map_err(|e|e.to_string())?;
   write_new(target.join("strata-token-preflight.py"),include_str!("../../network/strata-token-preflight.py")).map_err(|e|e.to_string())?;

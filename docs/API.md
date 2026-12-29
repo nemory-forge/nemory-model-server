@@ -78,6 +78,8 @@ Ohne `reasoning.effort` gilt das bisherige Verhalten der Laufzeit und des Profil
 
 `responsesEfforts` beschreibt die Annahme der Einstellung. Welche Reasoning-Elemente der Client in der Antwort erhält, hängt vom Responses-Handler der Laufzeit ab.
 
+Für den geprüften llama.cpp-Build b13805 übersetzt NMS gruppierte Responses-Funktionen (`tools[].type: "namespace"`) und ihre Auswahl in einzelne Funktionen. Responses-Aufrufe und Streaming-Ereignisse behalten gegenüber dem Client die ursprünglichen Felder `name` und `namespace`. Die Call-IDs bleiben bei der Wiederholung von Werkzeugaufrufen und -ergebnissen gleich. `/v1/responses/input_tokens` verwendet dieselbe Übersetzung, sofern die Runtime den Zählpfad bereitstellt. Strata erhält die Gruppen im Originalformat.
+
 ## Profilverwaltung und Cache
 
 | Methode und Pfad | Aufgabe |

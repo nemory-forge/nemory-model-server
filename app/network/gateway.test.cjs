@@ -259,6 +259,132 @@ test('Responses maps Codex reasoning only for the selected profile with verified
   }
 });
 
+test('affected llama.cpp adapts grouped Responses tools across JSON, streaming, replay and token counting',async()=>{
+  const {multiGpuHandler}=require('./gateway.cjs');
+  const fakeTool=(name)=>({type:'function',name,description:'Fixture',strict:false,
+    parameters:{type:'object',properties:{value:{type:'number'}}}});
+  const tools=[
+    fakeTool('send_input'),
+    {type:'namespace',name:'group_a',description:'First group',tools:[fakeTool('send_input'),fakeTool('spawn_agent')]},
+    {type:'namespace',name:'group_b',description:'Second group',tools:[fakeTool('send_input')]},
+  ];
+  const requests=[];
+  const backend=http.createServer(async(req,res)=>{
+    const chunks=[];
+    for await (const chunk of req) chunks.push(chunk);
+    const body=JSON.parse(Buffer.concat(chunks));
+    requests.push(body);
+    if (req.url.startsWith('/v1/responses/input_tokens')) {
+      return res.writeHead(200,{'content-type':'application/json'}).end('{"input_tokens":42}');
+    }
+    const items=(body.tools ?? []).filter(tool=>tool.type==='function').map((tool,index)=>({
+      type:'function_call',name:tool.name,id:'fc_'+index,call_id:'call_'+index,arguments:'{"value":42}',
+    }));
+    const response={id:'resp_fixture',status:'completed',output:items,tools:body.tools,tool_choice:body.tool_choice};
+    if (!body.stream) return res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(response));
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    const emit=(type,data)=>res.write('event: '+type+'\r\nid: fixture\r\ndata: '+JSON.stringify({type,...data})+'\r\n\r\n');
+    for (const [index,item] of items.entries()) {
+      const event={output_index:index,item_id:item.id};
+      emit('response.output_item.added',{...event,item:{...item,arguments:''}});
+      emit('response.function_call_arguments.delta',{...event,delta:item.arguments});
+      emit('response.function_call_arguments.done',{...event,name:item.name,arguments:item.arguments});
+      emit('response.output_item.done',{...event,item});
+    }
+    emit('response.completed',{response});
+    res.end();
+  });
+  const port=await listen(backend);
+  const route=await multiGpuHandler([{port,slot:1,build:'b13805'},{port:0,slot:2,build:'b99999'}],{
+    keys:()=>[],headers:()=>({}),info:{},emit:()=>{},
+    proxy:(_,emit,worker)=>handler(port,emit,worker),
+    fetchJson:async backendPort=>({data:[{id:backendPort===port?'legacy':'native',status:{value:'loaded'}}]}),
+    profileMetadata:()=>({nmsReasoningSource:'runtime_probe',
+      capabilities:{reasoning:{parameter:'reasoning_effort',options:['medium']}}}),
+  }).catch(async error=>{await close(backend);throw error});
+  const gateway=http.createServer(route);
+  const base='http://127.0.0.1:'+await listen(gateway);
+  const post=(body,endpoint='/v1/responses')=>fetch(base+endpoint,{
+    method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),
+  });
+  const body={model:'legacy',input:'fixture',tools,parallel_tool_calls:true,
+    reasoning:{effort:'medium'},
+    tool_choice:{type:'function',namespace:'group_b',name:'send_input'}};
+  try {
+    const first=await post(body);
+    assert.equal(first.status,200);
+    const result=await first.json();
+    assert.deepEqual(result.tools,tools);
+    assert.deepEqual(result.tool_choice,body.tool_choice);
+    assert.deepEqual(result.output.map(({name,namespace})=>[name,namespace]),[
+      ['send_input',undefined],['send_input','group_a'],['spawn_agent','group_a'],['send_input','group_b'],
+    ]);
+    const upstream=requests.at(-1);
+    const names=upstream.tools.map(tool=>tool.name);
+    assert.equal(new Set(names).size,4);
+    assert.deepEqual(upstream.tool_choice,{type:'function',function:{name:names[3]}});
+    assert.equal(upstream.parallel_tool_calls,true);
+    assert.equal(upstream.reasoning_effort,'medium');
+    assert.deepEqual(upstream.tools[1],{...tools[1].tools[0],name:names[1],description:'First group\n\nFixture'});
+
+    const output={type:'function_call_output',call_id:result.output[1].call_id,output:'42'};
+    const replay={...body,stream:true,input:[
+      {role:'user',content:'fixture'},result.output[1],output,result.output[3],
+      {type:'function_call_output',call_id:result.output[3].call_id,output:'99'},
+    ],tool_choice:{type:'allowed_tools',mode:'required',tools:[
+      {type:'function',name:'send_input'},{type:'function',name:'send_input',namespace:'group_a'},
+    ]}};
+    const streamed=await post(replay);
+    assert.equal(streamed.status,200);
+    const raw=await streamed.text();
+    assert.match(raw,/id: fixture/);
+    assert.ok(!raw.includes(names[1]));
+    const events=raw.split('\n').filter(line=>line.startsWith('data: ')).map(line=>JSON.parse(line.slice(6)));
+    assert.deepEqual(events.find(event=>event.type==='response.completed').response.output,result.output);
+    const added=events.find(event=>event.type==='response.output_item.added'&&event.output_index===1);
+    const delta=events.find(event=>event.type==='response.function_call_arguments.delta'&&event.output_index===1);
+    const done=events.find(event=>event.type==='response.function_call_arguments.done'&&event.output_index===1);
+    assert.deepEqual(added.item,{...result.output[1],arguments:''});
+    assert.equal(delta.item_id,result.output[1].id);
+    assert.equal(delta.delta,result.output[1].arguments);
+    assert.equal(done.namespace,'group_a');
+    assert.equal(done.name,'send_input');
+    const translated=requests.at(-1);
+    const {namespace,...replayedCall}=result.output[1];
+    assert.deepEqual(translated.input[1],{...replayedCall,name:names[1]});
+    assert.deepEqual(translated.input[2],output);
+    assert.deepEqual(translated.tool_choice,{type:'allowed_tools',allowed_tools:{mode:'required',tools:[
+      {type:'function',function:{name:names[0]}},{type:'function',function:{name:names[1]}},
+    ]}});
+    const counted=await post(replay,'/v1/responses/input_tokens');
+    assert.equal(counted.status,200);
+    assert.deepEqual(await counted.json(),{input_tokens:42});
+    assert.deepEqual(requests.at(-1),translated);
+
+    const historyOnly=await post({model:'legacy',input:replay.input});
+    assert.equal(historyOnly.status,200);
+    await historyOnly.text();
+    assert.equal(requests.at(-1).input[1].name,names[1]);
+    const previous=requests.length;
+    for (const invalid of [
+      {...body,tools:[...tools,fakeTool(names[1])]},
+      {...body,tools:[...tools,tools[1]]},
+      {...body,tool_choice:{type:'function',namespace:'wrong_group',name:'send_input'}},
+    ]) {
+      const rejected=await post(invalid);
+      assert.equal(rejected.status,400);
+      assert.equal((await rejected.json()).error.code,'invalid_responses_tools');
+    }
+    assert.equal(requests.length,previous);
+    const native=await post({...body,model:'native'});
+    assert.equal(native.status,200);
+    await native.text();
+    assert.deepEqual(requests.at(-1).tools,tools);
+  } finally {
+    await Promise.all([close(backend),close(gateway)]);
+  }
+});
+
 test('Responses accepts its terminal events without changing Chat Completions',async()=>{
   const events=[];
   const backend=http.createServer(async(req,res)=>{

@@ -1,0 +1,3 @@
+- Support grouped Responses function tools with llama.cpp b13805. NMS preserves the original tool names, namespaces and call IDs in JSON responses, streams and tool replay.
+- The Responses input token count uses the same tool conversion as generation. Strata receives the original grouped tools.
+- Verified with Qwen4 and Gemma 4, including a Nemory Code V3 test with two real Qwen4 subagents and selective cancellation.

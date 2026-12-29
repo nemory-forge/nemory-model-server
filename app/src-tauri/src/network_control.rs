@@ -79,6 +79,7 @@ pub(crate) fn install(root:&str)->Result<(),String>{
  fs::write(p.join("profile-management.cjs"),include_str!("../../network/profile-management.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("context-settings.json"),include_str!("../../network/context-settings.json")).map_err(|e|e.to_string())?;
  fs::write(p.join("network-gateway.cjs"),gateway_script()).map_err(|e|e.to_string())?;
+ fs::write(p.join("responses-tools.cjs"),include_bytes!("../../network/responses-tools.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("gpu-runtime.cjs"),include_str!("../../network/gpu-runtime.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("strata-runtime.cjs"),include_str!("../../network/strata-runtime.cjs")).map_err(|e|e.to_string())?;
  fs::write(p.join("strata-token-preflight.py"),include_str!("../../network/strata-token-preflight.py")).map_err(|e|e.to_string())?;
@@ -127,6 +128,7 @@ pub(crate) fn sync_discovery(root:&str,replace_helper:bool)->Result<(),String>{
   ("context-settings.json",include_bytes!("../../network/context-settings.json").as_slice()),
   ("model-startup.cjs",include_bytes!("../../network/model-startup.cjs").as_slice()),
   ("network-gateway.cjs",gateway.as_bytes()),
+  ("responses-tools.cjs",include_bytes!("../../network/responses-tools.cjs").as_slice()),
   ("gpu-runtime.cjs",include_bytes!("../../network/gpu-runtime.cjs").as_slice()),
   ("strata-runtime.cjs",include_bytes!("../../network/strata-runtime.cjs").as_slice()),
   ("strata-token-preflight.py",include_bytes!("../../network/strata-token-preflight.py").as_slice()),

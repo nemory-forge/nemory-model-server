@@ -123,7 +123,7 @@ The tested hardware combination is one NVIDIA card and an AMD integrated GPU. Te
 
 ## Releases
 
-Download installers and their matching release notes from [GitHub Releases](https://github.com/nemory-forge/nemory-model-server/releases). The repository keeps the [release notes](docs/releases/) in English and German. See the 1.0.33 notes in [English](docs/releases/notes-1.0.33.en.txt) and [German](docs/releases/notes-1.0.33.de.txt).
+Download installers and their matching release notes from [GitHub Releases](https://github.com/nemory-forge/nemory-model-server/releases). The repository keeps the [release notes](docs/releases/) in English and German. See the 1.0.34 notes in [English](docs/releases/notes-1.0.34.en.txt) and [German](docs/releases/notes-1.0.34.de.txt).
 
 The app checks GitHub Releases for updates starting with version 1.0.21. Fresh installs and upgrades use the same Windows installer. To move from 1.0.20 or earlier, run the latest installer once over the existing installation. For an offline upgrade, keep the matching `.exe.sig` beside the installer. NMS uses that signature to verify the update package. Windows publisher trust is checked separately.
 

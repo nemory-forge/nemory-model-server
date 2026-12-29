@@ -18,14 +18,16 @@ const { verifyIdleReasoning } = require('./check-profile-capabilities.cjs');
 const {contextPath,ContextError,validContext,managementPermission,createContextConfiguration,replacePreset} = require('./profile-context.cjs');
 const {createProfileManagement, ProfileError, labels, record, managePath, duplicatePath, preflightPath, loadStatusPath, cachePath} = require('./profile-management.cjs');
 const {createPromptCache, cacheSession, cacheSessionHeader} = require('./prompt-cache.cjs');
+const {adaptNamespaceTools,needsNamespaceAdapter,ResponsesToolError}=require('./responses-tools.cjs');
 const responsesEndpoints = new Set(['/v1/responses', '/responses']);
+const responsesTokenPaths = new Set(['/v1/responses/input_tokens','/responses/input_tokens']);
 const responsesEffortLevels = ['none','minimal','low','medium','high','xhigh'];
 const anthropicMessagesPath = '/v1/messages';
 const chatCountPath = '/v1/chat/completions/input_tokens';
 const chatCompletionPaths = new Set(['/v1/chat/completions','/chat/completions']);
 const tokenPreflightPath = '/nms/models/token-preflight';
 const tokenReadPaths = new Set(['/apply-template','/tokenize',chatCountPath,'/chat/completions/input_tokens',
-  '/v1/responses/input_tokens','/responses/input_tokens','/v1/messages/count_tokens',tokenPreflightPath]);
+  ...responsesTokenPaths,'/v1/messages/count_tokens',tokenPreflightPath]);
 const inferenceEndpoints = new Set(['/v1/chat/completions', '/chat/completions', '/v1/completions', '/completions', '/completion', '/v1/embeddings', '/embeddings', '/v1/rerank', '/rerank', '/reranking', anthropicMessagesPath, ...responsesEndpoints]);
 const generationEndpoints = new Set([...chatCompletionPaths, ...responsesEndpoints, anthropicMessagesPath, '/v1/completions', '/completions', '/completion']);
 const strataGenerationPaths = new Set([...chatCompletionPaths, ...responsesEndpoints, anthropicMessagesPath]);
@@ -416,7 +418,7 @@ function redactUpstreamError(res, status, trace, code) {
   sendJson(res, status, upstreamErrorBody(trace,code));
 }
 
-async function forwardSse(back, res, trace, inspect, encoded) {
+async function forwardSse(back, res, trace, inspect, encoded, toolAdapter) {
   const decoder = new StringDecoder('utf8');
   const controller = new AbortController();
   const close = () => controller.abort();
@@ -464,6 +466,10 @@ async function forwardSse(back, res, trace, inspect, encoded) {
         if (type === 'response.failed' || type === 'response.cancelled') {
           return fail(upstreamErrorCode(parsed?.response ?? parsed,'upstream_stream_error'));
         }
+        if (toolAdapter?.restoreEvent(parsed,type)) {
+          const metadata=lines.filter(line=>line && !line.startsWith('data:'));
+          frame=metadata.concat('data: '+JSON.stringify(parsed)).join('\n')+'\n\n';
+        }
         if (!terminal && (type === 'response.completed' || type === 'response.incomplete')) {
           inspect(parsed?.response ?? parsed);
           outcome = type === 'response.incomplete' ? 'incomplete' : 'completed';
@@ -507,7 +513,7 @@ async function forwardSse(back, res, trace, inspect, encoded) {
 }
 
 function handler(internalPort, emit = emitApi, worker, profileMetadata, privateKey) {
-  return (req,res,buffered) => {
+  return (req,res,buffered,toolAdapter) => {
     const trace = beginTrace(req,res,emit);
     markWorker(trace,worker);
     const modelList = profileMetadata && req.method === 'GET' && ['/v1/models','/models'].includes(trace.endpoint);
@@ -601,7 +607,8 @@ function handler(internalPort, emit = emitApi, worker, profileMetadata, privateK
         }
       }
       const encoded = h['content-encoding'] && h['content-encoding'] !== 'identity';
-      if ((modelList || redactProperties) && (encoded || h['content-type'] && !String(h['content-type']).toLowerCase().includes('json'))) {
+      const jsonType = String(h['content-type'] || '').toLowerCase().includes('json');
+      if ((modelList || redactProperties) && (encoded || h['content-type'] && !jsonType)) {
         back.resume();
         return redactUpstreamError(res,502,trace,'upstream_response_parse_error');
       }
@@ -612,18 +619,22 @@ function handler(internalPort, emit = emitApi, worker, profileMetadata, privateK
         delete h['content-encoding'];
         res.writeHead(back.statusCode,h);
         res.flushHeaders();
-        void forwardSse(back,res,trace,inspect,encoded);
+        void forwardSse(back,res,trace,inspect,encoded,toolAdapter);
         return;
       }
       back.on('error',failTransport);
-      const jsonType = String(h['content-type'] || '').toLowerCase().includes('json');
+      if (toolAdapter && (encoded || h['content-type'] && !jsonType)) {
+        back.resume();
+        return redactUpstreamError(res,502,trace,'upstream_response_parse_error');
+      }
       if (!encoded && back.statusCode !== 204 && req.method !== 'HEAD'
-          && (modelList || redactProperties || diagnosticRoutes.has(trace.endpoint)) && (jsonType || !h['content-type'])) {
+          && (modelList || redactProperties || toolAdapter || diagnosticRoutes.has(trace.endpoint)) && (jsonType || !h['content-type'])) {
         let chunks = [], size = 0;
+        const responseLimit=toolAdapter?64*1024*1024:limit;
         const collect = chunk => {
-          if (size + chunk.length <= limit) { chunks.push(chunk); size += chunk.length; return; }
+          if (size + chunk.length <= responseLimit) { chunks.push(chunk); size += chunk.length; return; }
           back.off('data',collect);
-          if (modelList || redactProperties) {
+          if (modelList || redactProperties || toolAdapter) {
             chunks=null;
             return redactUpstreamError(res,502,trace,'upstream_response_parse_error');
           }
@@ -639,7 +650,7 @@ function handler(internalPort, emit = emitApi, worker, profileMetadata, privateK
           const body = Buffer.concat(chunks,size);
           let parsed;
           try { parsed = JSON.parse(body); }
-          catch { if (jsonType || modelList || redactProperties) return redactUpstreamError(res,502,trace,'upstream_response_parse_error'); }
+          catch { if (jsonType || modelList || redactProperties || toolAdapter) return redactUpstreamError(res,502,trace,'upstream_response_parse_error'); }
           if (parsed?.error) return redactUpstreamError(res,502,trace,upstreamErrorCode(parsed));
           if (modelList) {
             if (!Array.isArray(parsed?.data)) return redactUpstreamError(res,502,trace,'upstream_response_parse_error');
@@ -651,6 +662,11 @@ function handler(internalPort, emit = emitApi, worker, profileMetadata, privateK
             return sendJson(res,back.statusCode,parsed);
           }
           inspect(parsed);
+          if (toolAdapter?.restoreResponse(parsed)) {
+            delete h['content-length'];
+            res.writeHead(back.statusCode,h);
+            return res.end(JSON.stringify(parsed));
+          }
           res.writeHead(back.statusCode,h);
           res.end(body);
         });
@@ -1345,6 +1361,12 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
 
   function proxyRequest(worker, req, res, bytes, pathname, id, payload) {
     const instance = strata?.lookup(worker,id);
+    let toolAdapter;
+    if (req.method==='POST' && !instance && !strata?.settingsFor(worker,id) && needsNamespaceAdapter(worker) &&
+        (responsesEndpoints.has(pathname) || responsesTokenPaths.has(pathname))) {
+      toolAdapter=adaptNamespaceTools(payload);
+      if (toolAdapter) bytes=Buffer.from(JSON.stringify(toolAdapter.request));
+    }
     if (chatCompletionPaths.has(pathname) && req.method==='POST') {
       const effective=applyReasoningDefault(worker,id,payload);
       if (effective!==payload) bytes=Buffer.from(JSON.stringify(effective));
@@ -1395,7 +1417,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
       if (pathname === '/chat/completions' || pathname === '/responses') req.url = '/v1' + req.url;
       return handler(instance.port,emit,worker,undefined,instance.key)(req,res,bytes);
     }
-    handlers.get(worker.slot)(req,res,bytes);
+    handlers.get(worker.slot)(req,res,bytes,responsesEndpoints.has(pathname) ? toolAdapter : undefined);
   }
 
   function generationRates() {
@@ -2386,7 +2408,9 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
       let worker=route?.worker ?? workers[0];
       markWorker(trace,worker);
       if (!workerAvailable(worker)) throw Error('GPU-Instanz ist beendet.');
-      const responsesEffortRequested = req.method === 'POST' && responsesEndpoints.has(url.pathname) && payload?.reasoning?.effort != null;
+      const responsesEffortRequested = req.method === 'POST' &&
+        (responsesEndpoints.has(url.pathname) || (responsesTokenPaths.has(url.pathname) && needsNamespaceAdapter(worker))) &&
+        payload?.reasoning?.effort != null;
       if (responsesEffortRequested && !route) {
         throw new RoutedRequestError(400,'model_required','Für reasoning.effort muss eine Modell-ID angegeben werden.');
       }
@@ -2397,7 +2421,9 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           ? {nmsReasoningSource:'runtime_probe',capabilities:{reasoning:strata.reasoningFor?.(worker,route.id)}}
           : profileMetadata?.(worker,{id:route.id});
         const effective=translateResponsesEffort(payload,metadata,!!isStrata);
-        return effective===payload ? bytes : Buffer.from(JSON.stringify(effective));
+        if (effective===payload) return bytes;
+        payload=effective;
+        return Buffer.from(JSON.stringify(effective));
       };
       if (req.method==='GET' && url.searchParams.get('autoload')==='false' && ['/props','/slots'].includes(url.pathname)) {
         if (route && strata?.settingsFor(worker,route.id) && !strata.lookup(worker,route.id)) {
@@ -2441,7 +2467,8 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
             };
             res.once('finish',release);
             res.once('close',release);
-            proxyRequest(worker,req,res,bytes,url.pathname,id);
+            const forwardedBody=prepareResponsesBody();
+            proxyRequest(worker,req,res,forwardedBody,url.pathname,id,payload);
           });
         });
       }
@@ -2584,7 +2611,8 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
       }
       if (!res.destroyed) proxyRequest(worker,req,res,forwardedBody,url.pathname,route?.id,payload);
     })().catch(error => {
-      if (error instanceof RoutedRequestError || error instanceof ContextError || error instanceof ProfileError) return sendJson(res,error.status,{error:{code:error.code,message:error.message,details:error.details}});
+      if (error instanceof RoutedRequestError || error instanceof ContextError || error instanceof ProfileError ||
+          error instanceof ResponsesToolError) return sendJson(res,error.status,{error:{code:error.code,message:error.message,details:error.details}});
       if (error instanceof MemoryAdmissionError) return sendJson(res,503,{
         error:{type:'memory_admission',code:error.code,message:error.message,details:error.details}
       });

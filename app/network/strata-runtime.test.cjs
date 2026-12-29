@@ -178,7 +178,7 @@ test('gateway switches between simulated runtimes and keeps the Strata credentia
   };
   let llama = 'loaded', active = false;
   const llamaCalls = [];
-  const worker = {slot:1};
+  const worker = {slot:1,build:'b13805'};
   const json = (res, body) => res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(body));
   worker.port = await listen(http.createServer((req,res) => {
     llamaCalls.push(req.url);
@@ -271,9 +271,13 @@ test('gateway switches between simulated runtimes and keeps the Strata credentia
   const stream = await post('/v1/chat/completions',{model:'study',messages:[{role:'user',content:'test'}],stream:true});
   assert.equal(stream.status,200);
   assert.match(await stream.text(), /data:.*streamed[\s\S]*data: \[DONE\]/);
-  const responses = await post('/responses',{model:'study',input:'test',stream:true});
+  const grouped={model:'study',input:'test',stream:true,tools:[
+    {type:'namespace',name:'fixture_group',tools:[{type:'function',name:'read_fixture'}]},
+  ]};
+  const responses = await post('/responses',grouped);
   assert.equal(responses.status,200);
   assert.match(await responses.text(), /event: response.completed/);
+  assert.deepEqual(seenResponses,grouped);
   const messages = await post('/v1/messages',{model:'study',messages:[{role:'user',content:'test'}],max_tokens:16,stream:true});
   assert.equal(messages.status,200);
   assert.match(await messages.text(), /event: message_stop/);
