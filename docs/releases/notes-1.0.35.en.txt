@@ -1,0 +1,3 @@
+- NMS checks whether llama.cpp can render grouped Responses tools. It applies the namespace adapter when the check cannot confirm native support, without requiring each llama.cpp build number to be added to NMS.
+- Verified with Qwen4 and Gemma 4 on llama.cpp b13810. In Nemory Code V3, two real Qwen4 subagents started, one was cancelled while running, and the main agent correctly attributed the other subagent's result.
+- Enable exact token preflight and verification of the `medium` reasoning option for qualified Qwen4 profiles on Strata Control 0.1.98. Tested with tool replay and restored reasoning history.

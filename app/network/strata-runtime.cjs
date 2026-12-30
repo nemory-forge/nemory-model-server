@@ -26,7 +26,9 @@ const dflashRequired = 'DFlash2 benötigt eine passende Strata-Engine und ein vo
 const qualifiedTokenizeServers = new Map([
   ['0.1.89','982fce94f7ad1fef74da53541b83b0e5ffea039f73ddf2d25cf05f3373539535'],
   ['0.1.97','305586af81b647a666d23f3638978d5dcdf7e45c798b99361eaf78698e2e5a14'],
+  ['0.1.98','09291b9860aec71eec9a098b7031401666ef66119b6ccfdbe44e93ad88411581'],
 ]);
+const usesScopedReasoning=version=>qualifiedTokenizeServers.has(version) && version!=='0.1.89';
 
 function inside(folder, file) {
   const relative = path.relative(folder, file);
@@ -323,7 +325,7 @@ function createReasoningStore(directory) {
         return [resolved,size,mtimeMs,ctimeMs];
       });
       return createHash('sha256').update(JSON.stringify([
-        controlVersion==='0.1.97' ? 2 : 1,worker.device,worker.backend,controlVersion,config.settings,source,stamps,
+        usesScopedReasoning(controlVersion) ? 2 : 1,worker.device,worker.backend,controlVersion,config.settings,source,stamps,
       ])).digest('hex');
     } catch { return undefined; }
   }
@@ -544,7 +546,7 @@ function createStrataRuntime(root, {request, ownsListener}) {
     const preflight = run.arch === 'qwen4exp_q4_lite' && !!tokenizeHash &&
       createHash('sha256').update(fs.readFileSync(server)).digest('hex') === tokenizeHash;
     return {control, components, python, server, run, draftPacks, resourceProfile, nativeQwen4, sourceFile,
-      settings:config.settings, preflight, scopedReasoning:preflight && controlVersion==='0.1.97'};
+      settings:config.settings, preflight, scopedReasoning:preflight && usesScopedReasoning(controlVersion)};
   }
   async function load(worker, id, launch, canceled) {
     if (active) throw Error('Ein NMS-Strata-Prozess läuft bereits.');

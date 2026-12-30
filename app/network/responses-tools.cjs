@@ -12,15 +12,37 @@ class ResponsesToolError extends Error {
   }
 }
 
-// Keep the shim confined to builds confirmed to skip namespace tools.
-const needsNamespaceAdapter=worker=>worker?.build==='b13805';
+const hasNamespace=item=>item?.namespace!=null && item.namespace!=='';
+const hasNamespaceTools=body=>list(body?.tools).some(tool=>tool?.type==='namespace') ||
+  list(body?.input).some(item=>item?.type==='function_call' && hasNamespace(item));
+
+async function probeNamespaceTools(count) {
+  const tool={type:'function',name:'nms_probe',description:'Read the fixture value.',
+    parameters:{type:'object',properties:{}}};
+  const group={type:'namespace',name:'nms_probe_group',description:'Synthetic capability check.'};
+  const base={input:'Read the fixture value.',tool_choice:'auto'};
+  const grouped={...base,tools:[{...group,tools:[tool]}]};
+  const extended={...base,tools:[{...group,tools:[{
+    ...tool,description:tool.description+' Read only.'.repeat(48),
+  }]}]};
+  try {
+    // The count endpoint renders the request without running the model. Use both a
+    // longer schema and a namespace-specific choice to detect silently ignored tools.
+    const results=await Promise.allSettled([
+      count(base),count(grouped),count(extended),
+      count({...grouped,tool_choice:{type:'function',namespace:group.name,name:tool.name}}),
+    ]);
+    if (!results.every(result=>result.status==='fulfilled' &&
+        Number.isSafeInteger(result.value) && result.value>=0)) return false;
+    const [bare,normal,long,selected]=results.map(result=>result.value);
+    return normal>bare && long>normal && selected>bare;
+  } catch { return false; }
+}
 
 function adaptNamespaceTools(body) {
+  if (!hasNamespaceTools(body)) return;
   const tools=list(body?.tools);
   const history=list(body?.input);
-  const hasNamespace=item=>item?.namespace!=null && item.namespace!=='';
-  if (!tools.some(tool=>tool?.type==='namespace') &&
-      !history.some(item=>item?.type==='function_call' && hasNamespace(item))) return;
 
   const aliases=new Map();
   const plain=new Set();
@@ -115,4 +137,4 @@ function adaptNamespaceTools(body) {
   return {request,restoreEvent,restoreResponse};
 }
 
-module.exports={adaptNamespaceTools,needsNamespaceAdapter,ResponsesToolError};
+module.exports={adaptNamespaceTools,hasNamespaceTools,probeNamespaceTools,ResponsesToolError};

@@ -18,9 +18,10 @@ const { verifyIdleReasoning } = require('./check-profile-capabilities.cjs');
 const {contextPath,ContextError,validContext,managementPermission,createContextConfiguration,replacePreset} = require('./profile-context.cjs');
 const {createProfileManagement, ProfileError, labels, record, managePath, duplicatePath, preflightPath, loadStatusPath, cachePath} = require('./profile-management.cjs');
 const {createPromptCache, cacheSession, cacheSessionHeader} = require('./prompt-cache.cjs');
-const {adaptNamespaceTools,needsNamespaceAdapter,ResponsesToolError}=require('./responses-tools.cjs');
+const {adaptNamespaceTools,hasNamespaceTools,probeNamespaceTools,ResponsesToolError}=require('./responses-tools.cjs');
 const responsesEndpoints = new Set(['/v1/responses', '/responses']);
 const responsesTokenPaths = new Set(['/v1/responses/input_tokens','/responses/input_tokens']);
+const isLlamaWorker=worker=>/^b\d+$/.test(worker?.build ?? '');
 const responsesEffortLevels = ['none','minimal','low','medium','high','xhigh'];
 const anthropicMessagesPath = '/v1/messages';
 const chatCountPath = '/v1/chat/completions/input_tokens';
@@ -1044,6 +1045,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     return result;
   };
   const handlers = new Map(workers.map(w => [w.slot, proxy(w.port,emit,w)]));
+  const namespaceCapabilities = new WeakMap();
   function updateRoutes(snapshots, preservedCacheOwners) {
    const next = new Map();
    workers.forEach((worker, i) => {
@@ -1059,6 +1061,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     }
    });
    routes=next;
+   for (const worker of workers) namespaceCapabilities.delete(worker);
    if (!preservedCacheOwners) cacheOwners.clear();
    for (const id of loadProgress.keys()) if (!next.has(id)) loadProgress.delete(id);
    for (const id of reasoningResults.keys()) if (!next.has(id)) reasoningResults.delete(id);
@@ -1359,14 +1362,35 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
     return payload;
   }
 
-  function proxyRequest(worker, req, res, bytes, pathname, id, payload) {
-    const instance = strata?.lookup(worker,id);
-    let toolAdapter;
-    if (req.method==='POST' && !instance && !strata?.settingsFor(worker,id) && needsNamespaceAdapter(worker) &&
-        (responsesEndpoints.has(pathname) || responsesTokenPaths.has(pathname))) {
-      toolAdapter=adaptNamespaceTools(payload);
-      if (toolAdapter) bytes=Buffer.from(JSON.stringify(toolAdapter.request));
+  async function namespaceAdapterFor(worker,id,req,pathname,payload,loaded=false) {
+    if (req.method!=='POST' || (!responsesEndpoints.has(pathname) && !responsesTokenPaths.has(pathname)) ||
+        !isLlamaWorker(worker) || strata?.settingsFor(worker,id) || strata?.lookup(worker,id) ||
+        !hasNamespaceTools(payload)) return;
+    if (id) {
+      let proofs=namespaceCapabilities.get(worker);
+      if (!proofs) namespaceCapabilities.set(worker,proofs=new Map());
+      let proof=proofs.get(id);
+      if (!proof) {
+        const query='?'+new URLSearchParams({model:id,autoload:'false'});
+        proof=(async()=>{
+          if (!loaded && state((await list(worker)).data,id)!=='loaded') return undefined;
+          return probeNamespaceTools(async body=>{
+            const result=await fetchJson(worker.port,'/v1/responses/input_tokens'+query,headers(),{...body,model:id},2000);
+            return result?.input_tokens;
+          });
+        })().catch(()=>undefined);
+        proofs.set(id,proof);
+      }
+      const native=await proof;
+      if (native) return;
+      if (native===undefined && proofs.get(id)===proof) proofs.delete(id);
     }
+    return adaptNamespaceTools(payload);
+  }
+
+  function proxyRequest(worker, req, res, bytes, pathname, id, payload, toolAdapter) {
+    const instance = strata?.lookup(worker,id);
+    if (toolAdapter) bytes=Buffer.from(JSON.stringify(toolAdapter.request));
     if (chatCompletionPaths.has(pathname) && req.method==='POST') {
       const effective=applyReasoningDefault(worker,id,payload);
       if (effective!==payload) bytes=Buffer.from(JSON.stringify(effective));
@@ -2409,7 +2433,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
       markWorker(trace,worker);
       if (!workerAvailable(worker)) throw Error('GPU-Instanz ist beendet.');
       const responsesEffortRequested = req.method === 'POST' &&
-        (responsesEndpoints.has(url.pathname) || (responsesTokenPaths.has(url.pathname) && needsNamespaceAdapter(worker))) &&
+        (responsesEndpoints.has(url.pathname) || (responsesTokenPaths.has(url.pathname) && isLlamaWorker(worker))) &&
         payload?.reasoning?.effort != null;
       if (responsesEffortRequested && !route) {
         throw new RoutedRequestError(400,'model_required','Für reasoning.effort muss eine Modell-ID angegeben werden.');
@@ -2458,6 +2482,9 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           url.searchParams.set('model',id);
           url.searchParams.set('autoload','false');
           req.url = url.pathname + url.search;
+          const forwardedBody=prepareResponsesBody();
+          const toolAdapter=await namespaceAdapterFor(worker,id,req,url.pathname,payload,true);
+          if (res.destroyed) return;
           // Keep the worker locked through the read without counting it as an active chat.
           return await new Promise(resolve => {
             const release = () => {
@@ -2467,8 +2494,7 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
             };
             res.once('finish',release);
             res.once('close',release);
-            const forwardedBody=prepareResponsesBody();
-            proxyRequest(worker,req,res,forwardedBody,url.pathname,id,payload);
+            proxyRequest(worker,req,res,forwardedBody,url.pathname,id,payload,toolAdapter);
           });
         });
       }
@@ -2581,20 +2607,24 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
             }
           }
           if (canceled()) return;
+          const toolAdapter=await namespaceAdapterFor(worker,route.id,req,url.pathname,payload);
+          if (canceled()) return;
           // Claim the request before allowing another request on this worker to switch models.
           holdRequest(worker,res);
           if (wantsStrata && !strata.lookup(worker,route.id)) {
             throw new RoutedRequestError(409,'model_not_loaded','Das Strata-Modell ist nicht geladen.');
           }
-          proxyRequest(worker,req,res,forwardedBody,url.pathname,route.id,payload);
+          proxyRequest(worker,req,res,forwardedBody,url.pathname,route.id,payload,toolAdapter);
         });
       } else if (!route && workers.length===1 && modelPost && inferenceEndpoints.has(url.pathname) &&
           (profileManagement || contextConfiguration || canVerifyReasoning)) {
         // A request without an explicit model can still use the current worker.
-        return await onWorker(worker,()=>{
+        return await onWorker(worker,async()=>{
+          if (res.destroyed) return;
+          const toolAdapter=await namespaceAdapterFor(worker,undefined,req,url.pathname,payload);
           if (res.destroyed) return;
           holdRequest(worker,res);
-          proxyRequest(worker,req,res,bytes,url.pathname,undefined,payload);
+          proxyRequest(worker,req,res,bytes,url.pathname,undefined,payload,toolAdapter);
         });
       }
       const forwardedBody = prepareResponsesBody();
@@ -2609,7 +2639,10 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           if (profile && !['loaded','loading'].includes(current?.status?.value)) await checkOnce(id,profile,worker);
         }
       }
-      if (!res.destroyed) proxyRequest(worker,req,res,forwardedBody,url.pathname,route?.id,payload);
+      if (!res.destroyed) {
+        const toolAdapter=await namespaceAdapterFor(worker,route?.id,req,url.pathname,payload);
+        if (!res.destroyed) proxyRequest(worker,req,res,forwardedBody,url.pathname,route?.id,payload,toolAdapter);
+      }
     })().catch(error => {
       if (error instanceof RoutedRequestError || error instanceof ContextError || error instanceof ProfileError ||
           error instanceof ResponsesToolError) return sendJson(res,error.status,{error:{code:error.code,message:error.message,details:error.details}});

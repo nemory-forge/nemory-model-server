@@ -1,0 +1,3 @@
+- NMS prüft, ob llama.cpp gruppierte Responses-Werkzeuge verarbeitet. Wenn die Prüfung die native Unterstützung nicht bestätigt, nutzt NMS den Namespace-Adapter. Neue llama.cpp-Buildnummern müssen dafür nicht einzeln in NMS eingetragen werden.
+- Mit Qwen4 und Gemma 4 unter llama.cpp b13810 geprüft. In Nemory Code V3 starteten zwei echte Qwen4-Unteragenten. Einer wurde während der Ausführung abgebrochen, und der Hauptagent ordnete das Ergebnis des anderen korrekt zu.
+- Exakter Token-Preflight und Prüfung der Reasoning-Stufe `medium` für qualifizierte Qwen4-Profile unter Strata Control 0.1.98. Mit Werkzeug-Replay und wiederhergestellter Reasoning-Historie getestet.

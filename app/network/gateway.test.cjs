@@ -295,10 +295,18 @@ test('affected llama.cpp adapts grouped Responses tools across JSON, streaming, 
     res.end();
   });
   const port=await listen(backend);
-  const route=await multiGpuHandler([{port,slot:1,build:'b13805'},{port:0,slot:2,build:'b99999'}],{
+  const probes=new Map();
+  const route=await multiGpuHandler([{port,slot:1,build:'b13810'},{port:0,slot:2,build:'b99999'}],{
     keys:()=>[],headers:()=>({}),info:{},emit:()=>{},
     proxy:(_,emit,worker)=>handler(port,emit,worker),
-    fetchJson:async backendPort=>({data:[{id:backendPort===port?'legacy':'native',status:{value:'loaded'}}]}),
+    fetchJson:async(backendPort,pathname,headers,payload)=>{
+      if (pathname.startsWith('/v1/responses/input_tokens?')) {
+        probes.set(backendPort,(probes.get(backendPort)??0)+1);
+        const description=payload.tools?.[0]?.tools?.[0]?.description ?? '';
+        return {input_tokens:backendPort===port ? 20 : 20+description.length};
+      }
+      return {data:[{id:backendPort===port?'legacy':'native',status:{value:'loaded'}}]};
+    },
     profileMetadata:()=>({nmsReasoningSource:'runtime_probe',
       capabilities:{reasoning:{parameter:'reasoning_effort',options:['medium']}}}),
   }).catch(async error=>{await close(backend);throw error});
@@ -380,6 +388,7 @@ test('affected llama.cpp adapts grouped Responses tools across JSON, streaming, 
     assert.equal(native.status,200);
     await native.text();
     assert.deepEqual(requests.at(-1).tools,tools);
+    assert.deepEqual([...probes.values()],[4,4]);
   } finally {
     await Promise.all([close(backend),close(gateway)]);
   }
