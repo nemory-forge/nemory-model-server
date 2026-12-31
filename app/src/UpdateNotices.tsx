@@ -49,7 +49,7 @@ export function UpdateNotices({ appVersion, runtime, strata, appReminder, runtim
     reminder: runtimeReminder,
   });
   if (strata?.installed && strata.updateAvailable && !strata.repairRequired) offers.push({
-    id: ["strata",strata.controlVersion,strata.engineVersion,strata.qwen4Version].join(":"),
+    id: ["strata",strata.controlVersion,strata.engineVersion,strata.qwen4Version,...(strata.glimmerVersion ? [strata.glimmerVersion] : [])].join(":"),
     message: t("Ein Update für Strata ist verfügbar."),
     reminder: strataReminder,
   });

@@ -28,7 +28,9 @@ import { modelType, fileBadges, quantizationHint, catalogCapabilities, catalogCa
 
 const OfflineGuide = lazy(() => import("./OfflineGuide"));
 type ApiKeyEntry = {id:string;name:string;profileManagement?:boolean;advancedProfileManagement?:boolean};
-type Profile = { runtime?: ProfileRuntime | null; embeddedTemplate?:boolean; gpuSlot?:number|null; gpuAssignmentMissing?:boolean; slotBusy?:boolean|null; id: string; displayName?: string | null; quantization?: string | null; state: string; path: string | null; size: number | null; fileMissing?: boolean; configuredContext: number | null; loadedContext: number | null; modelContext: number | null; meta: { n_params?: number; ftype?: string } | null; reported?: ReportedCapabilities | null; confirmedCapabilities?: ConfirmedCapabilities | null; reasoningDefault?: ReasoningValue | null; configuredProjectorPresent?:boolean|null;configuredProjector?: string | null; loadedMemory?: LoadedMemory | null; modelUsage?: ModelUsage | null; strataPlacement?: StrataPlacement | null; strataControlPid?: number | null; promptCacheOnDisk?: boolean | null };
+type ModelFileRole = "main"|"splitPart"|"projector"|"draft"|"ple"|"controlVector"|"auxiliary"|"unsupported";
+type ModelFileIssue = {role:ModelFileRole;path:string;blocking:boolean};
+type Profile = { runtime?: ProfileRuntime | null; embeddedTemplate?:boolean; gpuSlot?:number|null; gpuAssignmentMissing?:boolean; slotBusy?:boolean|null; id: string; displayName?: string | null; quantization?: string | null; state: string; path: string | null; size: number | null; fileMissing?: boolean; modelFileIssues?: ModelFileIssue[]; configuredContext: number | null; loadedContext: number | null; modelContext: number | null; meta: { n_params?: number; ftype?: string } | null; reported?: ReportedCapabilities | null; confirmedCapabilities?: ConfirmedCapabilities | null; reasoningDefault?: ReasoningValue | null; configuredProjectorPresent?:boolean|null;configuredProjector?: string | null; loadedMemory?: LoadedMemory | null; modelUsage?: ModelUsage | null; strataPlacement?: StrataPlacement | null; strataControlPid?: number | null; promptCacheOnDisk?: boolean | null };
 type GpuActivity = {gpuPercent:number;vramUsedMiB:number;vramTotalMiB:number};
 type ModelPhase = "loading" | "unloading";
 type ModelActivity = {working:boolean; phase?:ModelPhase; rates:LiveRate[]};
@@ -49,13 +51,13 @@ type NetworkSettings = { localEnabled: boolean; lanEnabled: boolean; lanAddress:
 type Snapshot = { http: boolean; https: boolean; routerAvailable: boolean; runtimeMissing?: boolean; apiKeyEnabled: boolean | null; apiAvailable: boolean; keyExists: boolean; info: { version?: string; build?: string; gpus?: ActiveGpu[]; gpuMode?: GpuMode; capabilities?: {schemaVersion?: number} } | null; profiles: Profile[]; portConflict?:string|null; gatewayStartedAt?: string | null };
 type Network = { ips: string[]; rules: { name: string; enabled: boolean; direction: string; action: string; profile: string; port: string; remote: string[] }[] };
 type LocalMetadata = {strata?:{family:string|null; model:string|null}|null;gguf:Record<string,string|number>;template?:Partial<Record<CatalogCapability, boolean>>;source:{repo:string;pipeline:string|null;revision:string;tags?:string[]}|null};
-type HubFile = {path:string;size:number;sha256:string|null};
+type HubFile = {path:string;size:number;sha256:string|null;role?:ModelFileRole};
 type HubDetail = HubCard & {id:string;revision:string;gated:boolean|string|null;pipeline:string|null;card:Record<string,unknown>|null;tags:string[]|null;gguf:{architecture:string|null;total:number|null;context_length:number|null}|null;files:HubFile[];limitReached:boolean};
 type PackagePlan = {repo:string;revision:string;modelFile:string;projectorFile:string|null;externalWeights?:string[];strataProfile?:boolean;modelRoot:string;serverRoot:string;verifiedFiles?:boolean};
 type PackageJob = {id:string;modelRoot:string;transferId:string|null;repo:string;revision:string;modelFile:string;projectorFile:string|null;externalWeights?:string[];strataProfile?:boolean;status:string;currentFile:string|null;completed:number;total:number;message:string;verificationRead?:number;verificationTotal?:number;verificationBytesPerSecond?:number|null};
 type BulkPreview = {configSha256:string;plan:{add:{path:string;id:string;typeUnknown:boolean}[];skipped:{path:string;reason:string}[]}};
 type PromptCacheStatus = {limitMiB:number;totalBytes:number;profileCount:number;profiles:{id:string;bytes:number;path:string|null}[]};
-type PendingDownload = {repo:string;revision:string;file:string;target:string;downloaded:number;total:number};
+type PendingDownload = {repo:string|null;revision:string|null;file:string;target:string;downloaded:number;total:number|null;resumable:boolean;partialExists:boolean;metadataExists:boolean;finalExists:boolean};
 type DownloadJob = {id:string;repo:string;revision:string;file:string;packageFile:boolean;status:string;downloaded:number;total:number;message:string;target:string;bytesPerSecond?:number};
 const activeTransfer = (status:string) => ["preparing","downloading","verifying","registering","pausing","cancelling"].includes(status);
 const pathKey = (value:string) => value.replace(/\\/g,"/").replace(/^\/\/\?\//,"").replace(/\/+$/,"").toLowerCase();
@@ -64,8 +66,10 @@ const samePlan = (first:Omit<PackagePlan,"serverRoot">,second:PackagePlan) =>
   packageTarget(first)===packageTarget(second) && first.revision===second.revision && first.projectorFile===second.projectorFile &&
   !!first.strataProfile===!!second.strataProfile&&JSON.stringify(first.externalWeights??[])===JSON.stringify(second.externalWeights??[]);
 const sameFile = (pending:PendingDownload,job:DownloadJob) =>
-  pending.repo===job.repo && pending.file===job.file && pending.revision===job.revision && pathKey(pending.target)===pathKey(job.target);
-type RemovalPlan = {modelPath:string;profiles:string[];files:string[]};
+  pathKey(pending.target)===pathKey(job.target);
+type RemovalPlan = {modelPath:string;profiles:string[];files:string[];retainedFiles?:string[];retainedFolders?:string[];missingFiles?:string[]};
+const fileRoleLabel = (role:ModelFileRole) => ({main:t("Hauptdatei"),splitPart:t("Modellteil"),projector:t("Vision-Zusatzdatei"),
+  draft:t("Draft-Modell"),ple:t("PLE-/n-Gram-Datei"),controlVector:t("Steuervektor"),auxiliary:t("Zusatzdatei"),unsupported:t("Unbekannte Datei")}[role]);
 type HubPage = {models:HubModel[];nextCursor:string|null};
 type HubSearch = {query:string;task:string|null;author:string|null;sort:string;format?:"strata"};
 const searchHubPage = ({format,task,...search}:HubSearch,cursor:string|null) => format==="strata"
@@ -80,7 +84,7 @@ const tabs: { name: Tab; icon: typeof Server }[] = [
   { name:"Übersicht", icon:LayoutGrid }, { name:"Meine Modelle", icon:Boxes }, { name:"Modellkatalog", icon:Globe2 }, { name:"Downloads", icon:Download }, { name:"API & Zugang", icon:KeyRound }, { name:"Monitoring", icon:Activity }, { name:"Einstellungen", icon:Settings }, { name:"Handbuch", icon:BookOpen },
 ];
 const label = (s: string) => ({loaded:t("Geladen"), unloaded:t("Nicht geladen"), loading:t("Lädt"), unloading:t("Entlädt"), sleeping:t("Ruhezustand"),unknown:t("Unbekannt")}[s] ?? s);
-const downloadLabel = (s:string) => ({preparing:t("Wird vorbereitet"),downloading:t("Lädt"),verifying:t("Prüft SHA-256"),pausing:t("Wird pausiert"),paused:t("Pausiert"),cancelling:t("Wird abgebrochen"),cancelled:t("Abgebrochen"),registering:t("Modell wird hinzugefügt"),registration_pending:t("Einrichtung ausstehend"),complete:t("Geprüft und fertig"),error:t("Fehler")}[s] ?? s);
+const downloadLabel = (s:string) => ({preparing:t("Wird vorbereitet"),downloading:t("Lädt"),verifying:t("Prüft SHA-256"),pausing:t("Wird pausiert"),paused:t("Pausiert"),cancelling:t("Wird abgebrochen"),cancelled:t("Abgebrochen"),registering:t("Modell wird hinzugefügt"),registration_pending:t("Dateien geprüft · Einrichtung ausstehend"),complete:t("Dateien geprüft"),error:t("Fehler")}[s] ?? s);
 const gb = (n: number | null) => n == null ? t("Unbekannt") : `${(n / 1024 ** 3).toFixed(2)} GiB`;
 const transferSpeed = (bytesPerSecond: number) => {
   const useMiB = bytesPerSecond >= 1024 ** 2;
@@ -585,9 +589,11 @@ function App() {
   useEffect(()=>{if(!setupReady||!modelRoot)return;let live=true;setStorage(null);setStorageError("");const poll=()=>{void invoke<{available:number;total:number}>("model_storage",{modelRoot}).then(value=>{if(live){setStorage(value);setStorageError("")}}).catch(e=>{if(live){setStorage(null);setStorageError(String(e))}})};const first=setTimeout(poll,400);const interval=setInterval(poll,15000);return()=>{live=false;clearTimeout(first);clearInterval(interval)}},[modelRoot,setupReady]);
   const storageInfo=<p className="storage-info">{t("Freier Speicherplatz im Modellordner:")}{" "}{storage?t("{0} von {1}", [gb(storage.available), gb(storage.total)]):storageError||t("Wird ermittelt …")}</p>;
   const [pendingDownloads,setPendingDownloads]=useState<PendingDownload[]>([]);
+  const [pendingDownloadError,setPendingDownloadError]=useState("");
+  const pendingSequence=useRef(0);
   const [projector,setProjector]=useState("");
   const [ngramFile,setNgramFile]=useState("");
-  type LocalModelFile = {path:string;size:number;modelTask?:string|null;infoError?:boolean};
+  type LocalModelFile = {path:string;size:number;modelTask?:string|null;infoError?:boolean;role?:ModelFileRole;llamaFileIssues?:ModelFileIssue[];sameDownloadFiles?:string[];sameDownloadFileCount?:number};
   const [modelScan,setModelScan]=useState<{root:string;files:LocalModelFile[];error:string}|null>(null);
   const [scanningModelRoot,setScanningModelRoot]=useState<string|null>(null);
   const scanSequence=useRef(0);
@@ -612,8 +618,10 @@ function App() {
   },[modelRoot]);
   useEffect(()=>{if(tab==="Meine Modelle"&&modelRoot)void scanFiles()},[tab,modelRoot,scanFiles]);
   const normalizePath=(v:string)=>v.replace(/\\/g,"/").replace(/^\/\/\?\//,"").toLowerCase();
-  const localProjectors = localFiles.filter(file => isVisionProjector(file.path));
-  const unusedFiles = localFiles.filter(file => !isAuxiliaryModelFile(file.path) && !/-(?!00001-)\d{5}-of-\d{5}\.gguf$/i.test(file.path) &&
+  const duplicateDownloadHint=(file:LocalModelFile|undefined)=>!!file?.sameDownloadFileCount&&
+    <small title={file.sameDownloadFiles?.join("\n")}>{t("Weitere Dateien mit derselben gespeicherten SHA-256-Prüfsumme ({0})",[file.sameDownloadFileCount])}</small>;
+  const localProjectors = localFiles.filter(file => file.role ? file.role==="projector" : isVisionProjector(file.path));
+  const unusedFiles = localFiles.filter(file => (file.role ? file.role==="main" : !isAuxiliaryModelFile(file.path) && !/-(?!00001-)\d{5}-of-\d{5}\.gguf$/i.test(file.path)) &&
     !data?.profiles.some(profile => profile.path && normalizePath(profile.path) === normalizePath(file.path)));
   const supportsNgramSelection=istaPackage.models.some(model => normalizePath(selectedFile).split("/").pop()===model.path.toLowerCase());
   useEffect(()=>{
@@ -692,15 +700,38 @@ function App() {
       setNotice("");setError(String(error));logAction(String(error));
     } finally {setBusy(false);}
   };
-  useEffect(()=>{if(tab==="Downloads")void invoke<PendingDownload[]>("pending_downloads",{modelRoot}).then(setPendingDownloads).catch(()=>setPendingDownloads([]))},[tab,modelRoot,pendingTransfers]);
+  const scanPendingDownloads=useCallback(async()=>{
+    const request=++pendingSequence.current;
+    try {
+      const files=modelRoot?await invoke<PendingDownload[]>("pending_downloads",{modelRoot}):[];
+      if(request===pendingSequence.current){setPendingDownloads(files);setPendingDownloadError("");}
+    } catch(error) {
+      if(request===pendingSequence.current){setPendingDownloads([]);setPendingDownloadError(String(error));}
+    }
+  },[modelRoot]);
+  useEffect(()=>{
+    if(tab==="Downloads")void scanPendingDownloads();
+    return ()=>{pendingSequence.current++};
+  },[tab,scanPendingDownloads,pendingTransfers]);
   const resumePending=async(p:PendingDownload)=>{
-    if(downloadStarting)return;
+    if(downloadStarting||!p.resumable||!p.repo||!p.revision)return;
     setDownloadStarting(true);setError("");
     try {
       await invoke("start_download",{repo:p.repo,revision:p.revision,file:p.file,modelRoot,hfToken:hfToken.trim()||null,serverRoot:root});
       await pollDownloads();
     } catch(e) {setError(String(e));}
     finally {setDownloadStarting(false);}
+  };
+  const discardPending=async(expected:PendingDownload)=>{
+    if(!await confirmAction(t("Downloadrest dauerhaft entfernen?\n\n{0}\n\nFertige Modelldateien bleiben erhalten.",[expected.target])))return;
+    try {
+      const message=await invoke<string>("discard_pending_download",{modelRoot,expected});
+      setNotice(t(message));
+      await Promise.all([scanPendingDownloads(),pollDownloads(),refreshStorage()]);
+    } catch(error) {
+      setError(String(error));
+      await scanPendingDownloads();
+    }
   };
 
   useEffect(()=>{if(!setupReady||!root||!modelRoot)return;let stopped=false;const reconcile=()=>{void invoke<string[]>("reconcile_auto_models",{serverRoot:root,modelRoot}).then(messages=>{const ready=messages.filter(m=>m.startsWith("Modell automatisch hinzugefügt:"));if(!stopped&&messages.length){setNotice(messages.join(" "));if(ready.length)void refresh()}}).catch(()=>{})};reconcile();const timer=setInterval(reconcile,30000);return()=>{stopped=true;clearInterval(timer)}},[root,modelRoot,setupReady]);
@@ -772,15 +803,17 @@ function App() {
     finally {setDownloadStarting(false);}
   };
   const cancelPackage=(id:string,cancel:boolean)=>void invoke("pause_package",{id,cancel}).then(pollDownloads).catch(e=>setError(String(e)));
-  const dismissPackage=async(plan:PackagePlan,id?:string)=>{
-    if(!await confirmAction(t("Paketfortsetzung aus der Liste entfernen? Bereits heruntergeladene Dateien und Teildateien bleiben erhalten.")))return;
+  const dismissPackage=async(plan?:PackagePlan,id?:string)=>{
+    if(plan&&!await confirmAction(t("Paketfortsetzung aus der Liste entfernen? Bereits heruntergeladene Dateien und Teildateien bleiben erhalten.")))return;
     try {
       if(id)await invoke("dismiss_package",{id});
-      setPackagePlans(items=>items.filter(item=>!samePlan(item,plan)));
+      if(plan)setPackagePlans(items=>items.filter(item=>!samePlan(item,plan)));
       await pollDownloads();
     } catch(e) {setError(String(e));}
   };
   const controlDownload=(action:string,id:string)=>void invoke(action,{id}).then(pollDownloads).catch(e=>setError(String(e)));
+  const downloadHistory=packageJobs.filter(job=>job.status==="complete").length
+    +downloadJobs.filter(job=>!job.packageFile&&job.status==="complete").length;
 
   const refresh = useCallback(async () => {
     if(!root)return;
@@ -871,9 +904,12 @@ function App() {
     try{
       const plan=await invoke<RemovalPlan>("prepare_model_removal",{serverRoot:root,modelRoot,id});
       const profileOnly=plan.files.length===0;
+      const retained=[...(plan.retainedFiles??[]),...(plan.retainedFolders??[])];
       const details=profileOnly
         ? t("Die Modelldatei fehlt ({0}). Nur der Profileintrag {1} wird entfernt.",[plan.modelPath,plan.profiles.join(", ")])
-        : t("Modell dauerhaft von der Festplatte löschen?\n\nDateien:\n{0}\n\nDiese Serverprofile werden ebenfalls entfernt:\n{1}\n\nGeladene Profile dieser Datei werden vorher entladen. Laufende Anfragen an diese Profile müssen zuerst abgeschlossen sein. Vision-Zusatzdateien bleiben erhalten. Dieser Vorgang lässt sich nicht rückgängig machen.",[plan.files.join("\n"),plan.profiles.join(", ")]);
+        : t("Modell dauerhaft von der Festplatte löschen?\n\nDateien:\n{0}\n\nDiese Serverprofile werden ebenfalls entfernt:\n{1}\n\nGeladene Profile dieser Datei werden vorher entladen. Laufende Anfragen an diese Profile müssen zuerst abgeschlossen sein. Dieser Vorgang lässt sich nicht rückgängig machen.",[plan.files.join("\n"),plan.profiles.join(", ")])
+          +(retained.length?t("\n\nDiese Zusatzdateien und Ordner bleiben erhalten:\n{0}",[retained.join("\n")]):"")
+          +(plan.missingFiles?.length?t("\n\nDiese Modellteile fehlen bereits:\n{0}",[plan.missingFiles.join("\n")]):"");
       if(!await confirmAction(details,t(profileOnly?"Verwaistes Profil entfernen?":"Modell endgültig löschen?"),t(profileOnly?"Profil entfernen":"Modell löschen")))return;
       setNotice(profileOnly?t("Profil wird entfernt …"):t("Modell und zugehörige Profile werden entfernt …"));
       const message=await invoke<string>("remove_model",{serverRoot:root,modelRoot,id,expected:plan});
@@ -1145,6 +1181,61 @@ function App() {
     : samples.some(sample=>sample.phase === "prefill" || (sample.promptTokensPerSecond ?? 0) > 0) ? "Prompt wird verarbeitet"
     : "Anfrage läuft") : monitorIdle;
   const sidebarLampLabel = t(modelActive ? "Modell arbeitet" : "Keine Modellaktivität");
+  const renderDownloadRows=(history:boolean)=><>
+      {[
+        ...packageJobs.filter(job=>(job.status==="complete")===history).map(job=>({job,plan:packagePlans.find(plan=>samePlan(job,plan))})),
+        ...(history?[]:packagePlans.filter(plan=>!packageJobs.some(job=>samePlan(job,plan))).map(plan=>({job:undefined,plan}))),
+      ].map(({job,plan})=>{
+        const item=job??plan!;
+        const transfer=job?.transferId?downloadJobs.find(file=>file.id===job.transferId):undefined;
+        const status=job?.status;
+        const verificationTotal=status==="verifying" ? job?.verificationTotal : undefined;
+        const active=!!status&&activeTransfer(status);
+        const setupPending=status==="registration_pending" || !status&&plan?.verifiedFiles;
+        const resumable=plan&&(!status||["paused","cancelled","error","registration_pending"].includes(status));
+        return <div key={job?.id??packageTarget(item)} className="access-card package-progress">
+          <div className="eyebrow">{t("MODELLPAKET")}</div><h2>{item.repo}</h2><p>{item.modelFile}</p>
+          {job&&<>
+            <p>{active ? <BadgeProgress label={downloadLabel(job.status)}/> : downloadLabel(job.status)}{job.total > 0 && <> · {job.completed} / {job.total}{" "}{t("Dateien")}</>}</p>
+            {job.currentFile&&<p>{t("Aktuelle Datei:")}{" "}{job.currentFile}</p>}
+            <p>{errorText(job.message,language)}</p>
+            {transfer&&<><progress max={transfer.total||1} value={transfer.downloaded}/><p>{downloadProgress(transfer)}</p></>}
+            {!!verificationTotal&&<><progress aria-label={downloadLabel(job.status)} max={verificationTotal} value={job.verificationRead??0}/><p>{gb(job.verificationRead??0)} / {gb(verificationTotal)}{job.verificationBytesPerSecond != null && <> · {t("Prüftempo {0}", [transferSpeed(job.verificationBytesPerSecond)])}</>}</p></>}
+            {["preparing","downloading","verifying"].includes(job.status)&&<div className="buttons">
+              <button className="button" onClick={()=>cancelPackage(job.id,false)}>{t("Paket pausieren")}</button>
+              <button className="button" onClick={()=>cancelPackage(job.id,true)}>{t("Paket abbrechen")}</button>
+            </div>}
+          </>}
+          {resumable&&<>
+            <p>{t(setupPending?"Für die Einrichtung werden die lokalen Paketdateien erneut geprüft.":"Das Paket kann fortgesetzt werden. Bereits vorhandene Dateien werden erneut anhand ihrer Prüfsumme geprüft.")}</p>
+            <div className="buttons">
+              <button className="button" disabled={downloadStarting||downloadSlotsFull} onClick={()=>void startPackage(plan,!!setupPending)}>{t(setupPending?"Einrichtung erneut versuchen":"Paket fortsetzen")}</button>
+              {(setupPending||!status)&&plan.strataProfile&&!isNativeStrata(plan.modelFile)&&<button className="button" disabled={downloadStarting||downloadSlotsFull}
+                onClick={()=>void startPackage({...plan,strataProfile:false},true)}>{t("Mit llama.cpp einrichten")}</button>}
+              <button className="button" onClick={()=>void dismissPackage(plan,job?.id)}>{t("Aus Liste entfernen")}</button>
+            </div>
+          </>}
+          {job&&!active&&!resumable&&<button className="button" onClick={()=>void dismissPackage(undefined,job.id)}>{t("Aus Liste entfernen")}</button>}
+        </div>;
+      })}
+      {downloadJobs.filter(job=>!job.packageFile&&(job.status==="complete")===history).map(job=>{
+        const pending=pendingDownloads.find(item=>sameFile(item,job));
+        return <div key={job.id} className="access-card">
+          <b>{job.file}</b><p>{job.repo} · {downloadLabel(job.status)} · {downloadProgress(job)}</p>
+          <progress max={job.total||1} value={job.downloaded}/><p>{job.message?errorText(job.message,language):" "}</p><p className="path">{job.target}</p>
+          {job.status==="downloading"&&<div className="buttons">
+            <button className="button" onClick={()=>controlDownload("pause_download",job.id)}>{t("Pausieren")}</button>
+            <button className="button" onClick={()=>controlDownload("cancel_download",job.id)}>{t("Abbrechen")}</button>
+          </div>}
+          {!activeTransfer(job.status)&&<div className="buttons">
+            {pending?.resumable&&<button className="button" disabled={downloadStarting||downloadSlotsFull} onClick={()=>void resumePending(pending)}>{t("Fortsetzen")}</button>}
+            {pending&&<button className="button" disabled={downloadStarting||activeDownloads>0} onClick={()=>void discardPending(pending)}>{t("Downloadrest verwerfen")}</button>}
+            <button className="button" onClick={()=>controlDownload("dismiss_download",job.id)}>{t("Aus Liste entfernen")}</button>
+          </div>}
+        </div>;
+      })}
+  </>;
+
   return <main className="shell"><aside className="sidebar"><div className="brand"><svg className="brand-logo" viewBox="0 0 512 512" aria-hidden="true" onContextMenu={e=>e.preventDefault()} onDragStart={e=>e.preventDefault()}><rect x="16" y="16" width="480" height="480" rx="112" fill="#1b1b1b"/><path d="M94 134h64l112 151V134h59v244h-60L153 222v156H94z" fill="#f68a17"/><rect x="347" y="157" width="84" height="78" rx="15" fill="#f68a17"/><rect x="347" y="248" width="84" height="78" rx="15" fill="#f68a17"/><circle cx="370" cy="196" r="7" fill="#1b1b1b"/><circle cx="370" cy="287" r="7" fill="#1b1b1b"/><path d="M388 196h23M388 287h23" stroke="#1b1b1b" strokeWidth="9" strokeLinecap="round"/></svg><div><b>Nemory</b><small>Model Server</small></div></div><div className="nav-label">Dashboard</div><nav>{tabs.map(({name,icon:Icon})=><button key={name} className={tab===name?"nav active":"nav"} onClick={()=>{setGuideSection(null);if(name==="Monitoring"){setMonitorView("live");setMonitorRequest("");}setTab(name)}}><Icon size={18}/>{t(name)}</button>)}</nav><div className="side-bottom"><div><b>{t("Lokaler Server")}</b><small className={"side-state "+sidebarTone} role="status"><i className="side-dot" aria-hidden="true"/><i className={modelActive ? "side-lamp working" : "side-lamp"} role="img" aria-label={sidebarLampLabel} title={sidebarLampLabel}/>{sidebarStatus}</small></div></div></aside>
     <section className={`content ${tab==="Modellkatalog"||tab==="Meine Modelle"?"model-workspace":""}`}>{confirmation&&<ConfirmDialog {...confirmation} onAnswer={answerConfirmation}/>}
     {tab==="API & Zugang" && editedApiKey && <ApiKeySettingsDialog key={editedApiKey.id}
@@ -1207,7 +1298,7 @@ function App() {
         </> : <div className="access-card gpu-model-slot">
           {loaded && <p>{profileDisplayLabel(loaded)} · {profileRuntimeName(loaded.runtime)} · {label(loaded.state)}{loaded.loadedContext != null &&
             <> · {t("Aktiver Kontext:")} {contextTokenCount(loaded.loadedContext)}</>}</p>}
-          <div className="model-controls"><select value={current?.id ?? ""} onChange={e=>setSelected(e.target.value)} disabled={!data?.profiles.length}>{!data?.profiles.length && <option>{t("Keine Profile verfügbar")}</option>}{data?.profiles.map(p=><option key={p.id} value={p.id} title={p.id}>{profileDisplayLabel(p)} · {profileRuntimeName(p.runtime)}</option>)}</select><button className="button" disabled={busy||!current||current.state==="loaded"} onClick={()=>void run("model_action","load")}><Play size={15}/>{" "}{t("Laden")}</button><button className="button" disabled={busy||!current||!(["loaded","sleeping"].includes(current.state))} onClick={()=>void run("model_action","unload")}><Square size={15}/>{" "}{t("Entladen")}</button><span className="status"><i className={current?.state==="loaded"?"dot on":"dot"}/>{current?label(current.state):t("Unbekannt")}</span></div>
+          <div className="model-controls"><select value={current?.id ?? ""} onChange={e=>setSelected(e.target.value)} disabled={!data?.profiles.length}>{!data?.profiles.length && <option>{t("Keine Profile verfügbar")}</option>}{data?.profiles.map(p=><option key={p.id} value={p.id} title={p.id}>{profileDisplayLabel(p)} · {profileRuntimeName(p.runtime)}</option>)}</select><button className="button" disabled={busy||!current||current.state==="loaded"||current.modelFileIssues?.some(issue=>issue.blocking)} onClick={()=>void run("model_action","load")}><Play size={15}/>{" "}{t("Laden")}</button><button className="button" disabled={busy||!current||!(["loaded","sleeping"].includes(current.state))} onClick={()=>void run("model_action","unload")}><Square size={15}/>{" "}{t("Entladen")}</button><span className="status"><i className={current?.state==="loaded"?"dot on":"dot"}/>{current?label(current.state):t("Unbekannt")}</span></div>
         </div>}
       </div>
       <div className="divider"/><div className="section-title"><div><h2 id="server-status-heading">{t("Serverstatus")}</h2><p>{t("Zuletzt aktualisiert:")}{" "}{last?.toLocaleTimeString(getAppLanguage()) ?? t("noch nicht verfügbar")}</p></div></div><section className="info-card" aria-labelledby="server-status-heading">
@@ -1230,7 +1321,7 @@ function App() {
         <small>{t("Gespeicherte Caches: {0} von {1}", [cacheSize(promptCache.totalBytes/1024**2),cacheSize(promptCache.limitMiB)])}</small>
         <button className="button" disabled={cacheBusy||!promptCache.totalBytes} onClick={()=>void clearPromptCache()}>{t("Alle Caches löschen")}</button>
       </div>}
-    </div><div className="profile-layout"><div className="profiles" tabIndex={0} role="region" aria-label={t("Meine Modelle – scrollbar")}>{data?.profiles.map(p=><button key={p.id} className={`profile ${current?.id===p.id?"chosen":""}`} onClick={()=>{setSelected(p.id);if(libraryDetailRef.current)libraryDetailRef.current.scrollTop=0}}><div className="model-icon"><Boxes size={18}/></div><div><b title={p.id}>{profileDisplayLabel(p)}</b><small>{profileRuntimeName(p.runtime)} · {gb(p.size)} · {label(p.state)}</small></div><ChevronRight size={16}/></button>) ?? <div className="empty">{t("Keine Verbindung zum Server.")}</div>}</div><div className="library-detail" ref={libraryDetailRef} tabIndex={0} role="region" aria-label={t("Meine Modelldetails – scrollbar")}>{current && <div className="detail"><div className="eyebrow">{t("PROFILDETAILS")}</div><div className="model-detail-heading"><h2>{profileDisplayLabel(current)}</h2><button className="icon-button model-gear" title={t("Modelleinstellungen")} aria-label={t("Einstellungen für {0}", [current.id])} disabled={busy} onClick={()=>void openProfileSettings(current.id)}><Settings size={18}/></button></div><span className="pill"><i className={current.state==="loaded"?"dot on":"dot"}/>{current.fileMissing?t("Modelldatei fehlt"):current.gpuAssignmentMissing?t("GPU neu zuordnen"):label(current.state)}</span>{profileSettings?.id===current.id && <ModelSettingsDialog serverRoot={root} offline={!data?.apiAvailable} reasoningCapability={current.confirmedCapabilities?.reasoning} cachePath={currentPromptCache?.path} gpuChoices={activeGpuMode==="separate"?activeGpuWorkers:undefined} sharedGpuChoices={activeGpuMode==="shared"?activeGpuWorkers:undefined} id={profileSettings.id} original={profileSettings.original} draft={profileSettings.draft} busy={busy} error={errorText(profileError,language)} draftProgress={draftProgress} projectors={localProjectors.map(f=>f.path)} modelContext={typeof localContext==="number"?localContext:current.modelContext} loadedContext={current.loadedContext} moe={local?.gguf && architecture ? Number(experts)>0 : undefined} visionLikely={current.reported?.vision===true||local?.source?.pipeline==="image-text-to-text"} onChange={draft=>{setProfileError("");setProfileSettings({...profileSettings,draft})}} onSave={()=>void saveProfileSettings()} onClose={()=>{if(!busy){setProfileSettings(null);setProfileError("")}}}/>}<div className="facts"><span>{t(current.path&&isNativeStrata(current.path)?"Modellname (Strata)":ggufName?"Modellname (GGUF)":"Modellname (Dateiname)")}</span><b>{local?.strata?.model ?? ggufName ?? modelFileName ?? t("Unbekannt")}</b>{ggufVendor && <><span>{t("Anbieter (GGUF)")}</span><b>{ggufVendor}</b></>}{local?.strata?.family ? <><span>{t("Modellfamilie (Strata)")}</span><b>{local.strata.family}</b></> : architecture && <><span>{t("Modellfamilie (GGUF)")}</span><b>{architecture}</b></>}{localType && localType.tone!=="unknown" && <><span>{t("Modelltyp (Hugging Face)")}</span><b>{localType.label}</b></>}{localSource?.repo && <><span>{t("Hugging-Face-Repository")}</span><b>{localSource.repo}</b></>}{g?.["general.license"] && <><span>{t("Lizenz (GGUF)")}</span><b>{g["general.license"]}</b></>}{current.path && <><span>Format</span><b>{isNativeStrata(current.path)?"Strata":"GGUF"}</b></>}<span>{t("API-Modell-ID")}</span><b>{current.id}</b><span>{t("Laufzeit")}</span><b>{profileRuntimeName(current.runtime)}</b><span>{t("Nachdenken (Reasoning)")}</span><b>{current.confirmedCapabilities?.reasoning === undefined ? t("Unbekannt") : reasoningSummary(current.confirmedCapabilities.reasoning,current.reasoningDefault)}</b><span>{t("Profile dieser Datei")}</span><b>{current.path ? data?.profiles.filter(p=>p.path && normalizePath(p.path)===normalizePath(current.path!)).map(p=>p.id).join(", ") || t("Unbekannt") : t("Unbekannt")}</b><span>{t("Datei")}</span><b className="path">{current.path ?? t("Unbekannt")}</b><span>{t("Dateigröße")}</span><b>{gb(current.size)}</b><span>{t("Konfigurierter Profilkontext")}</span><b>{contextTokenCount(current.configuredContext)}</b><span>{t("Geladener Profilkontext")}</span><b>{current.loadedContext==null?t("Nicht geladen oder unbekannt"):contextTokenCount(current.loadedContext)}</b><span>{t("Modellkontext (Metadaten)")}</span><b>{contextTokenCount((typeof localContext==="number"?localContext:null) ?? current.modelContext)}</b>{(current.meta?.n_params!=null || g?.["general.size_label"]) && <><span>{t("Parameter gesamt")}</span><b>{current.meta?.n_params!=null?`${number(current.meta.n_params)} · Server`:t("{0} · GGUF-Größenangabe", [g?.["general.size_label"]])}</b></>}{(experts!=null || activeExperts!=null) && <><span>{t("Experten gesamt / aktiv (GGUF)")}</span><b>{experts ?? "–"} / {activeExperts ?? "–"}</b></>}<span>{t("Quantisierung")}</span><b>{current.meta?.ftype?`${current.meta.ftype} · Server`:quantName?`${quantName} · Dateiname`:t("Unbekannt")}</b><span>{t("Gemessener VRAM-Verbrauch")}</span><b>{t("Nicht gemessen")}</b>{currentStrataFeatures && (currentStrataFeatures.mtp || currentStrataFeatures.loop) && <><span>{t("Vorbereitete Strata-Zusätze")}</span><b>{[currentStrataFeatures.mtp&&"MTP",currentStrataFeatures.loop&&"Loop"].filter(Boolean).join(" · ")}</b></>}</div><div className="capabilities catalog-capabilities">{localMetaPending ? <BadgeProgress label={t("Wird geprüft …")}/> : modelDetailBadges(localSource?.pipeline,localSource?.tags,{...localCard,profileSchema:true,reported:current.reported,confirmed:current.confirmedCapabilities,template:current.embeddedTemplate===false?undefined:local?.template,projector:currentStrataFeatures?.vision?"configured":current.configuredProjector?(current.configuredProjectorPresent===false?"unreadable":"configured"):"missing"}).map(b=><CatalogBadge key={b.label} badge={b}/>)}</div><p className="hint">{t("Serverangaben gelten für das geladene Profil. Hub-Angaben und Zusatzdateien geben Hinweise zur Modelldatei.")}</p><div className="buttons"><button className="button" disabled={busy||!data?.apiAvailable||current.fileMissing||current.gpuAssignmentMissing||current.state==="loaded"} onClick={()=>void run("model_action","load")}><Play size={15}/>{" "}{t("Laden")}</button><button className="button" disabled={busy||!(["loaded","sleeping"].includes(current.state))} onClick={()=>void run("model_action","unload")}><Square size={15}/>{" "}{t("Entladen")}</button><button className="button" disabled={busy||!data?.apiAvailable||current.fileMissing||current.gpuAssignmentMissing} onClick={()=>void run("model_action","load",current,true)}>{t("Reasoning prüfen")}</button><button className="button" disabled={cacheBusy||!currentPromptCache?.bytes} onClick={()=>void clearPromptCache(current.id)}>{t("Cache löschen")}</button><button className="button danger-button model-delete-button" disabled={busy||!current.path||(!data?.apiAvailable&&!current.fileMissing)} onClick={()=>void removeSelectedModel(current.id)}>{t(current.fileMissing?"Profil entfernen":"Modell löschen")}</button></div>{current.path && !current.fileMissing && current.runtime!=="strata" && strataImportActions(current.path)}</div>}<div className="divider"/><div className="section-title"><div><h2>{t("Noch nicht zum Server hinzugefügt")}</h2><p>{t("Suche im gewählten Modellordner; vorhandene Dateien werden nicht verändert.")}</p></div><div className="bulk-actions"><button className="button" disabled={busy||!modelRoot||!!scanError} onClick={()=>void addAllLocal()}>{t("Alle Modelle hinzufügen")}</button><button className="button" disabled={scanningModelRoot===modelRoot} onClick={()=>void scanFiles()}>{t("Aktualisieren")}</button></div></div>{scanningModelRoot===modelRoot && <BadgeProgress label={t("Modellordner wird geprüft …")}/>}<label className="field">{t("Modellordner")}<input value={modelRoot} readOnly aria-label={t("Modellordner (in Einstellungen ändern)")}/></label>{storageInfo}{scanError && <p>{errorText(scanError,language)}</p>}{unusedFiles.map(f=><div key={f.path} className="file-row"><div><b>{f.path}</b><small>{gb(f.size)} · {isNativeStrata(f.path)?"Strata":isDraftFile(f.path)?t("Vermutlich EAGLE-/Draft-Zusatzmodell"):f.infoError?t("Modellinformationen fehlerhaft"):f.modelTask?t("{0} · Hugging Face", [modelType(f.modelTask).label]):(data?.apiAvailable?t("Modelltyp unbekannt · noch keinem Profil zugeordnet"):t("Modelltyp unbekannt"))}</small></div><button type="button" className="button file-add-icon" title={t("Modell zum Server hinzufügen")} aria-label={t("{0} zum Server hinzufügen", [f.path])} disabled={busy||!data||!!f.infoError||!!(f.modelTask&&!canChat(f.modelTask))||isDraftFile(f.path)||(/-(\d{5})-of-\d{5}\.gguf$/i.exec(f.path)?.[1] ?? "00001")!=="00001"} onClick={()=>selectLocal(f.path)}><Plus size={18} aria-hidden="true"/></button></div>)}{!scanError && !data?.apiAvailable && unusedFiles.length>0 && <p>{t("Zum Laden hinzugefügter Modelle den Server starten.")}</p>}{currentScan && scanningModelRoot!==modelRoot && !scanError && !unusedFiles.length && <p>{t("Keine weiteren GGUF-Dateien gefunden.")}</p>}{selectedFile && <div className="access-card"><b>{selectedFile}</b>{strataImportActions(selectedFile)}{!isNativeStrata(selectedFile)&&<>{currentPle?.error&&<p className="hint">{errorText(currentPle.error,language)}</p>}{currentPle?.required&&ngramChoices.length===0&&<p className="hint">{t("Dieses Modell benötigt eine passende externe PLE-GGUF-Datei.")}</p>}{ngramChoices.length>0&&<label className="field">{t("n-Gram-Zusatzdatei")}<select value={ngramFile} onChange={event=>setNgramFile(event.target.value)}><option value="">{t("Automatisch erkennen")}</option>{ngramChoices.map(path=><option key={path} value={path}>{path}</option>)}</select></label>}<label className="field">{t("Vision-Zusatzdatei (optional)")}<select value={projector} onChange={e=>setProjector(e.target.value)}><option value="">{t("Keine")}</option>{localProjectors.map(f=><option key={f.path} value={f.path}>{f.path}</option>)}</select></label><button className="button" disabled={busy} onClick={()=>void createLocal()}>{t("Modell zum Server hinzufügen")}</button><p className="hint">{t("Bei mehrteiligen Modellen den ersten Teil wählen; alle Teile müssen im selben Ordner liegen. Eine passende mmproj-Datei kann ergänzt werden. Fähigkeiten und Kompatibilität werden dadurch nicht automatisch als getestet angenommen.")}</p></>}</div>}</div></div></>}
+    </div><div className="profile-layout"><div className="profiles" tabIndex={0} role="region" aria-label={t("Meine Modelle – scrollbar")}>{data?.profiles.map(p=><button key={p.id} className={`profile ${current?.id===p.id?"chosen":""}`} onClick={()=>{setSelected(p.id);if(libraryDetailRef.current)libraryDetailRef.current.scrollTop=0}}><div className="model-icon"><Boxes size={18}/></div><div><b title={p.id}>{profileDisplayLabel(p)}</b><small>{profileRuntimeName(p.runtime)} · {gb(p.size)} · {label(p.state)}</small></div><ChevronRight size={16}/></button>) ?? <div className="empty">{t("Keine Verbindung zum Server.")}</div>}</div><div className="library-detail" ref={libraryDetailRef} tabIndex={0} role="region" aria-label={t("Meine Modelldetails – scrollbar")}>{current && <div className="detail"><div className="eyebrow">{t("PROFILDETAILS")}</div><div className="model-detail-heading"><h2>{profileDisplayLabel(current)}</h2><button className="icon-button model-gear" title={t("Modelleinstellungen")} aria-label={t("Einstellungen für {0}", [current.id])} disabled={busy} onClick={()=>void openProfileSettings(current.id)}><Settings size={18}/></button></div><span className="pill"><i className={current.state==="loaded"?"dot on":"dot"}/>{current.fileMissing?t("Modelldatei fehlt"):current.gpuAssignmentMissing?t("GPU neu zuordnen"):label(current.state)}</span>{duplicateDownloadHint(localFiles.find(file=>current.path&&pathKey(file.path)===pathKey(current.path)))}{!!current.modelFileIssues?.length&&<div className="hint"><b>{t("Fehlende oder ungültige Paketdateien")}</b><ul>{current.modelFileIssues.map((issue,index)=><li key={issue.path+":"+index}>{fileRoleLabel(issue.role)} · {issue.path}</li>)}</ul></div>}{profileSettings?.id===current.id && <ModelSettingsDialog serverRoot={root} offline={!data?.apiAvailable} reasoningCapability={current.confirmedCapabilities?.reasoning} cachePath={currentPromptCache?.path} gpuChoices={activeGpuMode==="separate"?activeGpuWorkers:undefined} sharedGpuChoices={activeGpuMode==="shared"?activeGpuWorkers:undefined} id={profileSettings.id} original={profileSettings.original} draft={profileSettings.draft} busy={busy} error={errorText(profileError,language)} draftProgress={draftProgress} projectors={localProjectors.map(f=>f.path)} modelContext={typeof localContext==="number"?localContext:current.modelContext} loadedContext={current.loadedContext} moe={local?.gguf && architecture ? Number(experts)>0 : undefined} visionLikely={current.reported?.vision===true||local?.source?.pipeline==="image-text-to-text"} onChange={draft=>{setProfileError("");setProfileSettings({...profileSettings,draft})}} onSave={()=>void saveProfileSettings()} onClose={()=>{if(!busy){setProfileSettings(null);setProfileError("")}}}/>}<div className="facts"><span>{t(current.path&&isNativeStrata(current.path)?"Modellname (Strata)":ggufName?"Modellname (GGUF)":"Modellname (Dateiname)")}</span><b>{local?.strata?.model ?? ggufName ?? modelFileName ?? t("Unbekannt")}</b>{ggufVendor && <><span>{t("Anbieter (GGUF)")}</span><b>{ggufVendor}</b></>}{local?.strata?.family ? <><span>{t("Modellfamilie (Strata)")}</span><b>{local.strata.family}</b></> : architecture && <><span>{t("Modellfamilie (GGUF)")}</span><b>{architecture}</b></>}{localType && localType.tone!=="unknown" && <><span>{t("Modelltyp (Hugging Face)")}</span><b>{localType.label}</b></>}{localSource?.repo && <><span>{t("Hugging-Face-Repository")}</span><b>{localSource.repo}</b></>}{g?.["general.license"] && <><span>{t("Lizenz (GGUF)")}</span><b>{g["general.license"]}</b></>}{current.path && <><span>Format</span><b>{isNativeStrata(current.path)?"Strata":"GGUF"}</b></>}<span>{t("API-Modell-ID")}</span><b>{current.id}</b><span>{t("Laufzeit")}</span><b>{profileRuntimeName(current.runtime)}</b><span>{t("Nachdenken (Reasoning)")}</span><b>{current.confirmedCapabilities?.reasoning === undefined ? t("Unbekannt") : reasoningSummary(current.confirmedCapabilities.reasoning,current.reasoningDefault)}</b><span>{t("Profile dieser Datei")}</span><b>{current.path ? data?.profiles.filter(p=>p.path && normalizePath(p.path)===normalizePath(current.path!)).map(p=>p.id).join(", ") || t("Unbekannt") : t("Unbekannt")}</b><span>{t("Datei")}</span><b className="path">{current.path ?? t("Unbekannt")}</b><span>{t("Dateigröße")}</span><b>{gb(current.size)}</b><span>{t("Konfigurierter Profilkontext")}</span><b>{contextTokenCount(current.configuredContext)}</b><span>{t("Geladener Profilkontext")}</span><b>{current.loadedContext==null?t("Nicht geladen oder unbekannt"):contextTokenCount(current.loadedContext)}</b><span>{t("Modellkontext (Metadaten)")}</span><b>{contextTokenCount((typeof localContext==="number"?localContext:null) ?? current.modelContext)}</b>{(current.meta?.n_params!=null || g?.["general.size_label"]) && <><span>{t("Parameter gesamt")}</span><b>{current.meta?.n_params!=null?`${number(current.meta.n_params)} · Server`:t("{0} · GGUF-Größenangabe", [g?.["general.size_label"]])}</b></>}{(experts!=null || activeExperts!=null) && <><span>{t("Experten gesamt / aktiv (GGUF)")}</span><b>{experts ?? "–"} / {activeExperts ?? "–"}</b></>}<span>{t("Quantisierung")}</span><b>{current.meta?.ftype?`${current.meta.ftype} · Server`:quantName?`${quantName} · Dateiname`:t("Unbekannt")}</b><span>{t("Gemessener VRAM-Verbrauch")}</span><b>{t("Nicht gemessen")}</b>{currentStrataFeatures && (currentStrataFeatures.mtp || currentStrataFeatures.loop) && <><span>{t("Vorbereitete Strata-Zusätze")}</span><b>{[currentStrataFeatures.mtp&&"MTP",currentStrataFeatures.loop&&"Loop"].filter(Boolean).join(" · ")}</b></>}</div><div className="capabilities catalog-capabilities">{localMetaPending ? <BadgeProgress label={t("Wird geprüft …")}/> : modelDetailBadges(localSource?.pipeline,localSource?.tags,{...localCard,profileSchema:true,reported:current.reported,confirmed:current.confirmedCapabilities,template:current.embeddedTemplate===false?undefined:local?.template,projector:currentStrataFeatures?.vision?"configured":current.configuredProjector?(current.configuredProjectorPresent===false?"unreadable":"configured"):"missing"}).map(b=><CatalogBadge key={b.label} badge={b}/>)}</div><p className="hint">{t("Serverangaben gelten für das geladene Profil. Hub-Angaben und Zusatzdateien geben Hinweise zur Modelldatei.")}</p><div className="buttons"><button className="button" disabled={busy||!data?.apiAvailable||current.fileMissing||current.gpuAssignmentMissing||current.state==="loaded"||current.modelFileIssues?.some(issue=>issue.blocking)} onClick={()=>void run("model_action","load")}><Play size={15}/>{" "}{t("Laden")}</button><button className="button" disabled={busy||!(["loaded","sleeping"].includes(current.state))} onClick={()=>void run("model_action","unload")}><Square size={15}/>{" "}{t("Entladen")}</button><button className="button" disabled={busy||!data?.apiAvailable||current.fileMissing||current.gpuAssignmentMissing||current.modelFileIssues?.some(issue=>issue.blocking)} onClick={()=>void run("model_action","load",current,true)}>{t("Reasoning prüfen")}</button><button className="button" disabled={cacheBusy||!currentPromptCache?.bytes} onClick={()=>void clearPromptCache(current.id)}>{t("Cache löschen")}</button><button className="button danger-button model-delete-button" disabled={busy||!current.path||(!data?.apiAvailable&&!current.fileMissing)} onClick={()=>void removeSelectedModel(current.id)}>{t(current.fileMissing?"Profil entfernen":"Modell löschen")}</button></div>{current.path && !current.fileMissing && current.runtime!=="strata" && strataImportActions(current.path)}</div>}<div className="divider"/><div className="section-title"><div><h2>{t("Noch nicht zum Server hinzugefügt")}</h2><p>{t("Suche im gewählten Modellordner; vorhandene Dateien werden nicht verändert.")}</p></div><div className="bulk-actions"><button className="button" disabled={busy||!modelRoot||!!scanError} onClick={()=>void addAllLocal()}>{t("Alle Modelle hinzufügen")}</button><button className="button" disabled={scanningModelRoot===modelRoot} onClick={()=>void scanFiles()}>{t("Aktualisieren")}</button></div></div>{scanningModelRoot===modelRoot && <BadgeProgress label={t("Modellordner wird geprüft …")}/>}<label className="field">{t("Modellordner")}<input value={modelRoot} readOnly aria-label={t("Modellordner (in Einstellungen ändern)")}/></label>{storageInfo}{scanError && <p>{errorText(scanError,language)}</p>}{unusedFiles.map(f=><div key={f.path} className="file-row"><div><b>{f.path}</b><small>{gb(f.size)} · {isNativeStrata(f.path)?"Strata":isDraftFile(f.path)?t("Vermutlich EAGLE-/Draft-Zusatzmodell"):f.infoError?t("Modellinformationen fehlerhaft"):f.modelTask?t("{0} · Hugging Face", [modelType(f.modelTask).label]):(data?.apiAvailable?t("Modelltyp unbekannt · noch keinem Profil zugeordnet"):t("Modelltyp unbekannt"))}</small>{duplicateDownloadHint(f)}{f.llamaFileIssues?.map(issue=><small key={issue.path}>{t("Für llama.cpp fehlt: {0}",[issue.path])}</small>)}</div><button type="button" className="button file-add-icon" title={t("Modell zum Server hinzufügen")} aria-label={t("{0} zum Server hinzufügen", [f.path])} disabled={busy||!data||!!f.infoError||!!(f.modelTask&&!canChat(f.modelTask))||isDraftFile(f.path)||(/-(\d{5})-of-\d{5}\.gguf$/i.exec(f.path)?.[1] ?? "00001")!=="00001"} onClick={()=>selectLocal(f.path)}><Plus size={18} aria-hidden="true"/></button></div>)}{!scanError && !data?.apiAvailable && unusedFiles.length>0 && <p>{t("Zum Laden hinzugefügter Modelle den Server starten.")}</p>}{currentScan && scanningModelRoot!==modelRoot && !scanError && !unusedFiles.length && <p>{t("Keine weiteren GGUF-Dateien gefunden.")}</p>}{selectedFile && <div className="access-card"><b>{selectedFile}</b>{strataImportActions(selectedFile)}{!isNativeStrata(selectedFile)&&<>{currentPle?.error&&<p className="hint">{errorText(currentPle.error,language)}</p>}{currentPle?.required&&ngramChoices.length===0&&<p className="hint">{t("Dieses Modell benötigt eine passende externe PLE-GGUF-Datei.")}</p>}{ngramChoices.length>0&&<label className="field">{t("n-Gram-Zusatzdatei")}<select value={ngramFile} onChange={event=>setNgramFile(event.target.value)}><option value="">{t("Automatisch erkennen")}</option>{ngramChoices.map(path=><option key={path} value={path}>{path}</option>)}</select></label>}<label className="field">{t("Vision-Zusatzdatei (optional)")}<select value={projector} onChange={e=>setProjector(e.target.value)}><option value="">{t("Keine")}</option>{localProjectors.map(f=><option key={f.path} value={f.path}>{f.path}</option>)}</select></label><button className="button" disabled={busy} onClick={()=>void createLocal()}>{t("Modell zum Server hinzufügen")}</button><p className="hint">{t("Bei mehrteiligen Modellen den ersten Teil wählen; alle Teile müssen im selben Ordner liegen. Eine passende mmproj-Datei kann ergänzt werden. Fähigkeiten und Kompatibilität werden dadurch nicht automatisch als getestet angenommen.")}</p></>}</div>}</div></div></>}
     {tab==="API & Zugang" && <><div className="eyebrow">{t("VERBINDUNG")}</div><h1>{t("API & Zugang")}</h1><p>{t("Endpunkte und Schlüssel des lokalen Modellservers verwalten.")}</p>
     <div className="access-card"><div className="section-title"><div><h2>{t("API-Zugriff")}</h2><p>{t("Unabhängig einschalten und die Netzwerkadresse festlegen. Änderungen starten den Server neu.")}</p></div></div>{networkSettings && <><label className="toggle-row"><input type="checkbox" checked={networkSettings.localEnabled} onChange={e=>setNetworkSettings({...networkSettings,localEnabled:e.target.checked})}/>{" "}{t("Zugriff auf diesem PC (127.0.0.1)")}</label><label className="toggle-row"><input type="checkbox" checked={networkSettings.lanEnabled} onChange={e=>setNetworkSettings({...networkSettings,lanEnabled:e.target.checked})}/>{" "}{t("Zugriff im privaten Netzwerk")}</label><div className="network-inputs"><label>{t("Netzwerkadresse")}<input value={networkSettings.lanAddress} onChange={e=>setNetworkSettings({...networkSettings,lanAddress:e.target.value})}/></label><label>{t("HTTP-Port")}<input type="number" min="1024" max="65535" value={networkSettings.httpPort} onChange={e=>setNetworkSettings({...networkSettings,httpPort:Number(e.target.value)})}/></label><label>{t("HTTPS-Port")}<input type="number" min="1024" max="65535" value={networkSettings.httpsPort} onChange={e=>setNetworkSettings({...networkSettings,httpsPort:Number(e.target.value)})}/></label></div><button className={`primary ${busy?"busy-preserve":""}`} disabled={busy} onClick={()=>void saveNetwork()}>{t("Zugriff übernehmen")}</button><p className="hint">{t("Beim erstmaligen Netzwerkzugriff fragt Windows nach Administratorrechten für die Firewallregel. HTTPS benötigt ein zur gewählten IP passendes Zertifikat.")}</p></>}</div><div className="divider"/>
     <div className="section-title"><div><h2>{t("Endpunkte")}</h2><p>{t("Die Erreichbarkeit wird lokal geprüft. LAN-Freigabe und Clientvertrauen werden separat geprüft.")}</p></div></div>
@@ -1354,73 +1445,27 @@ function App() {
       <p>{t("Bis zu zwei Downloads laufen gleichzeitig, solange die App geöffnet ist. Teildateien können später fortgesetzt werden.")}</p>
       {storageInfo}
       {downloadSlotsFull&&<p className="hint">{t("Es können höchstens zwei Downloads gleichzeitig laufen.")}</p>}
-      {[
-        ...packageJobs.map(job=>({job,plan:packagePlans.find(plan=>samePlan(job,plan))})),
-        ...packagePlans.filter(plan=>!packageJobs.some(job=>samePlan(job,plan))).map(plan=>({job:undefined,plan})),
-      ].map(({job,plan})=>{
-        const item=job??plan!;
-        const transfer=job?.transferId?downloadJobs.find(file=>file.id===job.transferId):undefined;
-        const status=job?.status;
-        const verificationTotal=status==="verifying" ? job?.verificationTotal : undefined;
-        const active=status && ["preparing","downloading","verifying","registering","pausing","cancelling"].includes(status);
-        const setupPending=status==="registration_pending" || !status&&plan?.verifiedFiles;
-        const resumable=plan&&(!status||["paused","cancelled","error","registration_pending"].includes(status));
-        return <div key={job?.id??packageTarget(item)} className="access-card package-progress">
-          <div className="eyebrow">{t("MODELLPAKET")}</div><h2>{item.repo}</h2><p>{item.modelFile}</p>
-          {job&&<>
-            <p>{active ? <BadgeProgress label={downloadLabel(job.status)}/> : downloadLabel(job.status)}{job.total > 0 && <> · {job.completed} / {job.total}{" "}{t("Dateien")}</>}</p>
-            {job.currentFile&&<p>{t("Aktuelle Datei:")}{" "}{job.currentFile}</p>}
-            <p>{status==="error"||status==="registration_pending" ? errorText(job.message,language) : t(job.message)}</p>
-            {transfer&&<><progress max={transfer.total||1} value={transfer.downloaded}/><p>{downloadProgress(transfer)}</p></>}
-            {!!verificationTotal&&<><progress aria-label={downloadLabel(job.status)} max={verificationTotal} value={job.verificationRead??0}/><p>{gb(job.verificationRead??0)} / {gb(verificationTotal)}{job.verificationBytesPerSecond != null && <> · {t("Prüftempo {0}", [transferSpeed(job.verificationBytesPerSecond)])}</>}</p></>}
-            {["preparing","downloading","verifying"].includes(job.status)&&<div className="buttons">
-              <button className="button" onClick={()=>cancelPackage(job.id,false)}>{t("Paket pausieren")}</button>
-              <button className="button" onClick={()=>cancelPackage(job.id,true)}>{t("Paket abbrechen")}</button>
-            </div>}
-          </>}
-          {resumable&&<>
-            <p>{t(setupPending?"Alle Paketdateien sind vorhanden. Die Einrichtung prüft die vorhandenen Dateien erneut.":"Das Paket kann fortgesetzt werden. Bereits vorhandene Dateien werden erneut anhand ihrer Prüfsumme geprüft.")}</p>
-            <div className="buttons">
-              <button className="button" disabled={downloadStarting||downloadSlotsFull} onClick={()=>void startPackage(plan,!!setupPending)}>{t(setupPending?"Einrichtung erneut versuchen":"Paket fortsetzen")}</button>
-              {(setupPending||!status)&&plan.strataProfile&&!isNativeStrata(plan.modelFile)&&<button className="button" disabled={downloadStarting||downloadSlotsFull}
-                onClick={()=>void startPackage({...plan,strataProfile:false},true)}>{t("Mit llama.cpp einrichten")}</button>}
-              <button className="button" onClick={()=>void dismissPackage(plan,job?.id)}>{t("Aus Liste entfernen")}</button>
-            </div>
-            <p className="hint">{t("Für zugangsbeschränkte Repositories das Hugging-Face-Token in den Einstellungen erneut eingeben.")}</p>
-          </>}
-        </div>;
-      })}
-      {downloadJobs.filter(job=>!job.packageFile).map(job=>{
-        const pending=pendingDownloads.find(item=>sameFile(item,job));
-        return <div key={job.id} className="access-card">
-          <b>{job.file}</b><p>{job.repo} · {downloadLabel(job.status)} · {downloadProgress(job)}</p>
-          <progress max={job.total||1} value={job.downloaded}/><p>{job.message||" "}</p><p className="path">{job.target}</p>
-          {job.status==="downloading"&&<div className="buttons">
-            <button className="button" onClick={()=>controlDownload("pause_download",job.id)}>{t("Pausieren")}</button>
-            <button className="button" onClick={()=>controlDownload("cancel_download",job.id)}>{t("Abbrechen")}</button>
-          </div>}
-          {["paused","cancelled","error"].includes(job.status)&&<>
-            <p>{t("Die Teildatei kann fortgesetzt oder verworfen werden.")}</p>
-            <div className="buttons">
-              {pending&&<button className="button" disabled={downloadStarting||downloadSlotsFull} onClick={()=>void resumePending(pending)}>{t("Fortsetzen")}</button>}
-              <button className="button" onClick={async()=>{
-                if(await confirmAction(t("Die unvollständige Teildatei dieses Downloads löschen?")))controlDownload("discard_download",job.id);
-              }}>{t("Teildatei verwerfen")}</button>
-            </div>
-          </>}
-          {job.status==="complete"&&<p>{t("Wenn das Modell eingerichtet wurde, findest du es unter Meine Modelle.")}</p>}
-        </div>;
-      })}
+      {renderDownloadRows(false)}
+      {downloadHistory>0&&<details>
+        <summary>{t("Abgeschlossene Downloads ({0})",[downloadHistory])}</summary>
+        {renderDownloadRows(true)}
+      </details>}
       {!packageJobs.length&&!packagePlans.length&&!downloadJobs.length&&<div className="empty">{t("Noch kein Download in dieser App-Sitzung.")}</div>}
-      <div className="divider"/><h2>{t("Unvollständige Downloads")}</h2>
-      <p>{t("Wiedergefundene Teildateien im Modellordner")}{" "}{modelRoot}.</p>
-      {pendingDownloads.filter(pending=>!downloadJobs.some(job=>sameFile(pending,job))).map(pending=>
-        <div className="file-row" key={pending.repo+":"+pending.file}>
-          <div><b>{pending.file}</b><small>{pending.repo} · {gb(pending.downloaded)} / {gb(pending.total)}</small></div>
-          <button className="button" disabled={downloadStarting||downloadSlotsFull} onClick={()=>void resumePending(pending)}>{t("Fortsetzen")}</button>
+      <div className="divider"/><h2>{t("Wiedergefundene Downloadreste")}</h2>
+      <p>{t("Modellordner")}{" "}{modelRoot}.</p>
+      {pendingDownloadError&&<p>{errorText(pendingDownloadError,language)}</p>}
+      {pendingDownloads.filter(pending=>!downloadJobs.some(job=>!job.packageFile&&job.status!=="complete"&&sameFile(pending,job))).map(pending=>
+        <div className="file-row" key={pending.target}>
+          <div><b>{pending.file}</b>{pending.repo&&<small>{pending.repo}</small>}
+            <small>{pending.partialExists&&gb(pending.downloaded)}{pending.partialExists&&pending.total!==null&&" / "+gb(pending.total)}</small>
+            {!pending.resumable&&<small>{t(pending.finalExists?"Fertige Datei vorhanden · Downloadrest":"Downloadrest kann nicht fortgesetzt werden.")}</small>}
+          </div>
+          <div className="buttons">
+            {pending.resumable&&<button className="button" disabled={downloadStarting||downloadSlotsFull} onClick={()=>void resumePending(pending)}>{t("Fortsetzen")}</button>}
+            <button className="button" disabled={downloadStarting||activeDownloads>0} onClick={()=>void discardPending(pending)}>{t("Downloadrest verwerfen")}</button>
+          </div>
         </div>
       )}
-      <p className="hint">{t("Für zugangsbeschränkte Repositories das Hugging-Face-Token vorher in den Einstellungen eingeben.")}</p>
     </>}
     </div></section></main>;
 }

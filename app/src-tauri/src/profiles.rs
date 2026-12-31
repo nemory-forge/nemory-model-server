@@ -525,6 +525,7 @@ pub(crate) fn appended(original:&str,id:&str,context:u32,file:&str,projector:Opt
  if name.contains("mmproj"){return Err("Eine Vision-Zusatzdatei kann nicht allein als Modell verwendet werden.".into())}
  if external_weight_file(name){return Err("Externe GGUF-Gewichte benötigen ein Hauptmodell.".into())}
  if draft_model_file(name){return Err("Diese GGUF sieht nach einem Zusatzmodell für spekulative Dekodierung aus und kann nicht als eigenständiges Chatmodell eingerichtet werden.".into())}
+ if auxiliary_gguf_file(file) {return Err("Diese Datei ist eine Zusatzdatei und kein eigenständiges Modell.".into())}
  if let Some(projector)=projector {if projector.contains(['\r','\n']){return Err("Ungültige Zusatzdatei.".into())}}
   let path=file.replace('\\',"/");let projector_line=projector.map(|p|format!("mmproj = {}\n",p.replace('\\',"/"))).unwrap_or_default();Ok(format!("{}\n\n[{}]\nmodel = {}\n{}ctx-size = {}\nparallel = 1\nn-gpu-layers = auto\njinja = true\nload-on-startup = false\n",original.trim_end(),id,path,projector_line,context))
 }
@@ -536,10 +537,23 @@ pub(crate) fn validate_shards(file:&str)->Result<(),String>{
  let path=Path::new(file);let name=path.file_name().and_then(|n|n.to_str()).ok_or("Ungültiger Dateiname.")?;
  let Some(parts) = crate::model_package_recipe::split_parts(name)? else {return Ok(())};
  let parent = path.parent().ok_or("Modellordner fehlt.")?;
- for part in parts {
+ let resolved_parent = dunce::canonicalize(parent).map_err(|_| "Modellordner nicht lesbar.")?;
+ let total = parts.len() as u64;
+ let mut tensor_count = None;
+ for (index, part) in parts.into_iter().enumerate() {
      let file = parent.join(&part);
      if !file.is_file() {return Err(format!("Modell ist unvollständig: {part} fehlt."))}
+     let file = dunce::canonicalize(file).map_err(|_| "Modellteil nicht lesbar.")?;
+     if file.parent() != Some(resolved_parent.as_path()) {
+         return Err("Ein Modellteil liegt außerhalb des Modellordners.".into());
+     }
      validate_gguf(file.to_str().ok_or("Dateiname nicht lesbar.")?)?;
+     if let Ok(Some([number, count, tensors])) = crate::gguf_metadata::split_identity(&file) {
+         if number != index as u64 || count != total || tensor_count.is_some_and(|prior| prior != tensors) {
+             return Err(format!("GGUF-Metadaten von {part} passen nicht zu den übrigen Modellteilen."));
+         }
+         tensor_count = Some(tensors);
+     }
  }
  Ok(())
 }
@@ -564,30 +578,21 @@ pub(crate) fn external_gguf_file(path: &str) -> bool {
 }
 
 fn draft_model_file(path: &str) -> bool {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
-    name.starts_with("eagle3-") || name.contains("-eagle3-")
-        || name.starts_with("draft-") || name.contains("-draft-") || name.contains("speculator")
-        || name.split(['-', '_', '.']).any(|part| matches!(part, "dflash" | "dflash2"))
+    crate::model_package_recipe::file_role(path) == crate::model_package_recipe::FileRole::Draft
 }
 
 pub(crate) fn auxiliary_gguf_file(path: &str) -> bool {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
-    external_weight_file(path) || name.contains("mmproj") || draft_model_file(&name)
-        || name.starts_with("mtp-") || name.contains("-mtp-") || name.ends_with("-mtp.gguf")
-        || name.contains("tokenizer") || name.contains("vocab") || name.contains("lora") || name.contains("adapter")
+    crate::model_package_recipe::file_role(path).is_auxiliary()
 }
 
-pub(crate) fn auto_candidate(file:&str)->Result<Option<String>,String>{
- if crate::model_package_recipe::native_strata(file){return Ok(None)}
- let path=Path::new(file);let name=path.file_name().and_then(|v|v.to_str()).ok_or("Modellname ist ungültig.")?;
- if auxiliary_gguf_file(file){return Ok(None)}
- if let Some((left,right))=name.rsplit_once("-of-") {
-  let count=right.strip_suffix(".gguf").or_else(||right.strip_suffix(".GGUF")).ok_or("Ungültiger Name der Teildatei.")?;
-  let (prefix,index)=left.rsplit_once('-').ok_or("Ungültiger Name der Teildatei.")?;
-  if index.len()!=5||count.len()!=5||!index.chars().all(|x|x.is_ascii_digit())||!count.chars().all(|x|x.is_ascii_digit()){return Err("Ungültiger Name der Teildatei.".into())}
-  let ext=if right.ends_with(".GGUF"){".GGUF"}else{".gguf"};return Ok(Some(path.with_file_name(format!("{prefix}-00001-of-{count}{ext}")).to_string_lossy().into_owned()))
- }
- Ok(Some(file.to_owned()))
+pub(crate) fn auto_candidate(file: &str) -> Result<Option<String>, String> {
+    use crate::model_package_recipe::{FileRole, file_role, native_strata, split_main};
+    if native_strata(file) || !matches!(file_role(file), FileRole::Main | FileRole::SplitPart) {
+        return Ok(None);
+    }
+    Ok(Some(split_main(Path::new(file))?.map_or_else(
+        || file.to_owned(), |path| path.to_string_lossy().into_owned(),
+    )))
 }
 pub(crate) fn profile_base(file: &str) -> String {
     let stem = Path::new(file).file_stem().and_then(|name| name.to_str()).unwrap_or("modell").to_ascii_lowercase();
@@ -617,6 +622,7 @@ pub(crate) async fn auto_register(server_root:String,model_root:String,file:Stri
 pub(crate) async fn auto_register_package(server_root:String,model_root:String,file:String,projector:Option<String>,shards:Option<String>,table:Option<String>)->Result<AutoOutcome,String>{
  let Some(candidate)=auto_candidate(&file)? else{return Ok(AutoOutcome::Auxiliary)};
  if !Path::new(&candidate).is_file(){return Ok(AutoOutcome::AwaitingParts)}
+ if crate::model_package_recipe::local_file_role(Path::new(&candidate)).is_auxiliary() {return Ok(AutoOutcome::Auxiliary)}
  if table.is_none() {
      if let Err(e)=validate_shards(&candidate){
          if e.contains("unvollständig") && !crate::model_package_recipe::ista_local(Path::new(&candidate)) {
@@ -646,7 +652,8 @@ pub(crate) async fn auto_register_package(server_root:String,model_root:String,f
               .await.map_err(|_|"Paketprüfung konnte nicht abgeschlossen werden.")??;
       }
       shards.clone()
-  } else if let Some(selected) = table.as_deref().filter(|_| candidate.contains("-of-")) {
+  } else if let Some(selected) = table.as_deref()
+      && crate::model_package_recipe::split_main(&resolved)?.is_some() {
       let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;
       let selected=dunce::canonicalize(selected).map_err(|_|"n-Gram-Datei nicht lesbar.")?;
       let main=resolved.clone();
@@ -689,11 +696,13 @@ pub async fn create_local_profile(server_root:String,id:String,context:u32,model
 async fn create_local_package(server_root:String,id:String,context:u32,model_root:String,model_file:String,projector:Option<String>,shards:Option<String>,table:Option<String>)->Result<String,String>{
  let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;let file=dunce::canonicalize(&model_file).map_err(|_|"Modelldatei nicht lesbar.")?;
  if !file.starts_with(&root)||!file.is_file(){return Err("Die Modelldatei liegt nicht im gewählten Modellordner.".into())}
+ if crate::model_package_recipe::local_file_role(&file).is_auxiliary(){return Err("Diese Datei ist eine Zusatzdatei und kein eigenständiges Modell.".into())}
  hub::check_manual_chat(&file)?;
  let projector=match projector {Some(p) if !p.is_empty()=>{let value=dunce::canonicalize(p).map_err(|_|"Zusatzdatei nicht lesbar.")?;if !value.starts_with(&root)||!value.is_file(){return Err("Die Zusatzdatei liegt nicht im gewählten Modellordner.".into())}if !value.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.to_ascii_lowercase().contains("mmproj")){return Err("Bitte eine mmproj-Zusatzdatei wählen.".into())}Some(value.to_string_lossy().into_owned())},_=>None};
  let (shards,table) = if crate::model_package_recipe::ista_local(&file) {
      (shards,table)
- } else if let Some(selected) = table.as_deref().filter(|_| file.file_name().is_some_and(|name| name.to_string_lossy().contains("-of-"))) {
+ } else if let Some(selected) = table.as_deref()
+     && crate::model_package_recipe::split_main(&file)?.is_some() {
      let selected=dunce::canonicalize(selected).map_err(|_|"n-Gram-Datei nicht lesbar.")?;
      let main=file.clone();
      let root_for_split=root.clone();

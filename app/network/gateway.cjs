@@ -180,7 +180,51 @@ function validate(c) {
   if (new Set([c.httpPort,c.httpsPort,c.internalPort]).size !== 3) throw new Error('Die drei Ports müssen unterschiedlich sein.');
 }
 
-function validateLocalRemovalFiles(modelRoot,files,models) {
+function removalSplitParts(main) {
+  const first = /^(.*)-00001(-of-)(\d{5})(\.gguf)$/i.exec(main);
+  if (!first) return [];
+  const [,prefix,separator,count,extension] = first;
+  const total = Number(count);
+  if (total < 2 || total > 256) throw Error('Invalid split count');
+  return Array.from({length: total - 1}, (_, index) => `${prefix}-${String(index + 2).padStart(5, '0')}${separator}${count}${extension}`);
+}
+
+function removalFileExists(file) {
+  try { fs.lstatSync(file); return true; }
+  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+}
+
+function protectedRemovalFiles(serverRoot, profiles, deleting) {
+  const files = [];
+  for (const [id, profile] of profiles) {
+    if (deleting.has(id)) continue;
+    const resolve = file => path.resolve(serverRoot, file.trim().replace(/^"|"$/g, ''));
+    for (const key of ['model', 'mmproj', 'spec-draft-model']) {
+      const value = profile.get(key);
+      if (!value) continue;
+      const file = resolve(value);
+      files.push(file);
+      if (key === 'spec-draft-model' || key === 'model' && !profile.has('# nms-strata')) {
+        files.push(...removalSplitParts(file));
+      }
+    }
+    files.push(...(profile.get('shard') ?? profile.get('ple') ?? '').split(',').filter(file=>file.trim()).map(resolve));
+    if (profile.has('# nms-strata')) {
+      const settings = JSON.parse(profile.get('# nms-strata'));
+      const directory = fs.realpathSync(path.join(serverRoot, 'strata', 'profiles'));
+      const source = fs.realpathSync(resolve(settings.runConfig));
+      const relative = path.relative(directory, source);
+      const stat = fs.lstatSync(source);
+      if (!relative || path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep) ||
+          !stat.isFile() || stat.size > 2 * 1024 * 1024) throw Error('Invalid Strata binding');
+      const config = JSON.parse(fs.readFileSync(source, 'utf8'));
+      files.push(...(config.nmsBinding?.files ?? []).map(file=>resolve(file.path)));
+    }
+  }
+  return files.filter(removalFileExists).map(file=>fs.realpathSync(file));
+}
+
+function validateLocalRemovalFiles(modelRoot,files,models,{usesLlama,serverRoot,profiles,deleting}) {
   const invalid = () => new ProfileError(400,'profile_setting_invalid','Die geplanten Modelldateien liegen nicht eindeutig im Modellordner.');
   if (typeof modelRoot !== 'string' || !path.isAbsolute(modelRoot) ||
       files.some(file => typeof file !== 'string' || !path.isAbsolute(file))) throw invalid();
@@ -189,13 +233,7 @@ function validateLocalRemovalFiles(modelRoot,files,models) {
     if (!fs.statSync(root).isDirectory()) throw invalid();
     const main = fs.realpathSync(models[0]);
     if (models.some(file => !path.isAbsolute(file) || path.relative(main,fs.realpathSync(file)))) throw invalid();
-    const related = [main];
-    const part = /^(.*)-00001-of-(\d{5})(\.gguf)$/i.exec(main);
-    if (part) {
-      const count = Number(part[2]);
-      if (count < 2 || count > 256) throw invalid();
-      for (let i=2;i<=count;i++) related.push(part[1]+'-'+String(i).padStart(5,'0')+'-of-'+part[2]+part[3]);
-    }
+    const related = [main,...(usesLlama ? removalSplitParts(main).filter(removalFileExists) : [])];
     const allowed = related.flatMap(file => [file,file+'.nms-info.json',file+'.nms-auto.json']);
     const resolved = files.map(file => {
       if (!fs.lstatSync(file).isFile()) throw invalid();
@@ -206,13 +244,14 @@ function validateLocalRemovalFiles(modelRoot,files,models) {
       return actual;
     });
     if (new Set(resolved).size !== files.length || related.some(file => !resolved.some(actual => !path.relative(file,actual)))) throw invalid();
+    if (protectedRemovalFiles(serverRoot,profiles,deleting).some(file=>resolved.some(actual=>!path.relative(file,actual)))) throw invalid();
     return resolved;
   } catch {
     throw invalid();
   }
 }
 
-function requireMissingModelFiles(modelRoot,models) {
+function requireMissingModelFiles(modelRoot,models,usesLlama) {
   const invalid = () => new ProfileError(409,'profile_changed',
     'Die Modelldatei fehlt nicht mehr oder ihr Ordner konnte nicht eindeutig geprüft werden.');
   if (typeof modelRoot!=='string' || !path.isAbsolute(modelRoot)) throw invalid();
@@ -220,7 +259,8 @@ function requireMissingModelFiles(modelRoot,models) {
     const root=fs.realpathSync(modelRoot);
     if (!fs.statSync(root).isDirectory()) throw invalid();
     for (const model of models) {
-      if (typeof model!=='string' || !path.isAbsolute(model) || path.extname(model).toLowerCase()!=='.gguf') throw invalid();
+      if (typeof model!=='string' || !path.isAbsolute(model) || !(
+        path.extname(model).toLowerCase()==='.gguf' || !usesLlama && path.extname(model).toLowerCase()==='.strata')) throw invalid();
       try { fs.lstatSync(model); throw invalid(); }
       catch(error) { if (error.code!=='ENOENT') throw error; }
       let candidate=path.dirname(model);
@@ -1895,13 +1935,17 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
       const stagedFiles = [];
       const models = [...changed].map(id=>originalProfiles.get(id)?.get('model'));
       const profileOnly = deleting && files.length===0;
-      const paths = deleting && !profileOnly ? validateLocalRemovalFiles(modelRoot,files,models) : [];
+      const usesLlama = [...changed].some(id=>!originalProfiles.get(id)?.has('# nms-strata'));
+      const checkedRemovalFiles = () => validateLocalRemovalFiles(modelRoot,files,models,{
+        usesLlama, serverRoot:localProfileRoot, profiles:originalProfiles, deleting:changed,
+      });
+      if (deleting && !profileOnly) checkedRemovalFiles();
       const changePresets = text => reload(updateRoutes,{text,slots,profiles:changed});
 
       return onWorkers(affected,()=>exclusive(async()=>{
         if (canceled()) return;
         verifyOriginal();
-        if (profileOnly) requireMissingModelFiles(modelRoot,models);
+        if (profileOnly) requireMissingModelFiles(modelRoot,models,usesLlama);
         if ([...advancedLoads.values()].some(entry => changed.has(entry.model.toLowerCase())) ||
             [...temporaryContexts.values()].some(entry => changed.has(entry.id.toLowerCase()))) {
           throw profileBusy();
@@ -1939,7 +1983,8 @@ async function multiGpuHandler(workers, {keys, headers, info, fetchJson, proxy =
           }
           if (canceled()) throw profileBusy();
           verifyOriginal();
-          if (profileOnly) requireMissingModelFiles(modelRoot,models);
+          if (profileOnly) requireMissingModelFiles(modelRoot,models,usesLlama);
+          const paths = deleting && !profileOnly ? checkedRemovalFiles() : [];
           replacePreset(file,updated,{backup:true,expected:original});
           presetSaved = true;
           for (const source of paths) {

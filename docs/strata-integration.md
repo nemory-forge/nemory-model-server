@@ -4,7 +4,7 @@ Nemory Model Server unterstützt vorbereitete Strata-Profile auf Windows mit ein
 
 ## Installation und Updates
 
-Öffne **Einstellungen → Laufzeiten & Updates → Auf Updates prüfen** und wähle in der Strata-Zeile **Strata installieren**, **Strata aktualisieren** oder **Strata reparieren**, je nach Status. NMS fragt die signierte Strata-Release-Quelle ab und aktiviert eine Version erst nach Prüfung des Feeds, der Größen und Prüfsummen sowie der Engine-Dateilisten. Die Verwaltung umfasst Strata Control, die allgemeine Strata-CUDA-Engine und die Qwen4-CUDA-Engine.
+Öffne **Einstellungen → Laufzeiten & Updates → Auf Updates prüfen** und wähle in der Strata-Zeile **Strata installieren**, **Strata aktualisieren** oder **Strata reparieren**, je nach Status. NMS fragt die signierte Strata-Release-Quelle ab und aktiviert eine Version erst nach Prüfung des Feeds, der Größen und Prüfsummen sowie der Engine-Dateilisten. Die Verwaltung umfasst Strata Control, die allgemeine Strata-CUDA-Engine und die Qwen4-CUDA-Engine. Für Muse Glimmer installiert NMS zusätzlich die Glimmer-Engine, sofern ein geprüftes Windows-Paket zur GPU und zum Treiber passt.
 
 Unter dem NMS-Serverordner erwartet das Gateway:
 
@@ -36,6 +36,8 @@ Für Qwen4-GGUFs mit ausgelagerter PLE-Tabelle liest NMS im Modellkatalog die GG
 
 Für Orca-RCO IQ3_XXS mit der veröffentlichten Q8_0-PLE-Tabelle nutzt NMS bei Bedarf Stratas Import für eigene GGUF-Dateien. Dafür muss die Qwen4-Engine ab 0.1.79 unter NVIDIA CUDA installiert sein. Vorausraten und Loop sind für dieses Strata-Profil deaktiviert. Bei anderen Varianten prüft Strata Control, welche Dateien es übernehmen kann.
 
+Für Muse Glimmer prüft NMS bei Bedarf auch das Ergebnis von Stratas Modellscan. Die Hauptdatei des erkannten Pakets muss genau der gewählten Datei entsprechen. Eine vorhandene GGUF-Datei kann nach dem Laufzeit-Update erneut eingerichtet werden. Ob weitere Varianten oder Zusatzdateien unterstützt werden, hängt von der installierten Glimmer-Engine und Strata Control ab.
+
 Steht ein vollständig geprüftes Paket in **Downloads** auf **Einrichtung ausstehend**, wähle **Einrichtung erneut versuchen**. NMS prüft und verwendet die vorhandenen Dateien. Bei einem GGUF-Paket, das für Strata heruntergeladen wurde, steht auch **Mit llama.cpp einrichten** bereit. Das Profil lässt sich danach in **Meine Modelle** öffnen.
 
 ## API und Clients
@@ -48,7 +50,7 @@ In Pi wählst du die NMS-Profil-ID des vorbereiteten Strata-Modells. Verwende al
 
 Die gemeinsame NMS-Route `POST /v1/profiles/{id}/token-preflight` zählt die Eingabetokens eines geplanten Text-Chats einschließlich Werkzeug-Replay und Reasoning-Optionen. Sie meldet das aktive Kontextfenster und den Restplatz für die Ausgabe. Die Prüfung startet keine Inferenz. [API-Vertrag](PROFILE-CONTEXT-API.md#tokenprüfung-und-fähigkeitsangaben)
 
-Lade ein kompatibles Qwen4-Profil mit einem geprüften Strata-Control-Build. `GET /v1/models` muss für genau dieses Profil `nmsOperations.exactTokenPreflight: true` zurückgeben. Mit Strata 0.1.97 und 0.1.98 kann NMS zusätzlich `medium` prüfen und für Responses melden. Qwen4 behandelt diese Stufe wie `high`. In Nemory Code ist zusätzlich ein Build mit Strata-Unterstützung in der Modellwahl erforderlich. Die Pi-Einrichtung verwendet weiterhin die reguläre Chat-Completions-Route. [Pi-Einrichtung](pi-client.md#deutsch)
+Lade ein kompatibles Qwen4-Profil mit einem geprüften Strata-Control-Build. `GET /v1/models` muss für genau dieses Profil `nmsOperations.exactTokenPreflight: true` zurückgeben. Mit Strata Control 0.1.97 bis 0.1.99 kann NMS zusätzlich `medium` prüfen und für Responses melden. Qwen4 behandelt diese Stufe wie `high`. Die Pi-Einrichtung verwendet weiterhin die reguläre Chat-Completions-Route. [Pi-Einrichtung](pi-client.md#deutsch)
 
 Im lokalen Windows-Test stimmte die NMS-Zählung für Qwen4 Orca IQ3_XXS mit den gemeldeten Eingabetokens der Generierung überein. Das Profil hatte 8.192 aktive Kontexttokens. Der reguläre Nemory-Code-Picker verwendete den Preflight für die erste Anfrage und das anschließende Werkzeug-Replay mit `reasoning_effort` auf `high` und auf `none`.
 

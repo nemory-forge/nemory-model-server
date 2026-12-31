@@ -15,7 +15,11 @@ fn change(id: &str, f: impl FnOnce(&mut PackageJob)) {
 }
 #[tauri::command]
 pub fn package_status()->Vec<Value>{
-    PACKAGES.lock().map(|packages|packages.iter().filter_map(|item|serde_json::to_value(&item.job).ok()).collect()).unwrap_or_default()
+    PACKAGES.lock().map(|mut packages|{
+        packages.retain(|item| item.job.status!="complete"
+            || target(Path::new(&item.canonical_root),&item.job.repo,&item.job.model_file).is_ok_and(|path|path.is_file()));
+        packages.iter().filter_map(|item|serde_json::to_value(&item.job).ok()).collect()
+    }).unwrap_or_default()
 }
 #[tauri::command]
 pub fn dismiss_package(id:String)->Result<(),String>{

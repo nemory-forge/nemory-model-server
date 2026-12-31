@@ -11,7 +11,7 @@ export type GpuDevice = { backend: GpuWorker["backend"]; id: string; name: strin
 export type GpuSettings = { workers: GpuWorker[]; mode?: GpuMode; sharedWorkers?: GpuWorker[] };
 export type GpuConfiguration = { settings: GpuSettings; devices: GpuDevice[]; errors: string[]; sharedAvailable?: boolean };
 export type ActiveGpu = GpuWorker & { slot: number; workerSlot?: number; build: string; name?: string };
-export type GpuProfile = { id: string; displayName?: string | null; quantization?: string | null; runtime?: ProfileRuntime | null; state: string; gpuSlot?: number | null; gpuAssignmentMissing?: boolean; loadedContext: number | null; slotBusy?: boolean | null };
+export type GpuProfile = { id: string; displayName?: string | null; quantization?: string | null; runtime?: ProfileRuntime | null; state: string; gpuSlot?: number | null; gpuAssignmentMissing?: boolean; loadedContext: number | null; slotBusy?: boolean | null; modelFileIssues?: {path:string;blocking:boolean}[] };
 export type GpuAdapterActivity = {
   name: string; vendor: number; percent: number | null;
   dedicatedTotalBytes: number; dedicatedUsedBytes: number | null; sharedUsedBytes: number | null;
@@ -151,6 +151,7 @@ function GpuModelSlot({ gpu, profiles, activity, busy, onAction, status, sharedC
   const active = activeModel(profiles);
   const selected = profiles.find(p => p.id === selection) ?? active ?? profiles[0];
   const canUnload = selected && ["loaded","sleeping"].includes(selected.state);
+  const missingFile = selected?.modelFileIssues?.find(issue => issue.blocking);
   const working = active?.slotBusy === true;
   const modelStatus = active?.state === "loaded"
     ? working ? t("Aktiv") : active.slotBusy === false ? t("Bereit") : t("Belegung unbekannt")
@@ -171,9 +172,10 @@ function GpuModelSlot({ gpu, profiles, activity, busy, onAction, status, sharedC
         {profiles.map(profile=><option key={profile.id} value={profile.id} title={profile.id}>{profileDisplayLabel(profile)} · {profileRuntimeName(profile.runtime)}</option>)}
       </select>
     </label>
+    {missingFile && <p className="hint" title={missingFile.path}>{t("Modelldatei fehlt")}</p>}
     <div className="buttons">
       <button className="button" aria-label={sharedCount?t("Gemeinsames Modell laden"):t("Auf GPU {0} laden",[gpu.slot])}
-        disabled={busy || !selected || ["loaded","loading","unloading"].includes(selected.state)}
+        disabled={busy || !selected || !!missingFile || ["loaded","loading","unloading"].includes(selected.state)}
         onClick={()=>selected && onAction(selected.id,"load")}><Play size={15}/>{t("Laden")}</button>
       <button className="button" aria-label={sharedCount?t("Gemeinsames Modell entladen"):t("Von GPU {0} entladen",[gpu.slot])} disabled={busy || !canUnload}
         onClick={()=>selected && onAction(selected.id,"unload")}><Square size={15}/>{t("Entladen")}</button>

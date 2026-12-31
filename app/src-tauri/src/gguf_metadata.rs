@@ -18,6 +18,29 @@ pub(crate) fn read_metadata(path:&Path)->Result<Value,String>{
  Ok(read_details(path, false)?.0)
 }
 
+/// A split's GGUF header carries the zero-based part number, part count and
+/// tensor count of the complete model. Older, untagged files have no identity.
+pub(crate) fn split_identity(path: &Path) -> Result<Option<[u64; 3]>, String> {
+    let (mut reader, size, _, fields) = open_header(path)?;
+    let mut split = [None; 3];
+    for _ in 0..fields {
+        let key = string(&mut reader, 4096)?;
+        let kind = u32le(&mut reader)?;
+        if let Some(index) = ["split.no", "split.count", "split.tensors.count"].iter().position(|name| *name == key) {
+            split[index] = ple_numbers(&mut reader, kind)?.first().copied();
+            if let [Some(part), Some(count), Some(tensors)] = split {
+                return Ok(Some([part, count, tensors]));
+            }
+        } else {
+            value(&mut reader, kind)?;
+        }
+        if reader.stream_position().map_err(|_| "GGUF-Position unbekannt.")? > size {
+            return Err("GGUF-Metadaten unvollständig.".into());
+        }
+    }
+    Ok(None)
+}
+
 const PLE_TENSOR: &str = "per_layer_token_embd.weight";
 const PLE_WIDTH: &str = "qwen4exp.embedding_length_per_layer_input";
 const PLE_OFFSETS: &str = "qwen4exp.ple.head_offsets";

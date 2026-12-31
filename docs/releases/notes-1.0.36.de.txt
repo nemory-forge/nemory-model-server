@@ -1,0 +1,4 @@
+- Laufende Transfers, ausstehende Profileinrichtungen und abgeschlossene Downloads werden getrennt angezeigt. Abgeschlossene Einträge lassen sich ohne Löschen der geprüften Modelldateien entfernen. Wiedergefundene Teildateien können auch nach einem App-Neustart verworfen werden.
+- Mehrteilige Modelle und Zusatzdateien werden im Modellkatalog und bei lokalen Dateien zuverlässiger erkannt. Meine Modelle zeigt an, welche Dateien für das ausgewählte Profil fehlen.
+- Passende Muse-Glimmer-Pakete lassen sich unter Windows auf unterstützten NVIDIA-Systemen mit Strata verwenden. Die Glimmer-Engine wird über das signierte Strata-Laufzeit-Update installiert. Bei erneuter Einrichtung können bereits geprüfte Dateien verwendet werden.
+- Die exakte Tokenprüfung ist für qualifizierte Qwen4-Profile mit Strata Control 0.1.99 verfügbar. Geprüft mit Werkzeugaufrufen, Werkzeug-Replay und den Reasoning-Stufen none, medium und high.

@@ -21,12 +21,18 @@ const reservedOptions = new Set(['host','port','gpu','gpus','gpu-roles','paralle
   'before-load','replicas','split-serve','max-context','max-ctx','vision','vision-device','script','serve']);
 const reservedEnv = /^STRATA_(?:API_|TELEMETRY_|ALLOWED_|TRUSTED_|CORS_|MCP|HOME$|PROFILE_DIR$|INSTALL_DIR$|RUNTIME_DIR$|STATE_DIR$|SETTINGS_FILE$|DOCUMENTS_DIR$|COMPONENTS_DIR$|UPDATE_FEED$)/;
 const fileOptions = new Set(['native','native-dense-gguf','pack','model','gguf','engram','ple-gguf','expert-profile','mtp','loop-adapter','mtp-draft-vocab','draft-model','tokenizer']);
+const glimmerFiles = new Set(['mmproj','draft']);
+const isGlimmer = source => source.arch === 'muse-glimmer';
+const fileOption = (source, option) => fileOptions.has(option) || isGlimmer(source) && glimmerFiles.has(option);
 const dflashRequired = 'DFlash2 benötigt eine passende Strata-Engine und ein vollständiges Draft-Paket im Modellordner.';
 // The launcher adapts internal methods of this qualified Strata Control build.
 const qualifiedTokenizeServers = new Map([
   ['0.1.89','982fce94f7ad1fef74da53541b83b0e5ffea039f73ddf2d25cf05f3373539535'],
   ['0.1.97','305586af81b647a666d23f3638978d5dcdf7e45c798b99361eaf78698e2e5a14'],
   ['0.1.98','09291b9860aec71eec9a098b7031401666ef66119b6ccfdbe44e93ad88411581'],
+  // Qwen4 GGUF on Windows CUDA: exact preflight with tool replay, scoped
+  // reasoning and the forced tool prefix on the signed Control release.
+  ['0.1.99','c7d130c729186f76d8709c68cf5e89c3360d5f33cfa359f6fbc8933385b6822d'],
 ]);
 const usesScopedReasoning=version=>qualifiedTokenizeServers.has(version) && version!=='0.1.89';
 
@@ -87,6 +93,10 @@ function prepareConfig(source, settings, id, context, device, draftPack) {
   if (cfg.backend !== 'cuda' || !/^CUDA\d+$/.test(device)) throw Error('Strata ist in dieser NMS-Version nur für eine CUDA-GPU eingerichtet.');
   const override = {...settings.options};
   const qwen4 = cfg.arch === 'qwen4exp_q4_lite';
+  const glimmer = isGlimmer(cfg);
+  if (glimmer && ['ctx','capacity','batch','mmproj','draft','vision-mode'].some(key => Object.hasOwn(override,key))) {
+    throw Error('Kontext, Anfrageplätze und Zusatzdateien von Muse Glimmer werden über das NMS-Profil verwaltet.');
+  }
   const nativeQwen4 = qwen4 && !args.some(arg => arg === '--native' || arg.startsWith('--native='));
   const ggufRamReserve = qwen4 && !nativeQwen4 ? override['ram-reserve-mib'] : undefined;
   if (ggufRamReserve !== undefined) delete override['ram-reserve-mib'];
@@ -116,11 +126,35 @@ function prepareConfig(source, settings, id, context, device, draftPack) {
     for (const [name, setting] of Object.entries(extra)) result.push('--' + name, setting);
     modelArgs = result;
   };
-  if (context > 0) {
+  if (glimmer) {
+    if (context > 0) {
+      controlled('capacity');
+      controlled('ctx', context);
+    }
+    if (settings.parallel) {
+      controlled('batch');
+      controlled('parallel', settings.parallel);
+    }
+  } else if (context > 0) {
     const key = modelArgs.some(arg => arg === '--max-ctx' || arg.startsWith('--max-ctx=')) ? 'max-ctx' : 'max-context';
     controlled(key, context);
   }
-  if (settings.vision) {
+  if (glimmer && settings.vision) {
+    if (settings.vision === 'off') {
+      delete cfg.glimmer_mmproj;
+      delete cfg.glimmer_vision_device;
+      cfg.ui_vision_enabled = false;
+      controlled('mmproj');
+      controlled('vision-mode');
+    } else {
+      if (!cfg.glimmer_mmproj) throw Error('Für Muse Glimmer fehlt ein vorbereiteter Vision-Projektor.');
+      cfg.ui_vision_enabled = true;
+      if (settings.vision === 'cpu' || settings.vision === 'gpu') {
+        cfg.glimmer_vision_device = settings.vision;
+        controlled('vision-mode',settings.vision);
+      }
+    }
+  } else if (settings.vision) {
     // Strata Control configures encoder assets in the prepared profile; NMS can disable them.
     if (settings.vision === 'off') {
       delete cfg.vision;
@@ -184,7 +218,15 @@ function prepareConfig(source, settings, id, context, device, draftPack) {
       cfg.sampling = {...cfg.sampling, [key.slice('sampling.'.length)]:value};
     } else cfg[key] = value;
   }
-  if (drafting !== undefined) {
+  if (glimmer && drafting !== undefined) {
+    if (!['auto','off','dflash2'].includes(drafting)) throw Error('Muse Glimmer unterstützt kein MTP.');
+    if (drafting === 'dflash2' && !cfg.glimmer_draft) throw Error(dflashRequired);
+    cfg.drafting = drafting;
+    if (drafting === 'off') {
+      delete cfg.glimmer_draft;
+      controlled('draft');
+    }
+  } else if (drafting !== undefined) {
     if (!serverFields.drafting.values.includes(drafting)) throw Error('Ungültiger Strata-Modus zum Vorausraten.');
     cfg.drafting = drafting;
     delete cfg.mtp;
@@ -285,8 +327,12 @@ function runtimePaths(directory) {
   if (!/^version-[0-9]+-[a-f0-9]{16}$/.test(record.generation)) throw Error('Ungültiger Strata-Installationsstand.');
   const root = path.join(directory,'managed',record.generation);
   const components = path.join(root,'components');
-  return {control:path.join(root,'control'),controlVersion:record.controlVersion,components,component:{'strata-engine':path.join(components,'engine','managed',record.engineEntry),
-    'strata-q4-lite':path.join(components,'shapes','q4_lite','engine','managed',record.qwen4Entry)}};
+  const component = {'strata-engine':path.join(components,'engine','managed',record.engineEntry),
+    'strata-q4-lite':path.join(components,'shapes','q4_lite','engine','managed',record.qwen4Entry)};
+  if (typeof record.glimmerEntry === 'string' && /^[a-zA-Z0-9_-]+\.exe$/.test(record.glimmerEntry)) {
+    component['strata-glimmer'] = path.join(components,'shapes','glimmer','engine','managed',record.glimmerEntry);
+  }
+  return {control:path.join(root,'control'),controlVersion:record.controlVersion,components,component};
 }
 
 function createReasoningStore(directory) {
@@ -310,7 +356,7 @@ function createReasoningStore(directory) {
         if (!argument.startsWith('--')) return [];
         const [option,value] = argument.slice(2).split(/=(.*)/s,2);
         const file = value ?? args[index+1];
-        return fileOptions.has(option) && file && !file.startsWith('--') ? [file] : [];
+        return fileOption(source,option) && file && !file.startsWith('--') ? [file] : [];
       });
       const files = [model,engine,source.tokenizer,...assets,
         ...['server.py','frontend.py','responses.py','chat_template.jinja'].map(file=>path.join(control,'serve',file))];
@@ -361,7 +407,7 @@ function bindModel(directory, source, modelPath) {
   const paths = args.flatMap((argument,index) => {
     if (!argument.startsWith('--')) return [];
     const [option,value] = argument.slice(2).split(/=(.*)/s,2);
-    return fileOptions.has(option) ? [value ?? args[index+1]] : [];
+    return fileOption(source,option) ? [value ?? args[index+1]] : [];
   });
   const normalize = value => fs.realpathSync(value).toLowerCase();
   const binding = source.nmsBinding;
@@ -384,7 +430,8 @@ function bindModel(directory, source, modelPath) {
   }
   const namedDraft = typeof source.dflash2 === 'string' ? source.dflash2 : source.dflash2?.pack;
   for (const asset of [...paths, source.tokenizer, source.cwd, source.qwen4_mtp, source.qwen4_loop, source.ling32_mtp, source.draft_model, namedDraft,
-    source.vision?.mmproj, source.vision_config?.mmproj, source.qwen4_vision, ...(source.lib_dirs ?? [])].filter(Boolean)) {
+    source.vision?.mmproj, source.vision_config?.mmproj, source.qwen4_vision,source.glimmer_mmproj,source.glimmer_draft,
+    ...(source.lib_dirs ?? [])].filter(Boolean)) {
     const actual = fs.realpathSync(asset);
     if (![models,prepared,own].some(root => root === actual || inside(root,actual))) {
       throw Error('Eine Strata-Zusatzdatei liegt außerhalb des zugehörigen Modell- oder Serverordners.');
@@ -530,7 +577,8 @@ function createStrataRuntime(root, {request, ownsListener}) {
         if (source.vision[key]) source.vision[key] = program(source.vision[key]);
       }
     }
-    const draftPacks = config.settings.server?.drafting === 'dflash2' ? findDraftPacks(source,control,directory) : undefined;
+    const draftPacks = !isGlimmer(source) && config.settings.server?.drafting === 'dflash2'
+      ? findDraftPacks(source,control,directory) : undefined;
     if (draftPacks) source.exe = resolved;
     const run = prepareConfig(source, config.settings, id, config.settings.context ?? 0, worker.device, draftPacks?.[0]);
     const resourceProfile = config.settings.server?.resource_profile;

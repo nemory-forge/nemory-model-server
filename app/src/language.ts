@@ -73,6 +73,10 @@ function explain(message: string): string | null {
   if(pending)return "Files verified. Setup pending: " + (explain(pending[1]) ?? pending[1]);
   const missingFile = message.match(/^Für die Einrichtung fehlt eine lokale Paketdatei: (.+)$/);
   if(missingFile)return "A local package file is missing: " + missingFile[1];
+  const mismatchedShard = message.match(/^GGUF-Metadaten von (.+) passen nicht zu den übrigen Modellteilen\.$/);
+  if(mismatchedShard)return "The GGUF metadata of " + mismatchedShard[1] + " does not match the other model shards.";
+  const hubAccess = message.match(/^(?:Hugging Face meldet|Dateiliste nicht verfügbar:|Download abgelehnt:) HTTP (401|403)\. Bitte Repository-Freigabe und Hugging-Face-Token prüfen\.$/);
+  if(hubAccess)return "Hugging Face denied access (HTTP " + hubAccess[1] + "). Check the repository access and Hugging Face token.";
   const freeSpace = message.match(/^Zu wenig freier Speicherplatz im Serverordner: benötigt werden mindestens ([\d.]+) GiB\.$/);
   if (freeSpace) return "Not enough free space in the server folder. At least " + freeSpace[1] + " GiB is required.";
   const webview = message.match(/^Die WebView2-Einrichtung ist fehlgeschlagen \(Code ([^)]+)\)\.$/);

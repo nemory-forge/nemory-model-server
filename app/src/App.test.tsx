@@ -1102,6 +1102,7 @@ describe("Modellkatalog",()=>{
   const previous=backend.invoke.getMockImplementation()!;
   backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{if(name==="download_status")return [{id:"r/f",repo:"a/b",file:"model.gguf",status:"complete",downloaded:100,total:100,message:"SHA-256 geprüft. Modell automatisch hinzugefügt: model-8k",target:"D:/NMS-Fixture/Models/a/b/model.gguf"}];return previous(name,args)});
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Downloads"}));
+  fireEvent.click(await screen.findByText("Abgeschlossene Downloads (1)"));
   expect(await screen.findByText(/Modell automatisch hinzugefügt/)).toBeTruthy();expect(screen.queryByLabelText("API-Profil-ID")).toBeNull();expect(screen.queryByRole("button",{name:/Profil anlegen/})).toBeNull();
  });
  it.each([
@@ -1185,16 +1186,31 @@ describe("Modellkatalog",()=>{
  });
  it("offers resuming and discarding a paused download",async()=>{
   const previous=backend.invoke.getMockImplementation()!;
+  const pending={repo:"a/b",revision:"a".repeat(40),file:"model.gguf",target:"D:/NMS-Fixture/Models/a/b/model.gguf",downloaded:10,total:100,resumable:true,partialExists:true,metadataExists:true,finalExists:false};
   backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{
-   if(name==="download_status")return [{id:"r/f",repo:"a/b",revision:"a".repeat(40),file:"model.gguf",status:"paused",downloaded:10,total:100,message:"",target:"D:/NMS-Fixture/Models/a/b/model.gguf"}];
-   if(name==="pending_downloads")return [{repo:"a/b",revision:"a".repeat(40),file:"model.gguf",target:"D:/NMS-Fixture/Models/a/b/model.gguf",downloaded:10,total:100}];
-   if(name==="discard_download")return "Verworfen";
+   if(name==="download_status")return [{...pending,id:"r/f",status:"paused",message:""}];
+   if(name==="pending_downloads")return [pending];
+   if(name==="discard_pending_download")return "Verworfen";
    return previous(name,args);
   });
   render(<App/>);await screen.findByRole("button",{name:"Übersicht"});fireEvent.click(screen.getByRole("button",{name:"Downloads"}));
   const resume=await screen.findByRole("button",{name:"Fortsetzen"});fireEvent.click(resume);
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("start_download",expect.objectContaining({repo:"a/b",file:"model.gguf"})));
-  fireEvent.click(screen.getByRole("button",{name:"Teildatei verwerfen"}));await answerConfirmation("Bestätigen");await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("discard_download",{id:"r/f"}));
+  fireEvent.click(screen.getByRole("button",{name:"Downloadrest verwerfen"}));await answerConfirmation("Bestätigen");
+  await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("discard_pending_download",{modelRoot:"D:\\NMS-Fixture\\Models",expected:pending}));
+ });
+ it("shows a recovered orphan after restart and no generic token warning",async()=>{
+  const previous=backend.invoke.getMockImplementation()!;
+  const orphan={repo:null,revision:null,file:"broken.gguf",target:"D:/NMS-Fixture/Models/a/b/broken.gguf",
+    downloaded:10,total:null,resumable:false,partialExists:true,metadataExists:false,finalExists:false};
+  backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>
+    name==="pending_downloads"?[orphan]:previous(name,args));
+  render(<App/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Downloads"}));
+  expect(await screen.findByText("Downloadrest kann nicht fortgesetzt werden.")).toBeTruthy();
+  expect(screen.getByRole("button",{name:"Downloadrest verwerfen"})).toHaveProperty("disabled",false);
+  expect(screen.queryByRole("button",{name:"Fortsetzen"})).toBeNull();
+  expect(screen.queryByText(/Hugging-Face-Token/)).toBeNull();
  });
  it("omits an EAGLE3 auxiliary file from local model candidates",async()=>{
   const previous=backend.invoke.getMockImplementation()!;backend.invoke.mockImplementation(async(name:string,args:Record<string,string>)=>{if(name==="scan_model_files")return [{path:"D:\\NMS-Fixture\\Models\\eagle3-gpt-oss-20b-BF16.gguf",size:100}];return previous(name,args)});

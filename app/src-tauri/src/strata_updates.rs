@@ -61,6 +61,10 @@ pub(crate) struct Installed {
     qwen4_version: String,
     engine_entry: String,
     qwen4_entry: String,
+    #[serde(default)]
+    glimmer_version: Option<String>,
+    #[serde(default)]
+    glimmer_entry: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -70,6 +74,7 @@ pub struct StrataUpdate {
     control_version: String,
     engine_version: String,
     qwen4_version: String,
+    glimmer_version: Option<String>,
     update_available: bool,
     installed: bool,
     repair_required: bool,
@@ -116,26 +121,36 @@ impl Installed {
             return false;
         }
         let components = control.with_file_name("components");
-        [("engine/managed", "strata-engine", &self.engine_entry, &self.engine_version),
-            ("shapes/q4_lite/engine/managed", "strata-q4-lite", &self.qwen4_entry, &self.qwen4_version)]
-            .into_iter().all(|(path, id, entry, version)| {
-                let folder = components.join(path);
-                let manifest = fs::read(folder.join("engine-component.json")).ok()
-                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-                manifest.is_some_and(|manifest| {
-                    manifest["id"] == id && manifest["entrypoint"] == entry.as_str() && manifest["version"] == version.as_str()
-                        && manifest["platform"] == WINDOWS && manifest["backend"] == "cuda"
-                        && manifest["files"].as_array().is_some_and(|files| {
-                            listed_engine_entry(entry, files)
-                                && files.iter().all(|file| file["path"].as_str().is_some_and(|path| {
-                                    crate::hub::safe_path(path).is_ok() && fs::metadata(folder.join(path))
-                                        .is_ok_and(|metadata| metadata.is_file()
-                                            && file["bytes"].as_u64().is_some_and(|size| metadata.len() == size))
-                                }))
-                        })
-                })
-            })
+        component_ready(&components.join("engine/managed"), "strata-engine", &self.engine_entry, &self.engine_version)
+            && component_ready(&components.join("shapes/q4_lite/engine/managed"), "strata-q4-lite", &self.qwen4_entry, &self.qwen4_version)
+            && match (&self.glimmer_entry, &self.glimmer_version) {
+                (Some(entry), Some(version)) => component_ready(
+                    &components.join("shapes/glimmer/engine/managed"), "strata-glimmer", entry, version),
+                (None, None) => true,
+                _ => false,
+            }
     }
+
+    pub(crate) fn glimmer_ready(&self, strata: &Path) -> bool {
+        let folder = strata.join("managed").join(&self.generation).join("components/shapes/glimmer/engine/managed");
+        self.glimmer_entry.as_deref().zip(self.glimmer_version.as_deref())
+            .is_some_and(|(entry, version)| component_ready(&folder, "strata-glimmer", entry, version))
+    }
+}
+
+fn component_ready(folder: &Path, id: &str, entry: &str, version: &str) -> bool {
+    let manifest = fs::read(folder.join("engine-component.json")).ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    manifest.is_some_and(|manifest| {
+        manifest["id"] == id && manifest["entrypoint"] == entry && manifest["version"] == version
+            && manifest["platform"] == WINDOWS && manifest["backend"] == "cuda"
+            && manifest["files"].as_array().is_some_and(|files| {
+                listed_engine_entry(entry, files) && files.iter().all(|file| file["path"].as_str().is_some_and(|path| {
+                    crate::hub::safe_path(path).is_ok() && fs::metadata(folder.join(path))
+                        .is_ok_and(|metadata| metadata.is_file() && Some(metadata.len()) == file["bytes"].as_u64())
+                }))
+            })
+    })
 }
 
 fn verify_signature(bytes: &[u8], signature: &[u8], key: &[u8]) -> Result<(), String> {
@@ -187,6 +202,33 @@ mod tests {
     }
 
     #[test]
+    fn strata_glimmer_is_optional_and_selected_for_compatible_cuda_drivers() {
+        let package = |shape:&str, variant:&str, minimum:&str| serde_json::json!({
+            "platform":WINDOWS, "format":"tar.gz", "size":1, "url":"engine.tar.gz",
+            "backend":"cuda", "archs":["sm_89"], "shape":shape, "version":"0.1.99",
+            "variant":variant, "min_driver":{"nvidia":minimum}, "sha256":"a".repeat(64),
+            "manifest_sha256":"b".repeat(64)
+        });
+        let feed: Feed = serde_json::from_value(serde_json::json!({
+            "schema_version":1, "channel":"stable", "sequence":173,
+            "control":{"version":"0.1.99","packages":[{"platform":WINDOWS,"format":"zip","size":1,
+                "url":"control.zip","sha256":"c".repeat(64)}]},
+            "engine":{"packages":[package("","cuda12","525.00")]},
+            "shape_engines":{"packages":[package("q4_lite","cuda12","525.00"),
+                package("glimmer","cuda12","575.51"),package("glimmer","cuda13","580.65")]}
+        })).unwrap();
+        let driver = |version| numeric_version(version).unwrap();
+        assert!(packages(&feed,"sm_89",&driver("574.00")).unwrap().glimmer.is_none());
+        assert_eq!(packages(&feed,"sm_89",&driver("575.69")).unwrap().glimmer.unwrap().variant,"cuda12");
+        assert_eq!(packages(&feed,"sm_89",&driver("621.47")).unwrap().glimmer.unwrap().variant,"cuda13");
+        let legacy: Installed = serde_json::from_value(serde_json::json!({"sequence":173,
+            "generation":"version-173-0000000000000001","controlVersion":"0.1.99",
+            "engineVersion":"0.1.99","qwen4Version":"0.1.99","engineEntry":"strata.exe","qwen4Entry":"strata.exe"
+        })).unwrap();
+        assert!(legacy.glimmer_version.is_none());
+    }
+
+    #[test]
     fn strata_installation_requires_both_engines_and_their_manifest_files() {
         let directory = std::env::temp_dir().join(format!("nms-strata-repair-{:016x}",getrandom::u64().unwrap()));
         fs::create_dir(&directory).unwrap();
@@ -195,6 +237,7 @@ mod tests {
             sequence:149,generation:"version-149-0000000000000001".into(),control_version:"0.1.75.2".into(),
             engine_version:"0.1.84".into(),qwen4_version:"0.1.84".into(),
             engine_entry:"strata.exe".into(),qwen4_entry:"strata.exe".into(),
+            glimmer_version:None,glimmer_entry:None,
         };
         fs::write(directory.join(RECORD),serde_json::to_vec(&record).unwrap()).unwrap();
         let root = directory.join("managed").join(&record.generation);
@@ -265,10 +308,31 @@ mod tests {
         // Check a historical snapshot at the time it was collected.
         let now = time::Date::from_calendar_date(2026,time::Month::December,12).unwrap().midnight().assume_utc();
         let feed = validate_feed(&bytes,&signature,0,now).unwrap();
-        let [control, _, _] = packages(&feed,"sm_89",&numeric_version("600.00").unwrap()).unwrap();
+        let control = packages(&feed,"sm_89",&numeric_version("600.00").unwrap()).unwrap().control;
         let archive = folder.join(&control.url);
         assert_eq!(fs::metadata(&archive).unwrap().len(),control.size);
         crate::hub::verify_checksum(&archive,&control.sha256).unwrap();
+    }
+
+    #[test]
+    #[ignore = "downloads the signed runtime into an isolated fixture without starting the server or an engine"]
+    fn strata_installs_glimmer_from_the_signed_feed_without_starting() {
+        let root = PathBuf::from(std::env::var_os("NMS_STRATA_INSTALL_TEST_ROOT").unwrap());
+        assert_eq!(fs::read_to_string(root.join("launcher.ps1")).unwrap().trim(),"exit 1",
+            "use an isolated installer fixture");
+        let root = root.to_str().unwrap();
+        let expected = std::env::var("NMS_STRATA_INSTALL_TEST_SEQUENCE").unwrap().parse::<u64>().unwrap();
+        tauri::async_runtime::block_on(async {
+            let offer = check_strata_update(root.to_owned()).await.unwrap();
+            assert_eq!(offer.sequence,expected);
+            assert!(offer.glimmer_version.is_some(), "CUDA driver or GPU does not match the signed Glimmer package");
+            let result = install(root,offer.sequence, |_| {}).await.unwrap();
+            assert!(!result.update_available);
+            let directory = Path::new(root).join("strata");
+            let installed = installed(&directory).unwrap();
+            assert!(installed.ready(&directory));
+            assert!(installed.glimmer_ready(&directory));
+        });
     }
 }
 
@@ -350,7 +414,14 @@ fn digest_ok(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn packages<'a>(feed: &'a Feed, arch: &str, driver: &[u32]) -> Result<[&'a Package; 3], String> {
+struct Packages<'a> {
+    control: &'a Package,
+    base: &'a Package,
+    qwen4: &'a Package,
+    glimmer: Option<&'a Package>,
+}
+
+fn packages<'a>(feed: &'a Feed, arch: &str, driver: &[u32]) -> Result<Packages<'a>, String> {
     let control = feed.control.packages.iter().find(|row| row.platform == WINDOWS && row.format == "zip")
         .ok_or("Kein Strata-Control-Paket für Windows x64 verfügbar.")?;
     let select = |component: &'a Component, shape: &str| component.packages.iter().filter(|row| {
@@ -362,20 +433,23 @@ fn packages<'a>(feed: &'a Feed, arch: &str, driver: &[u32]) -> Result<[&'a Packa
         .max_by(|a,b| (&a.0,a.1).cmp(&(&b.0,b.1))).map(|(_,_,row)| row);
     let base = select(&feed.engine, "").ok_or("Keine passende Strata-CUDA-Engine für diesen Treiber und diese GPU.")?;
     let qwen4 = select(&feed.shape_engines, "q4_lite").ok_or("Keine passende Qwen4-Engine für diesen Treiber und diese GPU.")?;
-    Ok([control, base, qwen4])
+    let glimmer = select(&feed.shape_engines, "glimmer");
+    Ok(Packages { control, base, qwen4, glimmer })
 }
 
-fn offer(feed: &Feed, selected: [&Package; 3], current: Option<&Installed>, strata: &Path) -> StrataUpdate {
-    let [_, engine, qwen] = selected;
+fn offer(feed: &Feed, selected: &Packages<'_>, current: Option<&Installed>, strata: &Path) -> StrataUpdate {
     let repair_required = current.is_some_and(|current| !current.ready(strata));
+    let glimmer_version = selected.glimmer.map(|package| package.version.clone());
+    let update_available = repair_required || current.is_none_or(|current| {
+        current.control_version != feed.control.version || current.engine_version != selected.base.version
+            || current.qwen4_version != selected.qwen4.version
+            || glimmer_version.as_ref().is_some_and(|version| current.glimmer_version.as_ref() != Some(version))
+    });
     StrataUpdate { sequence: feed.sequence, control_version: feed.control.version.clone(),
-        engine_version: engine.version.clone(), qwen4_version: qwen.version.clone(),
+        engine_version: selected.base.version.clone(), qwen4_version: selected.qwen4.version.clone(), glimmer_version,
         installed: current.is_some(),
         repair_required,
-        update_available: repair_required || current.is_none_or(|current| {
-            current.control_version != feed.control.version || current.engine_version != engine.version ||
-            current.qwen4_version != qwen.version
-        }) }
+        update_available }
 }
 
 #[tauri::command]
@@ -385,7 +459,7 @@ pub async fn check_strata_update(server_root: String) -> Result<StrataUpdate, St
     let current = installed(&directory);
     let (arch, driver) = tauri::async_runtime::spawn_blocking(gpu).await.map_err(|_| "CUDA-Prüfung fehlgeschlagen.")??;
     let feed = feed(&client()?, current.as_ref()).await?;
-    Ok(offer(&feed, packages(&feed, &arch, &driver)?, current.as_ref(), &directory))
+    Ok(offer(&feed, &packages(&feed, &arch, &driver)?, current.as_ref(), &directory))
 }
 
 struct Staging(PathBuf, bool);
@@ -438,7 +512,12 @@ fn engine_entry(folder: &Path, pkg: &Package) -> Result<String, String> {
     crate::hub::verify_checksum(&manifest, pkg.manifest_sha256.as_deref().ok_or("Engine-Prüfsumme fehlt.")?)?;
     let data: serde_json::Value = serde_json::from_slice(&fs::read(manifest).map_err(|_| "Engine-Manifest fehlt.")?)
         .map_err(|_| "Strata-Engine-Manifest ungültig.")?;
-    let component = if pkg.shape == "q4_lite" {"strata-q4-lite"} else {"strata-engine"};
+    let component = match pkg.shape.as_str() {
+        "" => "strata-engine",
+        "q4_lite" => "strata-q4-lite",
+        "glimmer" => "strata-glimmer",
+        _ => return Err("Diese Strata-Engine wird nicht verwaltet.".into()),
+    };
     if data["backend"] != "cuda" || data["version"] != pkg.version || data["platform"] != WINDOWS || data["id"] != component {
         return Err("Strata-Engine entspricht nicht der angebotenen Windows-CUDA-Version.".into());
     }
@@ -474,7 +553,7 @@ pub(crate) async fn install(server_root: &str, expected_sequence: u64, report: i
     let (arch, driver) = tauri::async_runtime::spawn_blocking(gpu).await.map_err(|_| "CUDA-Prüfung fehlgeschlagen.")??;
     let feed = feed(&client, current.as_ref()).await?;
     let selected = packages(&feed, &arch, &driver)?;
-    let mut result = offer(&feed, selected, current.as_ref(), &directory);
+    let mut result = offer(&feed, &selected, current.as_ref(), &directory);
     if expected_sequence != result.sequence { return Err("Das Strata-Angebot hat sich geändert. Bitte erneut auf Updates prüfen.".into()); }
     if !result.update_available { return Ok(result); }
     let generation = format!("version-{}-{:016x}", result.sequence, getrandom::u64().map_err(|_| "Strata-Arbeitsordner konnte nicht angelegt werden.")?);
@@ -482,10 +561,16 @@ pub(crate) async fn install(server_root: &str, expected_sequence: u64, report: i
     fs::create_dir_all(&root).map_err(|_| "Strata-Arbeitsordner konnte nicht angelegt werden.")?;
     let mut staging = Staging(root.join(&generation), false);
     fs::create_dir(&staging.0).map_err(|_| "Strata-Arbeitsordner konnte nicht angelegt werden.")?;
-    let mut entries = Vec::new();
-    let total_bytes = selected.iter().map(|pkg| pkg.size).sum();
+    let mut entries = std::collections::HashMap::new();
+    let required = [
+        ("control", "control", selected.control),
+        ("engine", "components/engine/managed", selected.base),
+        ("qwen4", "components/shapes/q4_lite/engine/managed", selected.qwen4),
+    ];
+    let packages = required.into_iter().chain(selected.glimmer.map(|pkg| ("glimmer", "components/shapes/glimmer/engine/managed", pkg)));
+    let total_bytes = packages.clone().map(|(_, _, pkg)| pkg.size).sum();
     let mut previous_bytes = 0;
-    for (name, pkg) in ["control", "engine", "qwen4"].into_iter().zip(selected) {
+    for (name, relative, pkg) in packages {
         if !(1..=4*1024*1024*1024).contains(&pkg.size) || !digest_ok(&pkg.sha256) {
             return Err("Ungültige Angaben zum Strata-Paket.".into());
         }
@@ -499,11 +584,6 @@ pub(crate) async fn install(server_root: &str, expected_sequence: u64, report: i
         })).await?;
         previous_bytes += pkg.size;
         report(RuntimeProgress::Preparing);
-        let relative = match name {
-            "control" => "control",
-            "engine" => "components/engine/managed",
-            _ => "components/shapes/q4_lite/engine/managed",
-        };
         let folder = staging.0.join(relative);
         fs::create_dir_all(folder.parent().unwrap()).map_err(|_| "Strata-Komponentenordner konnte nicht angelegt werden.")?;
         let package = pkg.clone();
@@ -519,11 +599,13 @@ pub(crate) async fn install(server_root: &str, expected_sequence: u64, report: i
             }
             engine_entry(&folder, &package)
         }).await.map_err(|_| "Strata-Paketprüfung fehlgeschlagen.")??;
-        entries.push(entry);
+        entries.insert(name, entry);
     }
     let record = Installed { sequence: result.sequence, generation,
         control_version: result.control_version.clone(), engine_version: result.engine_version.clone(),
-        qwen4_version: result.qwen4_version.clone(), engine_entry: entries[1].clone(), qwen4_entry: entries[2].clone() };
+        qwen4_version: result.qwen4_version.clone(), engine_entry: entries.remove("engine").ok_or("Strata-Engine-Programm fehlt.")?,
+        qwen4_entry: entries.remove("qwen4").ok_or("Strata-Qwen4-Engine-Programm fehlt.")?,
+        glimmer_version: result.glimmer_version.clone(), glimmer_entry: entries.remove("glimmer") };
     if !record.ready(&directory) { return Err("Die neue Strata-Installation ist unvollständig.".into()); }
     let pointer = directory.join(RECORD);
     report(RuntimeProgress::Installing);

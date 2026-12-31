@@ -20,7 +20,8 @@ test('local edits and shared-file removal keep unrelated streams and presets act
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'nms-live-profile-test-'));
   const config=path.join(root,'config');
   fs.mkdirSync(config);
-  const ini=path.join(config,'models.ini'), target=path.join(root,'delete.gguf'), other=path.join(root,'keep.gguf');
+  const ini=path.join(config,'models.ini'), target=path.join(root,'delete-00001-of-00003.gguf'), other=path.join(root,'keep.gguf');
+  const shard=path.join(root,'delete-00002-of-00003.gguf'), missingShard=path.join(root,'delete-00003-of-00003.gguf');
   const sidecar=target+'.nms-info.json';
   const slot = n => '# nms-gpu-slot = '+n+'\n';
   const section=(id,model,context,n)=>'['+id+']\nmodel = '+model+'\nctx-size = '+context+'\n'+slot(n);
@@ -29,7 +30,7 @@ test('local edits and shared-file removal keep unrelated streams and presets act
   const edit=(context,n)=>section('edit',target,context,n);
   const alias=(context)=>section('alias',target,context,2);
   const original=prefix+edit(1024,1)+alias(1024)+keep;
-  for (const file of [target,sidecar,other]) fs.writeFileSync(file,'test-model');
+  for (const file of [target,shard,sidecar,other]) fs.writeFileSync(file,'test-model');
   fs.writeFileSync(ini,original);
   const unloaded=[];
   let releaseKeep, releaseTarget;
@@ -110,7 +111,8 @@ test('local edits and shared-file removal keep unrelated streams and presets act
     assert.match(fs.readFileSync(workers[1].presetPath,'utf8'),/load-on-startup = true/);
     assert.equal((await fetch(base+'/health')).status,200);
     assert.equal((await post(local,initialRequest)).status,409);
-    const remove=mutation(edited,prefix+keep,['edit','alias'],[target,sidecar]);
+    const remove=mutation(edited,prefix+keep,['edit','alias'],[target,shard,sidecar]);
+    assert.equal((await post(local,{...remove,files:[target,sidecar]})).status,400);
     assert.equal((await post(local,remove)).status,503);
     assert.ok(fs.existsSync(target));
     releaseTarget();
@@ -148,6 +150,8 @@ test('local edits and shared-file removal keep unrelated streams and presets act
     assert.equal(slotStates[1].get('keep'),'loaded');
     assert.ok(fs.existsSync(other));
     assert.ok(!fs.existsSync(target));
+    assert.ok(!fs.existsSync(shard));
+    assert.ok(!fs.existsSync(missingShard));
     assert.ok(!fs.existsSync(sidecar));
     assert.ok(unloaded.every(id=>id==='edit'));
     const beforeAdd='version = 1\n'+keep;

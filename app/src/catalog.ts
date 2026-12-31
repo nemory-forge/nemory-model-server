@@ -3,7 +3,8 @@ import strataPackages from "./strata-packages.json";
 import externalPlePackages from "./external-ple-packages.json";
 import { t } from "./language";
 export type Badge = { label: string; tone: string; detail: string };
-export type CatalogFile = {path:string;size:number;sha256:string|null};
+export type ModelFileRole = "main" | "splitPart" | "projector" | "draft" | "ple" | "controlVector" | "auxiliary" | "unsupported";
+export type CatalogFile = {path:string;size:number;sha256:string|null;role?:ModelFileRole};
 export type ModelVariant = {path:string;files:CatalogFile[];size:number;complete:boolean;quant:string;recommended:boolean};
 export type ProfileRuntime = "llama" | "strata";
 export const profileRuntimeName = (runtime?: ProfileRuntime | null) => runtime === "strata" ? "Strata" : "llama.cpp";
@@ -62,12 +63,15 @@ export function modelType(pipeline?: string | null, tags?:string[]|null): Badge 
     : {label: t("Modelltyp unbekannt"), tone: 'unknown', detail: pipeline ? t("Unbekannter Hugging-Face-Modelltyp: {0}.", [pipeline]) : t("Hugging Face nennt keinen erkannten Modelltyp.")};
 }
 
-export function fileBadges(path: string): Badge[] {
+export function fileBadges(path: string, role?: ModelFileRole): Badge[] {
   const name = path.split(/[\\/]/).pop()?.toLowerCase() ?? '';
   const badges: Badge[] = [];
-  if (isVisionProjector(path)) badges.push({label:t("Vision-Zusatzdatei"),tone:'warning',detail:t("Aus dem Dateinamen erkannt: benötigt ein passendes Hauptmodell und ist kein eigenständiges Chatmodell.")});
-  if (isDraftFile(path)) badges.push({label:t("EAGLE-/Draft-Zusatzmodell"),tone:'warning',detail:t("Aus dem Dateinamen vermutet: benötigt ein passendes Hauptmodell und ist kein eigenständiges Chatmodell.")});
-  if (isExternalWeightFile(path) || name.startsWith('mtp-') || name.includes('-mtp-') || name.endsWith('-mtp.gguf') || name.startsWith('no-ple-') || name.includes('tokenizer') || name.includes('vocab') || name.includes('lora') || name.includes('adapter')) badges.push({label:t("Mögliche Spezial-/Zusatzdatei"),tone:'warning',detail:t("Der Dateiname deutet auf ein Spezialmodell oder separate Komponenten hin. Die Vollständigkeit ist nicht automatisch bestimmbar.")});
+  if (role === "projector" || !role && isVisionProjector(path)) badges.push({label:t("Vision-Zusatzdatei"),tone:'warning',detail:t("Aus dem Dateinamen erkannt: benötigt ein passendes Hauptmodell und ist kein eigenständiges Chatmodell.")});
+  if (role === "draft" || !role && isDraftFile(path)) badges.push({label:t("EAGLE-/Draft-Zusatzmodell"),tone:'warning',detail:t("Aus dem Dateinamen vermutet: benötigt ein passendes Hauptmodell und ist kein eigenständiges Chatmodell.")});
+  if (role === "ple" || role === "controlVector" || role === "auxiliary" || requiresExternalWeights(path)
+    || !role && isAuxiliaryModelFile(path) && !isVisionProjector(path) && !isDraftFile(path)) {
+    badges.push({label:t("Mögliche Spezial-/Zusatzdatei"),tone:'warning',detail:t("Der Dateiname deutet auf ein Spezialmodell oder separate Komponenten hin. Die Vollständigkeit ist nicht automatisch bestimmbar.")});
+  }
   const shard = /-(\d{5})-of-(\d{5})\.gguf$/i.exec(name);
   if (shard) badges.push({label:t("Teil {0} von {1}", [Number(shard[1]), Number(shard[2])]),tone:'warning',detail:t("Aus dem Dateinamen erkannt: alle Teile müssen vollständig im selben Ordner liegen.")});
   if (!badges.length) badges.push({label:t("Einzeldatei · ungeprüft"),tone:'text',detail:t("Nach dem Dateinamen keine bekannte Zusatz- oder Teildatei. Das belegt weder Vollständigkeit noch Kompatibilität.")});
@@ -81,9 +85,11 @@ export function isExternalWeightFile(path:string) {
     || /(?:^|[-_])(?:ple|engram|n-?gram)(?:[-_.]|$)/i.test(name));
 }
 
-export function isAuxiliaryModelFile(path:string):boolean {
+export function isAuxiliaryModelFile(path:string, role?:ModelFileRole):boolean {
+  if (role) return role !== "main" && role !== "splitPart";
   const name=path.split(/[\\/]/).pop()?.toLowerCase()??"";
   if (name.endsWith(".safetensors")) return true;
+  if (/(?:^|[-_.])(?:control[-_.]vector|refusal[-_.]direction|cvec)(?:[-_.]|$)/.test(name)) return true;
   if (isNativeStrata(name)) return name.split(/[-_.]/).some(part => ["mtp","vision","mmproj","draft","dflash","dflash2","engram","ple","loop","tokenizer"].includes(part));
   return isExternalWeightFile(path)||name.includes('mmproj')||isDraftFile(path)||name.startsWith('mtp-')||name.includes('-mtp-')||name.endsWith('-mtp.gguf')||name.includes('tokenizer')||name.includes('vocab')||name.includes('lora')||name.includes('adapter');
 }
@@ -102,8 +108,8 @@ export function modelVariants(files:CatalogFile[], repo?: string, revision?: str
   const recipe = verifiedIstaRecipe(repo,revision);
   const byPath=new Map(files.map(f=>[f.path,f]));const result:ModelVariant[]=[];
   for(const file of files){
-    if(isAuxiliaryModelFile(file.path))continue;
-    const match=/^(.*)-(\d{5})-of-(\d{5})(\.gguf)$/i.exec(file.path);let parts=[file];let complete=true;
+    if(isAuxiliaryModelFile(file.path,file.role)||file.role==="splitPart")continue;
+    const match=/^(.*)-(\d{5})(-of-)(\d{5})(\.gguf)$/i.exec(file.path);let parts=[file];let complete=true;
     const ista = recipe?.models.find(model => model.path === file.path);
     const special = ista && recipe ? {model:ista, alternatives:recipe.alternatives} : externalPleRecipe(repo,revision,file.path);
     if (special) {
@@ -115,7 +121,7 @@ export function modelVariants(files:CatalogFile[], repo?: string, revision?: str
       if (table) parts.push(table);
       complete = file.sha256 === special.model.sha256 && file.size === special.model.size
         && !!table;
-    } else if(match){const count=Number(match[3]);if(Number(match[2])!==1||count<2||count>256)continue;parts=[];for(let n=1;n<=count;n++){const p=byPath.get(`${match[1]}-${String(n).padStart(5,'0')}-of-${match[3]}${match[4]}`);if(p)parts.push(p);else complete=false}}
+    } else if(match){const count=Number(match[4]);if(Number(match[2])!==1||count<2||count>256)continue;parts=[];for(let n=1;n<=count;n++){const p=byPath.get(`${match[1]}-${String(n).padStart(5,'0')}${match[3]}${match[4]}${match[5]}`);if(p)parts.push(p);else complete=false}}
     if(isNativeStrata(file.path)){
       const strata=strataPackageFiles(files,repo,file.path);
       if(strata){
@@ -136,12 +142,12 @@ export function modelVariants(files:CatalogFile[], repo?: string, revision?: str
 }
 export function projectorFiles(files:CatalogFile[],modelPath?:string):CatalogFile[]{
  const dir=(path:string)=>path.replace(/\\/g,'/').split('/').slice(0,-1).join('/');
- return files.filter(f=>isVisionProjector(f.path)&&(!modelPath||dir(f.path)===""||dir(f.path)===dir(modelPath))).sort((a,b)=>{const rank=(x:CatalogFile)=>(!x.sha256||!Number.isFinite(x.size)||x.size<=0?100:0)+(/(?:^|[-_.])f16(?:[-_.]|$)/i.test(x.path.split(/[\\/]/).pop()??'')?0:/q8/i.test(x.path)?1:2);return rank(a)-rank(b)||a.size-b.size});
+ return files.filter(f=>(f.role ? f.role==="projector" : isVisionProjector(f.path))&&(!modelPath||dir(f.path)===""||dir(f.path)===dir(modelPath))).sort((a,b)=>{const rank=(x:CatalogFile)=>(!x.sha256||!Number.isFinite(x.size)||x.size<=0?100:0)+(/(?:^|[-_.])f16(?:[-_.]|$)/i.test(x.path.split(/[\\/]/).pop()??'')?0:/q8/i.test(x.path)?1:2);return rank(a)-rank(b)||a.size-b.size});
 }
 
 export function quantizationHint(path:string):string {
   const name=path.split(/[\\/]/).pop()?.toUpperCase() ?? '';
-  if (/MMProj|EAGLE|DRAFT|SPECULATOR/i.test(name) || isDraftFile(path)) return t("Zusatzdatei: gehört zu einem passenden Hauptmodell.");
+  if (isAuxiliaryModelFile(path)) return t("Zusatzdatei: gehört zu einem passenden Hauptmodell.");
   if (/Q4_K_M(?:[-_.]|$)/.test(name)) return t("Q4_K_M: Häufig ein guter erster Kompromiss zwischen Speicherbedarf und Qualität.");
   if (/(?:^|[-_])(?:UD-)?IQ3_S(?:[-_.]|$)/.test(name)) return t("IQ3_S: Stärker komprimiert; spart Speicher, kann Qualität kosten.");
   if (/(?:^|[-_])Q[23]_/.test(name)) return t("Stärkere Komprimierung braucht oft weniger Speicher; Qualität und Geschwindigkeit hängen vom Modell ab.");

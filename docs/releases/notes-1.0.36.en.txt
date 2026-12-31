@@ -1,0 +1,4 @@
+- Separate active transfers, pending profile setup, and completed download history. Clear finished entries without deleting verified model files, and discard recovered partial files after restarting the app.
+- Improve recognition of split weights and companion files for catalog downloads and local models. My Models shows which files are missing for the selected profile.
+- Support approved Muse Glimmer packages through Strata on compatible NVIDIA Windows systems. Install the Glimmer engine through the signed Strata runtime update and reuse verified model files when retrying setup.
+- Enable exact token preflight on qualified Qwen4 profiles with Strata Control 0.1.99. Verified with tool calls, replay, and the none, medium, and high reasoning options.

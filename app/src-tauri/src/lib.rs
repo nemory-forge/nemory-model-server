@@ -340,8 +340,14 @@ fn configured_profiles(root: &Path, state: &str) -> Result<Vec<Value>, String> {
         let assigned = option("# nms-gpu-slot").and_then(|value|value.parse::<u32>().ok());
         let strata = option("# nms-strata").and_then(|value|serde_json::from_str::<Value>(value).ok())
             .filter(Value::is_object);
+        let file_issues = model_package_recipe::profile_file_issues(
+            root, &path, option("mmproj"), option("shard").or_else(|| option("ple")),
+            option("spec-draft-model"),
+            strata.as_ref().and_then(|value| value["runConfig"].as_str()),
+        );
         profiles.push(json!({
             "id": id, "path": path, "state": state, "size": size, "fileMissing": missing,
+            "modelFileIssues": file_issues,
             "displayName": option("# nms-display-name"),
             "runtime": if strata.is_some() { "strata" } else { "llama" },
             "reasoningDefault": option("# nms-reasoning-default").and_then(|value|serde_json::from_str::<Value>(value).ok()),
@@ -435,6 +441,7 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
     } else { None };
     let mut profiles = Vec::new();
     if let Some(items) = models.as_ref().and_then(|x| x.get("data")).and_then(Value::as_array) {
+        let configured = configured_profiles(root, "unknown").unwrap_or_default();
         for m in items {
             let args = m.pointer("/status/args").and_then(Value::as_array);
             let get_arg = |name: &str| -> Option<String> {
@@ -451,6 +458,22 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
             let id = m.get("id").and_then(Value::as_str).unwrap_or("");
             let state = m.pointer("/status/value").and_then(Value::as_str).unwrap_or("unknown");
             let is_strata = m["nmsRuntime"] == "strata";
+            let file_issues = configured.iter().find(|profile| {
+                profile["id"].as_str().is_some_and(|candidate| candidate.eq_ignore_ascii_case(id))
+                    && profile["runtime"] == if is_strata { "strata" } else { "llama" }
+                    && profile["path"].as_str().zip(model_path.as_deref()).is_some_and(|(local, live)| {
+                        local.replace('\\', "/").eq_ignore_ascii_case(&live.replace('\\', "/"))
+                    })
+            }).and_then(|profile| profile.get("modelFileIssues")).cloned().unwrap_or_else(|| {
+                if is_strata {
+                    return json!([]);
+                }
+                json!(model_path.as_deref().map(|path| model_package_recipe::profile_file_issues(
+                    root, path, get_arg("--mmproj").as_deref(),
+                    get_arg("--shard").or_else(|| get_arg("--ple")).as_deref(),
+                    get_arg("--spec-draft-model").as_deref(), None,
+                )).unwrap_or_default())
+            });
             let mut strata_placement = m.get("nmsStrataPlacement").cloned().filter(Value::is_object);
             let mut model_usage = m.get("nmsUsage").cloned().filter(Value::is_object);
             // An older running gateway still exposes Strata metrics on the authenticated model route.
@@ -492,7 +515,7 @@ async fn server_snapshot(server_root: String) -> Result<Value, String> {
                     })
                 }
             } else {None};
-            profiles.push(json!({"id": id, "state":state,"path":model_path,"size":bytes,"fileMissing":file_missing,"gpuSlot":m.get("nmsGpuSlot"),
+            profiles.push(json!({"id": id, "state":state,"path":model_path,"size":bytes,"fileMissing":file_missing,"modelFileIssues":file_issues,"gpuSlot":m.get("nmsGpuSlot"),
                "gpuAssignmentMissing":m["nmsGpuAssignmentMissing"].as_bool().unwrap_or(false),
                "displayName":m.get("displayName"),"quantization":m.get("quantization"),
               "configuredContext":if is_strata {
@@ -572,6 +595,17 @@ async fn model_action(server_root: String, model: String, action: String, verify
     let _guard=OperationGuard::acquire()?;
     if action != "load" && action != "unload" {return Err("Ungültige Aktion".into());}
     ownership::require_router(&server_root).await?;
+    if action == "load" && let Ok(configured) = configured_profiles(Path::new(&server_root), "unknown")
+        && let Some(profile) = configured.iter().find(|profile| {
+            profile["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&model))
+        })
+    {
+        let missing: Vec<_> = profile["modelFileIssues"].as_array().into_iter().flatten()
+            .filter(|issue| issue["blocking"] == true).filter_map(|issue| issue["path"].as_str()).collect();
+        if !missing.is_empty() {
+            return Err(format!("Fehlende oder ungültige Paketdateien: {}", missing.join(" · ")));
+        }
+    }
     let timeout = if action == "load" && profiles::uses_strata(&server_root, &model) { 360 } else { 120 };
     let c=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(timeout)).build().map_err(|e|e.to_string())?;let token=key(&server_root);
     let port=network_control::read(&server_root)?.as_ref().map(|n|n.internal_port).unwrap_or(11111);let base=format!("http://127.0.0.1:{port}");
@@ -1291,7 +1325,7 @@ pub fn run() {
         #[cfg(feature = "local-update-test")]
         let window=if let Some(args)=localization::test_browser_args(){window.additional_browser_args(&args)}else{window};
         window.build()?;}tray::setup(app)}).on_window_event(tray::on_window_event)
-      .invoke_handler(tauri::generate_handler![folder_picker::select_folder,provisioning::setup_options,provisioning::setup_new_instance,provisioning::record_install_locations,runtime_updates::check_runtime_update,runtime_updates::install_runtime_update,runtime_updates::install_vulkan_runtime,gpu_runtime::get_gpu_configuration,gpu_runtime::set_gpu_configuration,app_updates::check_app_update,app_updates::install_app_update,app_updates::confirm_app_update_restart,certificate::certificate_fingerprint,certificate::export_certificate,keys::list_api_keys,keys::change_api_key,model_lifecycle::get_model_lifecycle,model_lifecycle::set_model_lifecycle,startup_model::get_startup_model,startup_model::set_startup_model,server_snapshot,local_model_activity,server_action,model_action,access_action,network_diagnostics,server_activity,api_activity,copy_request_id,gpu_activity,gpu_monitor::gpu_adapters_activity,system_monitor::system_activity,search_huggingface,search_strata_catalogue,storage::model_storage,removal::prepare_model_removal,removal::remove_model,preferences::get_startup_preferences,preferences::set_startup_preferences,preferences::get_hf_token,preferences::save_hf_token,preferences::remove_hf_token,tray::set_tray_root,tray::set_tray_language,tray::take_tray_error,tray::take_tray_stop,tray::get_launch_context,network_control::get_network_settings,network_control::set_network_settings,network_control::renew_network_certificate,network_control::ensure_firewall_rules,gguf_metadata::model_metadata,hub::hub_details,ple_catalog::inspect_hub_ple,hub::hub_capability_cards,hub::start_download,package::start_package_download,package::package_status,package::pause_package,package::dismiss_package,hub::download_status,hub::pause_download,hub::cancel_download,hub::discard_download,hub::pending_downloads,hub::reconcile_auto_models,hub::scan_model_files,model_package_recipe::inspect_local_ple,bulk_planner::preview_bulk_models,bulk_planner::add_bulk_models,profiles::create_download_profile,profiles::create_local_profile,profiles::add_local_model,profiles::get_profile_settings,profiles::get_strata_runtime_status,strata_updates::check_strata_update,strata_updates::install_strata_update,strata_import::inspect_strata_model,strata_import::strata_model_metadata,strata_import::prepare_strata_model,strata_import::prepare_strata_dflash2,strata_import::strata_profile_features,strata_import::estimate_strata_memory,strata_import::search_strata_settings,profiles::prepared_strata_features,profile_presets::suggest_profile_presets,profiles::set_profile_settings,runtime_profile::get_profile_runtime_options,runtime_profile::get_ram_reserve,runtime_profile::set_ram_reserve,prompt_cache::prompt_cache_action,log_retention::get_log_retention,log_retention::set_log_retention,log_retention::clear_log_archives])
+      .invoke_handler(tauri::generate_handler![folder_picker::select_folder,provisioning::setup_options,provisioning::setup_new_instance,provisioning::record_install_locations,runtime_updates::check_runtime_update,runtime_updates::install_runtime_update,runtime_updates::install_vulkan_runtime,gpu_runtime::get_gpu_configuration,gpu_runtime::set_gpu_configuration,app_updates::check_app_update,app_updates::install_app_update,app_updates::confirm_app_update_restart,certificate::certificate_fingerprint,certificate::export_certificate,keys::list_api_keys,keys::change_api_key,model_lifecycle::get_model_lifecycle,model_lifecycle::set_model_lifecycle,startup_model::get_startup_model,startup_model::set_startup_model,server_snapshot,local_model_activity,server_action,model_action,access_action,network_diagnostics,server_activity,api_activity,copy_request_id,gpu_activity,gpu_monitor::gpu_adapters_activity,system_monitor::system_activity,search_huggingface,search_strata_catalogue,storage::model_storage,removal::prepare_model_removal,removal::remove_model,preferences::get_startup_preferences,preferences::set_startup_preferences,preferences::get_hf_token,preferences::save_hf_token,preferences::remove_hf_token,tray::set_tray_root,tray::set_tray_language,tray::take_tray_error,tray::take_tray_stop,tray::get_launch_context,network_control::get_network_settings,network_control::set_network_settings,network_control::renew_network_certificate,network_control::ensure_firewall_rules,gguf_metadata::model_metadata,hub::hub_details,ple_catalog::inspect_hub_ple,hub::hub_capability_cards,hub::start_download,package::start_package_download,package::package_status,package::pause_package,package::dismiss_package,hub::download_status,hub::pause_download,hub::cancel_download,hub::discard_download,hub::dismiss_download,hub::pending_downloads,hub::discard_pending_download,hub::reconcile_auto_models,hub::scan_model_files,model_package_recipe::inspect_local_ple,bulk_planner::preview_bulk_models,bulk_planner::add_bulk_models,profiles::create_download_profile,profiles::create_local_profile,profiles::add_local_model,profiles::get_profile_settings,profiles::get_strata_runtime_status,strata_updates::check_strata_update,strata_updates::install_strata_update,strata_import::inspect_strata_model,strata_import::strata_model_metadata,strata_import::prepare_strata_model,strata_import::prepare_strata_dflash2,strata_import::strata_profile_features,strata_import::estimate_strata_memory,strata_import::search_strata_settings,profiles::prepared_strata_features,profile_presets::suggest_profile_presets,profiles::set_profile_settings,runtime_profile::get_profile_runtime_options,runtime_profile::get_ram_reserve,runtime_profile::set_ram_reserve,prompt_cache::prompt_cache_action,log_retention::get_log_retention,log_retention::set_log_retention,log_retention::clear_log_archives])
       .run(context).expect("error while running tauri application");
 }
 #[cfg(test)]
@@ -1392,6 +1426,31 @@ mod integration_tests {
         assert_eq!(profiles[0]["configuredContext"], 8192);
         assert_eq!(profiles[1]["runtime"], "strata");
         assert_eq!(profiles[1]["configuredContext"], 2048);
+    }
+    #[test]
+    fn configured_profiles_reports_missing_split_and_uses_strata_file_bindings() {
+        let root = std::env::temp_dir().join(format!("nms-profile-files-{}", getrandom::u64().unwrap()));
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::create_dir_all(root.join("strata/profiles")).unwrap();
+        let _cleanup = TempDir(root.clone());
+        let main = root.join("model-00001-of-00002.gguf");
+        let ple = root.join("ngram.gguf");
+        let run_config = root.join("strata/profiles/test.json");
+        fs::write(&main, []).unwrap();
+        fs::write(&ple, []).unwrap();
+        fs::write(&run_config, json!({"nmsBinding":{"files":[{"path":main},{"path":ple}]}}).to_string()).unwrap();
+        let text = format!("[llama-profile]\nmodel = {}\n[strata-profile]\nmodel = {}\n# nms-strata = {}\n",
+            main.display(), main.display(), json!({"runConfig":run_config}));
+        fs::write(root.join("config/models.ini"), text).unwrap();
+
+        let profiles = configured_profiles(&root, "unloaded").unwrap();
+        assert_eq!(profiles[0]["fileMissing"], false);
+        assert_eq!(profiles[0]["modelFileIssues"][0]["role"], "splitPart");
+        assert_eq!(profiles[0]["modelFileIssues"][0]["blocking"], true);
+        assert_eq!(profiles[1]["modelFileIssues"], json!([]));
+        fs::remove_file(ple).unwrap();
+        let profiles = configured_profiles(&root, "unloaded").unwrap();
+        assert_eq!(profiles[1]["modelFileIssues"][0]["role"], "ple");
     }
     #[test]
     fn stopped_server_lists_edits_and_removes_only_missing_test_profiles() {

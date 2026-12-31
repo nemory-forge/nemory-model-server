@@ -22,7 +22,7 @@ export type AppUpdateProgress =
   | { phase: "downloading"; downloadedBytes: number; totalBytes: number | null };
 
 export type RuntimeComponent = "llama" | "cuda" | "vulkan" | "strata";
-export type StrataUpdate = {sequence:number; controlVersion:string; engineVersion:string; qwen4Version:string; updateAvailable:boolean; installed:boolean; repairRequired?:boolean};
+export type StrataUpdate = {sequence:number; controlVersion:string; engineVersion:string; qwen4Version:string; glimmerVersion?:string|null; updateAvailable:boolean; installed:boolean; repairRequired?:boolean};
 export type RuntimeProgress =
   | { phase: "checking" | "preparing" | "installing" }
   | { phase: "downloading"; component: RuntimeComponent; downloadedBytes: number; totalBytes: number };
@@ -135,7 +135,7 @@ function RuntimeInstallProgress({ progress }: { progress: RuntimeProgress | null
 }
 
 type StrataInstallation = { controlFound: boolean; controlVersion: string | null; repairRequired?:boolean; runtimeReady?:boolean;
-  managed?: {controlVersion:string; engineVersion:string; qwen4Version:string}|null };
+  managed?: {controlVersion:string; engineVersion:string; qwen4Version:string; glimmerVersion?:string|null}|null };
 
 export function RuntimeUpdateSettings({ serverRoot, strataOffer, strataError, strataChecking, update, missing, busy, checking, failed, installing, progress, installBlocked, onCheck, onInstall, onInstallAll }: {
   serverRoot: string;
@@ -164,7 +164,7 @@ export function RuntimeUpdateSettings({ serverRoot, strataOffer, strataError, st
     };
     void invoke<StrataInstallation>("get_strata_runtime_status", {serverRoot}).then(finish, () => finish(null));
     return () => {active = false;};
-  }, [serverRoot, strataCheck, strataOffer?.installed, strataOffer?.controlVersion, strataOffer?.repairRequired, strataOffer?.updateAvailable]);
+  }, [serverRoot, strataCheck, strataOffer?.installed, strataOffer?.controlVersion, strataOffer?.glimmerVersion, strataOffer?.repairRequired, strataOffer?.updateAvailable]);
   const strata = strataResult?.root === serverRoot && strataResult?.check === strataCheck ? strataResult.status : undefined;
   const strataLabel = !serverRoot || strata === null ? t("Status nicht verfügbar") : strata === undefined ? t("Wird geprüft …")
     : strata.repairRequired ? t("Installation unvollständig")
@@ -178,6 +178,7 @@ export function RuntimeUpdateSettings({ serverRoot, strataOffer, strataError, st
     ? [
       strata.managed.engineVersion!==strataOffer.engineVersion && t("Engine {0}",[strataOffer.engineVersion]),
       strata.managed.qwen4Version!==strataOffer.qwen4Version && "Qwen4 " + strataOffer.qwen4Version,
+      strataOffer.glimmerVersion && strata.managed.glimmerVersion!==strataOffer.glimmerVersion && "Muse Glimmer " + strataOffer.glimmerVersion,
     ].filter(Boolean).join(" · ") || strataOffer.controlVersion
     : strataOffer?.controlVersion;
   const components: {

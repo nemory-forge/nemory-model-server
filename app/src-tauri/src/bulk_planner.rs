@@ -40,6 +40,10 @@ pub(crate) fn plan(original:&str, model_root:&Path)->Result<BulkPlan,String>{
   let source=item["path"].as_str().ok_or("Modellpfad ist ungültig.")?;
   let reject=|why:String|SkippedModel{path:source.to_owned(),reason:why};
   if item["infoError"].as_bool()==Some(true){skipped.push(reject("Modellinformationen sind beschädigt.".into()));continue}
+  if item["role"].as_str().is_some_and(|role| !matches!(role,"main"|"splitPart")) {
+      skipped.push(reject("Zusatzdatei, kein eigenständiges Modell.".into()));
+      continue;
+  }
   let candidate=match profiles::auto_candidate(source){Ok(Some(p))=>p,Ok(None)=>{skipped.push(reject("Zusatzdatei, kein eigenständiges Modell.".into()));continue},Err(e)=>{skipped.push(reject(e));continue}};
   let candidate_path=PathBuf::from(&candidate);
   let path=match dunce::canonicalize(&candidate_path){Ok(p)=>p,Err(_)=>{skipped.push(reject("Der erste Modellteil fehlt.".into()));continue}};

@@ -102,10 +102,14 @@ fn plan(strata: &Path, control: &Path, work: &Path, file: &Path, selected_ple: O
             .args(["--verify", "size", "--no-pictures", "--no-draft", "--output", "json"]);
         if let Ok((true, bytes)) = run(scan, work, 90, || false)
             && let Ok(scan) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(candidate) = qwen4_scan_plan(&scan, file)
-            && selected_ple.is_none_or(|selected| candidate["files"][1]["path"].as_str().map(Path::new)==Some(selected))
         {
-            return Ok(candidate);
+            if let Some(candidate) = qwen4_scan_plan(&scan, file)
+                && selected_ple.is_none_or(|selected| candidate["files"][1]["path"].as_str().map(Path::new)==Some(selected)) {
+                return Ok(candidate);
+            }
+            if selected_ple.is_none() && let Some(candidate) = glimmer_scan_plan(&scan, file) {
+                return Ok(candidate);
+            }
         }
     }
     if selected_ple.is_some() && plan["file_set_status"] == "plausible" {
@@ -262,8 +266,54 @@ fn qwen4_scan_plan(scan: &Value, selected: &Path) -> Option<Value> {
     None
 }
 
+// Control's generic GGUF import may reject Muse Glimmer even when its model
+// scanner identifies the file as a published build for the shape engine.
+fn glimmer_scan_plan(scan: &Value, selected: &Path) -> Option<Value> {
+    let selected = dunce::canonicalize(selected).ok()?;
+    for build in scan["builds"].as_array()? {
+        if build["family"] != "glimmer" || build["can_start"] != true { continue; }
+        let Some(model) = build["model"].as_str().filter(|name| !name.is_empty()) else { continue; };
+        let Some(files) = build["files"].as_array() else { continue; };
+        let main = files.iter().find(|file| {
+            file["role"] == "model" && matches!(file["verified"].as_str(), Some("size" | "yes"))
+                && file["path"].as_str().and_then(|path| dunce::canonicalize(path).ok()).as_ref() == Some(&selected)
+        });
+        if main.is_some() {
+            return Some(json!({
+                "candidate_selection":{"family":"glimmer","model":model},
+                "file_kind":"gguf","file_set_status":"plausible","files":[{"path":selected}],
+            }));
+        }
+    }
+    None
+}
+
+fn glimmer_pins(strata: &Path, control: &Path, work: &Path, model: &Path,
+    projector: Option<&Path>, draft: Option<&Path>, stopped: impl Fn() -> bool) -> Result<Value, String> {
+    // The verified Control build owns the model and accessory pins. Do not select
+    // a projector or drafter solely because a file happens to be next to the model.
+    const SCRIPT: &str = r#"
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from strata_control import glimmer_family as family
+main, projector, draft = (Path(value).name if value else "" for value in sys.argv[2:])
+print(json.dumps({
+    "model": family.pin_of(main) if family.build_of_file(main) else None,
+    "projector": family.pin_of(projector) if projector in family.MMPROJ_FILES else None,
+    "draft": family.pin_of(draft) if draft in family.DFLASH_FILES else None,
+}))
+"#;
+    let mut probe = command(strata, control, work)?;
+    probe.args(["-c", SCRIPT]).arg(control).arg(model)
+        .arg(projector.unwrap_or(Path::new(""))).arg(draft.unwrap_or(Path::new("")));
+    let (success, bytes) = run(probe, work, 30, stopped)?;
+    if !success { return Err("Strata Control konnte die Muse-Glimmer-Dateien nicht bestätigen.".into()); }
+    serde_json::from_slice(&bytes).map_err(|_| "Strata Control lieferte keine lesbaren Muse-Glimmer-Prüfdaten.".into())
+}
+
 fn setup_family(value: &str) -> bool {
-    matches!(value, "qwen" | "qwen36" | "qwen4-35b-a3b" | "unsloth" | "swift" | "coder" | "ornith" | "gyro")
+    matches!(value, "qwen" | "qwen36" | "qwen4-35b-a3b" | "unsloth" | "swift" | "coder" | "ornith" | "gyro" | "glimmer")
 }
 
 fn native_table(file: &Path, family: &str) -> Option<(PathBuf, &'static crate::model_package_recipe::File)> {
@@ -334,7 +384,12 @@ pub async fn inspect_strata_model(server_root: String, model_root: String, model
         let ple = ple.as_deref().map(|path| model_path(&models,Path::new(path))).transpose()?;
         let control = crate::strata_updates::control_dir(&strata);
         let scratch = work(&strata)?;
-        Ok(summarize(&plan(&strata, &control, &scratch.0, &file, ple.as_deref())?,&file))
+        let mut summary = summarize(&plan(&strata, &control, &scratch.0, &file, ple.as_deref())?,&file);
+        if summary.family.as_deref() == Some("glimmer") && !glimmer_engine_ready(&strata) {
+            summary.can_prepare = false;
+            summary.issues.push("Installiere die Muse-Glimmer-Engine unter Laufzeiten & Updates.".into());
+        }
+        Ok(summary)
     }).await.map_err(|_| "Strata-Paketprüfung konnte nicht abgeschlossen werden.")?
 }
 
@@ -401,6 +456,10 @@ raise SystemExit(0 if qwen4_tokenizer_dir(model, out, None, model.parent, own=Fa
     Ok(())
 }
 
+fn glimmer_engine_ready(strata: &Path) -> bool {
+    crate::strata_updates::installed(strata).is_some_and(|record| record.glimmer_ready(strata))
+}
+
 pub(crate) async fn prepare(server_root: String, model_root: String, model_file: String, assets: Option<PackageAssets>, stop: Option<Arc<AtomicBool>>) -> Result<String, String> {
     static SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _setup = SETUP.try_lock().map_err(|_| "Eine Strata-Modellvorbereitung läuft bereits.")?;
@@ -447,6 +506,10 @@ pub(crate) async fn prepare(server_root: String, model_root: String, model_file:
         }
         let family = summary.family.unwrap();
         let build = summary.model.unwrap();
+        let glimmer = family == "glimmer";
+        if glimmer && !glimmer_engine_ready(&strata) {
+            return Err("Installiere die Muse-Glimmer-Engine unter Laufzeiten & Updates.".into());
+        }
         let mut files = Vec::new();
         for path in &summary.files { files.push(model_path(&models, Path::new(path))?); }
         if !files.contains(&model) { return Err("Der Strata-Importplan gehört nicht zur ausgewählten Modelldatei.".into()); }
@@ -460,6 +523,31 @@ pub(crate) async fn prepare(server_root: String, model_root: String, model_file:
             }
             Ok(())
         };
+        let (glimmer_projector, glimmer_draft) = if glimmer {
+            let projector = assets.as_ref().and_then(|assets| assets.projector.as_deref())
+                .map(|path| model_path(&models,path)).transpose()?;
+            let draft = match assets.as_ref().map(|assets| assets.companions.as_slice()).unwrap_or_default() {
+                [] => None,
+                [path] => Some(model_path(&models,path)?),
+                _ => return Err("Wähle für Muse Glimmer höchstens eine DFlash-Zusatzdatei.".into()),
+            };
+            if ple.is_some() {
+                return Err("Muse Glimmer benötigt keine PLE-Zusatzdatei.".into());
+            }
+            let pins = glimmer_pins(&strata, &control, &scratch.0, &model, projector.as_deref(),
+                draft.as_deref(), stopped)?;
+            for (role, file) in [("model", Some(model.as_path())), ("projector", projector.as_deref()), ("draft", draft.as_deref())] {
+                let Some(file) = file else { continue; };
+                let size = pins[role][0].as_u64();
+                let digest = pins[role][1].as_str().filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    .ok_or("Datei ist für Muse Glimmer nicht durch Strata Control bestätigt.")?;
+                if size.is_none() || fs::metadata(file).ok().map(|value| value.len()) != size {
+                    return Err("Die Größe einer Muse-Glimmer-Datei entspricht nicht der bestätigten Veröffentlichung.".into());
+                }
+                verify_hash(file, digest, None)?;
+            }
+            (projector, draft)
+        } else { (None, None) };
         let parts = verified["files"].as_array().into_iter().flatten();
         let pinned_parts = parts.clone().any(|entry| entry["sha256"].is_string());
         for (entry, file) in parts.zip(&files) {
@@ -477,8 +565,13 @@ pub(crate) async fn prepare(server_root: String, model_root: String, model_file:
             .args(["--setup", "--yes", "--no-start", "--no-browser", "--output", "jsonl", "--backend", "cuda", "--context", "4096"])
             .args(["--family", &family, "--model", &build, "--data-dir"]).arg(scratch.0.join("data"))
             .arg("--gguf-dir").arg(if pinned_parts {own_files.as_path()}
-                else if family == "qwen4-35b-a3b" && verified["file_kind"] == "strata" {model.as_path()}
+                else if glimmer || family == "qwen4-35b-a3b" && verified["file_kind"] == "strata" {model.as_path()}
                 else { model.parent().ok_or("Modellordner fehlt.")? });
+        if glimmer {
+            // Use the exact main file for setup, exported tokenizer and
+            // defaults. Only add the caller's verified accessories afterwards.
+            command.args(["--vision","no","--mtp","off"]);
+        }
         let native_qwen4 = family == "qwen4-35b-a3b" && verified["file_kind"] == "strata";
         if native_qwen4 && let Some(recipe) = crate::model_package_recipe::strata_local_recipe(&family)
             && let Some((table, default)) = native_table(&model, &family) {
@@ -523,7 +616,7 @@ pub(crate) async fn prepare(server_root: String, model_root: String, model_file:
             selected_features.push(("--vision",projector));
         }
         if let Some(assets) = &assets {
-            if custom.is_none() && let Some(projector) = &assets.projector {
+            if !glimmer && custom.is_none() && let Some(projector) = &assets.projector {
                 if !uses_qwen_gguf { return Err("Strata kann für diese Modellfamilie noch keine ausgewählte Vision-Datei übernehmen.".into()); }
                 command.arg("--gguf-file").arg(format!("mmproj={}", projector.display()));
                 selected_features.push(("--vision", model_path(&models, projector)?));
@@ -545,7 +638,7 @@ pub(crate) async fn prepare(server_root: String, model_root: String, model_file:
                         selected_features.push((config_key, dunce::canonicalize(path).map_err(|_| "Strata-Zusatzdatei nicht lesbar.")?));
                     }
                 }
-            } else if !assets.companions.is_empty() {
+            } else if !glimmer && !assets.companions.is_empty() {
                 return Err("Strata kann die ausgewählten Zusatzgewichte für dieses Paket noch nicht zuordnen.".into());
             }
         }
@@ -565,6 +658,14 @@ pub(crate) async fn prepare(server_root: String, model_root: String, model_file:
         }
         if !managed_program(config["exe"].as_str()) {
             return Err("Die erforderliche Strata-Engine wird von diesem NMS-Build noch nicht verwaltet.".into());
+        }
+        if glimmer {
+            if config["exe"] != "component:strata-glimmer" || config["arch"] != "muse-glimmer"
+                || flag_value(&config, "--model").and_then(|path| dunce::canonicalize(path).ok()).as_ref() != Some(&model) {
+                return Err("Strata hat die gewählte Muse-Glimmer-Hauptdatei nicht vorbereitet.".into());
+            }
+            configure_glimmer_companions(&mut config, glimmer_projector.as_deref(), glimmer_draft.as_deref())?;
+            files.extend(glimmer_projector.into_iter().chain(glimmer_draft));
         }
         ensure_tokenizer(&strata,&scratch.0,&models,&model,&config,|| cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire)))?;
         for (role, path) in selected_features {
@@ -610,7 +711,33 @@ pub(crate) async fn prepare(server_root: String, model_root: String, model_file:
 
 fn managed_program(value: Option<&str>) -> bool {
     matches!(value, Some("component:strata-engine" | "component:strata-q4-lite" |
-        "component:strata-q4-lite/strata" | "component:strata-q4-lite/strata-q4-lite"))
+        "component:strata-q4-lite/strata" | "component:strata-q4-lite/strata-q4-lite" | "component:strata-glimmer"))
+}
+
+fn configure_glimmer_companions(config: &mut Value, projector: Option<&Path>, draft: Option<&Path>) -> Result<(), String> {
+    let args = config["args"].as_array_mut().ok_or("Strata lieferte ungültige Muse-Glimmer-Argumente.")?;
+    if args.iter().any(|arg| arg.as_str().is_some_and(|arg| {
+        matches!(arg.split('=').next(), Some("--mmproj" | "--vision-mode" | "--draft"))
+    })) {
+        return Err("Strata hat nicht angeforderte Muse-Glimmer-Zusatzdateien gewählt.".into());
+    }
+    if let Some(path) = projector {
+        args.extend([json!("--mmproj"), json!(path), json!("--vision-mode"), json!("auto")]);
+    }
+    if let Some(path) = draft {
+        args.extend([json!("--draft"), json!(path)]);
+    }
+    config["args_written"] = config["args"].clone();
+    if let Some(path) = projector {
+        config["glimmer_mmproj"] = json!(path);
+        config["glimmer_vision_device"] = json!("auto");
+        config["ui_vision_enabled"] = json!(true);
+    }
+    if let Some(path) = draft {
+        config["glimmer_draft"] = json!(path);
+        config["drafting"] = json!("dflash2");
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -769,6 +896,9 @@ fn ensure_dflash2(server_root: &Path, run_config: &str, progress: impl Fn(Value)
         return Err("Strata benötigt in dieser Version den Einzel-GPU-Modus mit NVIDIA CUDA.".into());
     }
     let source = read_profile_source(&root,run_config)?;
+    if source["arch"] == "muse-glimmer" {
+        return Ok(());
+    }
     let verified = || draft_pack_files(&root,&source).into_iter()
         .any(|(file,sha)| crate::hub::verify_checksum(&file,sha).is_ok());
     progress(json!({"stage":"checking"}));
@@ -827,8 +957,10 @@ pub(crate) fn profile_features(server_root: &Path, run_config: &str) -> Result<V
     let source = read_profile_source(&root,run_config)?;
     let get = |flag: &str| flag_value(&source,flag);
     let exists = |path: Option<&str>| path.is_some_and(|path| Path::new(path).is_file());
+    let glimmer = source["arch"] == "muse-glimmer";
+    let glimmer_vision = glimmer && exists(source["glimmer_mmproj"].as_str());
     let vision = exists(get("--vision")) || exists(source["vision"]["mmproj"].as_str())
-        || exists(source["vision_config"]["mmproj"].as_str()) || exists(source["qwen4_vision"].as_str());
+        || exists(source["vision_config"]["mmproj"].as_str()) || exists(source["qwen4_vision"].as_str()) || glimmer_vision;
     let available = |path: Option<&str>| path.is_some_and(|path| Path::new(path).exists());
     let mtp = available(get("--mtp")) || available(source["qwen4_mtp"].as_str()) || available(source["ling32_mtp"].as_str());
     let loop_adapter = exists(get("--loop-adapter")) || exists(source["qwen4_loop"].as_str());
@@ -838,12 +970,13 @@ pub(crate) fn profile_features(server_root: &Path, run_config: &str) -> Result<V
     let installed = crate::strata_updates::installed(&root);
     let qwen4 = recipe["engines"].as_array().is_some_and(|engines| engines.contains(&source["exe"]));
     let native_qwen4 = qwen4 && get("--native").is_none();
-    let dflash2_supported = qwen4 && source.pointer("/nmsBinding/customGguf").is_none()
+    let glimmer_draft = glimmer && exists(source["glimmer_draft"].as_str()) && glimmer_engine_ready(&root);
+    let qwen4_dflash2_supported = qwen4 && source.pointer("/nmsBinding/customGguf").is_none()
         && installed.as_ref().is_some_and(|record| record.qwen4_at_least(77))
         && control.join("data/draft_vocab.bin").is_file()
         && source.pointer("/nmsBinding/modelRoot").and_then(Value::as_str)
             .and_then(|path| dunce::canonicalize(path).ok()).is_some_and(|models| models.is_dir());
-    let dflash2 = dflash2_supported && !draft_pack_files(&root,&source).is_empty();
+    let dflash2 = glimmer_draft || qwen4_dflash2_supported && !draft_pack_files(&root,&source).is_empty();
     let server_defaults = SERVER_FIELDS.as_object().into_iter().flatten().filter_map(|(key,_)| {
         let value = if let Some(key) = key.strip_prefix("sampling.") { &source["sampling"][key] } else { &source[key] };
         (value.is_number() || value.is_boolean() || value.is_string()).then_some((key.clone(),value.clone()))
@@ -852,9 +985,9 @@ pub(crate) fn profile_features(server_root: &Path, run_config: &str) -> Result<V
         "family":family,
         "controlVersion":fs::read_to_string(control.join("VERSION")).ok().map(|value|value.trim().to_owned()),
         "vision":vision,
-        "visionDevice":vision && (exists(get("--vision")) && native_qwen4 ||
+        "visionDevice":vision && (glimmer_vision || exists(get("--vision")) && native_qwen4 ||
             qwen4 && source["vision"]["exe"].is_string() && exists(source["vision"]["mmproj"].as_str())),
-        "mtp":mtp,"dflash2":dflash2,"dflash2Supported":dflash2_supported,
+        "mtp":mtp,"dflash2":dflash2,"dflash2Supported":glimmer_draft || qwen4_dflash2_supported,
         "loop":loop_adapter,"effort":source["arch"] == "qwen4exp_q4_lite",
         "nativeQwen4":native_qwen4,"resourceProfiles":qwen4 && installed.is_some_and(|record| record.qwen4_at_least(75)),
         "serverDefaults":server_defaults,
@@ -863,7 +996,7 @@ pub(crate) fn profile_features(server_root: &Path, run_config: &str) -> Result<V
             "ram-reserve-mib":get("--ram-reserve-mib"),"prefill":get("--prefill").or_else(||get("--chunk")),"kv-resident":get("--kv-resident"),
             "spec":get("--spec"),"spec-min-p":get("--spec-min-p"),
             "parallel":source["parallel"].as_u64().map(|value|value.to_string()),
-            "context":get("--max-ctx").or_else(||get("--max-context")).and_then(|value|value.parse::<u32>().ok()),
+            "context":get("--max-ctx").or_else(||get("--max-context")).or_else(||get("--ctx")).and_then(|value|value.parse::<u32>().ok()),
         }
     }))
 }
@@ -877,6 +1010,64 @@ mod tests {
         assert!(managed_program(Some("component:strata-q4-lite/strata")));
         assert!(managed_program(Some("component:strata-q4-lite/strata-q4-lite")));
         assert!(!managed_program(Some("component:strata-q4-lite/not-an-engine")));
+    }
+
+    #[test]
+    fn glimmer_scan_only_adopts_the_selected_published_main_file() {
+        let directory = std::env::temp_dir().join(format!("nms-glimmer-test-{:016x}",getrandom::u64().unwrap()));
+        fs::create_dir(&directory).unwrap();
+        let _cleanup = Scratch(directory.clone(),false);
+        let main = directory.join("muse.gguf");
+        let other = directory.join("other.gguf");
+        fs::write(&main,b"main").unwrap();
+        fs::write(&other,b"other").unwrap();
+        let scan = |verification:&str| json!({"builds":[{"family":"glimmer","can_start":true,
+            "model":"GSQ-RCO-IQ3_XXS","files":[{"role":"model","path":main,"verified":verification}]}]});
+        assert!(glimmer_scan_plan(&scan("size"),&main).is_some());
+        assert!(glimmer_scan_plan(&scan("size"),&other).is_none());
+        assert!(glimmer_scan_plan(&scan("mismatch"),&main).is_none());
+    }
+
+    #[test]
+    fn glimmer_adds_only_assets_approved_for_the_selected_profile() {
+        let projector = Path::new("X:/models/vision.gguf");
+        let draft = Path::new("X:/models/draft.gguf");
+        let mut config = json!({"args":["--ctx","4096"]});
+        configure_glimmer_companions(&mut config,Some(projector),Some(draft)).unwrap();
+        assert_eq!(flag_value(&config,"--mmproj"),projector.to_str());
+        assert_eq!(flag_value(&config,"--draft"),draft.to_str());
+        assert_eq!(config["drafting"],"dflash2");
+        assert!(configure_glimmer_companions(&mut config,None,None).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an isolated server, signed Glimmer engine and the existing Muse Glimmer GGUF; no inference"]
+    fn strata_prepares_scanned_glimmer_without_loading() {
+        let server = std::env::var("NMS_GLIMMER_TEST_ROOT").unwrap();
+        let models = std::env::var("NMS_GLIMMER_TEST_MODEL_ROOT").unwrap();
+        let main = std::env::var("NMS_GLIMMER_TEST_MODEL").unwrap();
+        let main_path = dunce::canonicalize(&main).unwrap();
+        let root = Path::new(&server);
+        assert_eq!(fs::read_to_string(root.join("launcher.ps1")).unwrap().trim(),"exit 1",
+            "use an isolated preparation fixture");
+        let projector = std::env::var_os("NMS_GLIMMER_TEST_PROJECTOR").map(PathBuf::from);
+        let draft = std::env::var_os("NMS_GLIMMER_TEST_DRAFT").map(PathBuf::from);
+        tauri::async_runtime::block_on(async {
+            let plan = inspect_strata_model(server.clone(),models.clone(),main.clone(),None).await.unwrap();
+            assert!(plan.can_prepare,"{:?}",plan.issues);
+            assert_eq!(plan.family.as_deref(),Some("glimmer"));
+            let assets = PackageAssets {projector:projector.clone(),ple:None,companions:draft.clone().into_iter().collect()};
+            let id = prepare(server.clone(),models,main,Some(assets),None).await.unwrap();
+            let (_,config) = crate::profiles::existing_strata(root,&main_path,None).unwrap();
+            let canonical = |path:&Path| dunce::canonicalize(path).unwrap();
+            let bound = |flag| flag_value(&config,flag).map(Path::new).map(canonical);
+            assert_eq!(config["exe"],"component:strata-glimmer");
+            assert_eq!(bound("--model"),Some(main_path));
+            assert_eq!(bound("--mmproj"),projector.as_deref().map(canonical));
+            assert_eq!(bound("--draft"),draft.as_deref().map(canonical));
+            assert!(Path::new(config["tokenizer"].as_str().unwrap()).join("vocab.json").is_file());
+            println!("Prepared isolated Glimmer profile: {id}");
+        });
     }
 
     #[test]

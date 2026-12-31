@@ -1,6 +1,162 @@
 use serde::Deserialize;
 use serde::Serialize;
-use std::{path::{Path, PathBuf}, sync::LazyLock};
+use std::{fs, io::Read, path::{Path, PathBuf}, sync::LazyLock};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum FileRole {
+    Main,
+    SplitPart,
+    Projector,
+    Draft,
+    Ple,
+    ControlVector,
+    Auxiliary,
+    Unsupported,
+}
+
+impl FileRole {
+    pub(crate) fn is_auxiliary(self) -> bool {
+        matches!(self, Self::Projector | Self::Draft | Self::Ple | Self::ControlVector | Self::Auxiliary)
+    }
+}
+
+pub(crate) fn file_role(path: &str) -> FileRole {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+    let tokens: Vec<_> = name.split(['-', '_', '.']).collect();
+    let is_strata = native_strata(&name);
+    if !(is_strata || name.ends_with(".gguf") || crate::profiles::external_gguf_file(path)) {
+        return FileRole::Unsupported;
+    }
+    if name.contains("mmproj") || is_strata && tokens.contains(&"vision") {
+        FileRole::Projector
+    } else if tokens.iter().any(|token| matches!(*token, "eagle3" | "draft" | "dflash" | "dflash2" | "mtp"))
+        || name.contains("speculator") {
+        FileRole::Draft
+    } else if tokens.windows(2).any(|pair| matches!(pair, ["control", "vector"] | ["refusal", "direction"]))
+        || tokens.contains(&"cvec") {
+        FileRole::ControlVector
+    } else if crate::profiles::external_weight_file(path) {
+        FileRole::Ple
+    } else if ["tokenizer", "vocab", "lora", "adapter"].iter().any(|part| name.contains(part))
+        || is_strata && tokens.contains(&"loop") {
+        FileRole::Auxiliary
+    } else if split_descriptor(&name).is_some_and(|(_, index, _, _, _)| index != 1) {
+        FileRole::SplitPart
+    } else {
+        FileRole::Main
+    }
+}
+
+pub(crate) fn local_file_role(path: &Path) -> FileRole {
+    let role = file_role(&path.to_string_lossy());
+    if role != FileRole::Main || native_strata(&path.to_string_lossy()) {
+        return role;
+    }
+    let Ok(meta) = crate::gguf_metadata::read_metadata(path) else { return role };
+    match (meta["general.type"].as_str(), meta["general.architecture"].as_str()) {
+        (Some("adapter"), _) | (_, Some("adapter")) => FileRole::Auxiliary,
+        (_, Some("clip")) => FileRole::Projector,
+        (_, Some("controlvector")) => FileRole::ControlVector,
+        _ => role,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModelFileIssue {
+    pub(crate) role: FileRole,
+    pub(crate) path: PathBuf,
+    pub(crate) blocking: bool,
+}
+
+/// Filename members of an ordinary llama.cpp split. Strata receives the file
+/// set declared in its own run configuration, not synthesized shard names.
+fn split_paths(main: &Path) -> Vec<PathBuf> {
+    main.file_name().and_then(|name| name.to_str())
+        .and_then(|name| split_parts(name).ok().flatten())
+        .into_iter().flatten().map(|name| main.with_file_name(name)).collect()
+}
+
+pub(crate) fn local_file_issues(main: &Path) -> Vec<ModelFileIssue> {
+    if !main.is_file() || file_role(&main.to_string_lossy()) != FileRole::Main
+        || native_strata(&main.to_string_lossy()) {
+        return Vec::new();
+    }
+    // Keep the names visible in the llama.cpp plan even when a separate PLE can
+    // be used to prepare a missing split alias. The manual importer can do that.
+    split_paths(main).into_iter().skip(1).filter(|path| !path.is_file())
+        .map(|path| ModelFileIssue { role: FileRole::SplitPart, path, blocking: true }).collect()
+}
+
+fn configured_path(root: &Path, path: &str) -> PathBuf {
+    root.join(path.trim().trim_matches('"'))
+}
+
+pub(crate) struct StrataBinding {
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) prepared: Option<PathBuf>,
+}
+
+pub(crate) fn strata_binding(root: &Path, run_config: &str) -> Result<StrataBinding, String> {
+    let config = configured_path(root, run_config);
+    let profile_store = dunce::canonicalize(root.join("strata/profiles"))
+        .map_err(|_| "Strata-Profilordner fehlt.")?;
+    let config = dunce::canonicalize(config).map_err(|_| "Strata-Konfiguration fehlt.")?;
+    if !config.starts_with(profile_store) || !config.is_file() {
+        return Err("Strata-Konfiguration liegt außerhalb des Profilordners.".into());
+    }
+    let mut bytes = Vec::new();
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    fs::File::open(config).and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
+        .map_err(|_| "Strata-Konfiguration nicht lesbar.")?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("Strata-Konfiguration zu groß.".into());
+    }
+    let config: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "Strata-Konfiguration ungültig.")?;
+    let files = config.pointer("/nmsBinding/files").and_then(serde_json::Value::as_array).into_iter().flatten()
+        .filter_map(|file| file["path"].as_str()).map(PathBuf::from).collect();
+    let prepared = config.pointer("/nmsBinding/preparedRoot").and_then(serde_json::Value::as_str)
+        .and_then(|path| dunce::canonicalize(path).ok())
+        .filter(|path| path.is_dir() && dunce::canonicalize(root.join("strata/prepared")).is_ok_and(|base|
+            path.parent() == Some(base.as_path()) && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("model-"))));
+    Ok(StrataBinding { files, prepared })
+}
+
+pub(crate) fn profile_file_issues(
+    root: &Path, model: &str, projector: Option<&str>, extra_shards: Option<&str>, draft: Option<&str>,
+    strata_run_config: Option<&str>,
+) -> Vec<ModelFileIssue> {
+    let main = configured_path(root, model);
+    let mut files = vec![(FileRole::Main, main.clone(), true)];
+    if let Some(config) = strata_run_config {
+        match strata_binding(root, config) {
+            Ok(binding) => files.extend(binding.files.into_iter().filter(|path| *path != main).map(|path| {
+                let role = file_role(&path.to_string_lossy());
+                (if role == FileRole::Main { FileRole::Auxiliary } else { role }, path, true)
+            })),
+            Err(_) => return files.into_iter().filter(|(_, path, _)| !path.is_file())
+                .chain([(FileRole::Auxiliary, configured_path(root, config), true)])
+                .map(|(role, path, blocking)| ModelFileIssue { role, path, blocking }).collect(),
+        }
+    } else {
+        files.extend(split_paths(&main).into_iter().skip(1).map(|part| (FileRole::SplitPart, part, true)));
+        files.extend(extra_shards.into_iter().flat_map(|paths| paths.split(',')).filter(|part| !part.trim().is_empty())
+            .map(|part| (FileRole::Ple, configured_path(root, part), true)));
+        if let Some(projector) = projector.filter(|path| !path.is_empty()) {
+            files.push((FileRole::Projector, configured_path(root, projector), true));
+        }
+        if let Some(draft) = draft.filter(|path| !path.is_empty()) {
+            let draft = configured_path(root, draft);
+            files.extend(split_paths(&draft).into_iter().skip(1).map(|part| (FileRole::Draft, part, true)));
+            files.push((FileRole::Draft, draft, true));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    files.into_iter().filter(|(_, path, _)| !path.is_file() && seen.insert(path.clone()))
+        .map(|(role, path, blocking)| ModelFileIssue { role, path, blocking }).collect()
+}
 
 #[derive(Deserialize)]
 pub(crate) struct File {
@@ -193,7 +349,7 @@ fn compatible_table(root: &Path, main: &Path, layout: &crate::gguf_metadata::Qwe
     {
         return false;
     }
-    let split = main.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.contains("-of-"));
+    let split = main.file_name().and_then(|name| name.to_str()).and_then(split_descriptor).is_some();
     crate::gguf_metadata::qwen4_ple(table).is_ok_and(|header| header.is_some_and(|header| {
         if split { layout.accepts_second_part(&header) } else { layout.accepts(&header) }
     }))
@@ -307,14 +463,35 @@ pub(crate) fn resolve_external_ple(root: &Path, main: &Path, shards: Option<&str
 
 /// Returns filenames relative to the main file's directory.
 pub(crate) fn split_parts(name: &str) -> Result<Option<Vec<String>>, String> {
-    let Some((left, right)) = name.rsplit_once("-of-") else { return Ok(None) };
-    let (prefix, index) = left.rsplit_once('-').ok_or("Ungültiger Name der Teildatei.")?;
-    let (count, extension) = right.split_once('.').ok_or("Ungültiger Name der Teildatei.")?;
-    let valid_count = count.len() == 5 && count.bytes().all(|byte| byte.is_ascii_digit());
-    let total = count.parse::<u32>().ok().filter(|total| (2..=256).contains(total));
-    let total = total.filter(|_| valid_count && index == "00001" && extension.eq_ignore_ascii_case("gguf"))
-        .ok_or("Bitte den ersten Teil eines vollständigen Modells auswählen.")?;
-    Ok(Some((1..=total).map(|part| format!("{prefix}-{part:05}-of-{total:05}.{extension}")).collect()))
+    let Some((prefix, index, total, separator, extension)) = split_descriptor(name) else { return Ok(None) };
+    if index != 1 || !(2..=256).contains(&total) {
+        return Err("Bitte den ersten Teil eines vollständigen Modells auswählen.".into());
+    }
+    Ok(Some((1..=total).map(|part| format!("{prefix}-{part:05}{separator}{total:05}.{extension}")).collect()))
+}
+
+// Match the complete conventional suffix rather than treating an ordinary
+// model name like "Book-of-Things.gguf" as a broken split.
+fn split_descriptor(name: &str) -> Option<(&str, u32, u32, &str, &str)> {
+    let offset = name.as_bytes().windows(4).rposition(|bytes| bytes.eq_ignore_ascii_case(b"-of-"))?;
+    let (left, rest) = name.split_at(offset);
+    let (separator, right) = rest.split_at(4);
+    let (prefix, index) = left.rsplit_once('-')?;
+    let (count, extension) = right.split_once('.')?;
+    if !extension.eq_ignore_ascii_case("gguf") || prefix.is_empty()
+        || ![index, count].iter().all(|value| value.len() == 5 && value.bytes().all(|byte| byte.is_ascii_digit())) {
+        return None;
+    }
+    Some((prefix, index.parse().ok()?, count.parse().ok()?, separator, extension))
+}
+
+pub(crate) fn split_main(path: &Path) -> Result<Option<PathBuf>, String> {
+    let name = path.file_name().and_then(|name| name.to_str()).ok_or("Modellname ist ungültig.")?;
+    let Some((prefix, index, count, separator, extension)) = split_descriptor(name) else { return Ok(None) };
+    if !(2..=256).contains(&count) || !(1..=count).contains(&index) {
+        return Err("Ungültiger Name der Teildatei.".into());
+    }
+    Ok(Some(path.with_file_name(format!("{prefix}-00001{separator}{count:05}.{extension}"))))
 }
 
 pub(crate) fn native_strata(path: &str) -> bool {
@@ -322,15 +499,62 @@ pub(crate) fn native_strata(path: &str) -> bool {
 }
 
 pub(crate) fn auxiliary_strata(path: &str) -> bool {
-    if !native_strata(path) { return false; }
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
-    name.split(['-', '_', '.']).any(|token| matches!(token,"mtp"|"vision"|"mmproj"|"draft"|"dflash"|"dflash2"|"engram"|"ple"|"loop"|"tokenizer"))
+    native_strata(path) && file_role(path).is_auxiliary()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn shared_file_roles_keep_muse_control_vectors_and_drafts_out_of_main_models() {
+        use FileRole::*;
+        let cases = [
+            ("Muse-Glimmer-1.5-30B-refusal-direction.gguf", ControlVector),
+            ("nested/Muse-Glimmer-1.5-30B-IQ2_XS.gguf", Main),
+            ("nested/mmproj-Muse-BF16.gguf", Projector),
+            ("nested/dflash-Muse-Q4_K.gguf", Draft),
+            ("ngram/Qwen-table-Q8_0.gguf", Ple),
+            ("gguf/no-ple-Qwen-Q4.gguf", Main),
+            ("book-of-things.gguf", Main),
+            ("model-00002-of-00003.gguf", SplitPart),
+            ("native-loop.strata", Auxiliary),
+        ];
+        for (path, role) in cases { assert_eq!(file_role(path), role, "{path}"); }
+        assert!(split_parts("book-of-things.gguf").unwrap().is_none());
+        assert_eq!(split_parts("model-00001-OF-00002.GGUF").unwrap().unwrap(),
+            ["model-00001-OF-00002.GGUF", "model-00002-OF-00002.GGUF"]);
+    }
+
+    #[test]
+    fn profile_issues_follow_the_runtime_file_plan() {
+        let root = std::env::temp_dir().join(format!("nms-file-plan-{}", getrandom::u64().unwrap()));
+        let models = root.join("models");
+        let strata = root.join("strata/profiles");
+        fs::create_dir_all(&models).unwrap();
+        fs::create_dir_all(&strata).unwrap();
+        let main = models.join("model-00001-of-00002.gguf");
+        let alias = models.join("model-00002-of-00002.gguf");
+        let table = models.join("ngram.gguf");
+        let config = strata.join("test.json");
+        fs::write(&main, b"model").unwrap();
+        fs::write(&table, b"table").unwrap();
+        fs::write(&config, serde_json::to_vec(&serde_json::json!({"nmsBinding": {"files": [
+            {"path": main}, {"path": table}
+        ]}})).unwrap()).unwrap();
+        let main = main.to_str().unwrap();
+        let source = config.to_str().unwrap();
+        assert_eq!(profile_file_issues(&root, main, None, None, None, None),
+            [ModelFileIssue {role: FileRole::SplitPart, path: alias, blocking: true}]);
+        assert!(profile_file_issues(&root, main, None, None, None, Some(source)).is_empty());
+        fs::remove_file(&table).unwrap();
+        assert_eq!(profile_file_issues(&root, main, None, None, None, Some(source)),
+            [ModelFileIssue {role: FileRole::Ple, path: table, blocking: true}]);
+        fs::remove_file(main).unwrap();
+        fs::remove_file(config).unwrap();
+        for directory in [strata, root.join("strata"), models, root] { fs::remove_dir(directory).unwrap(); }
+    }
 
     fn gguf(path: &Path, table: bool, width: u32) {
         write_gguf(path, table, width, None);

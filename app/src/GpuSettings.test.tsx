@@ -114,6 +114,20 @@ test("keeps telemetry and model selection together with a single GPU",()=>{
   expect(action).toHaveBeenCalledExactlyOnceWith("second","load");
 });
 
+test("prevents loading an incomplete profile from the GPU overview",()=>{
+  localStorage.clear();
+  const action=vi.fn();
+  render(<GpuOverview gpus={[{slot:1,backend:"cuda",device:"CUDA0",build:"b123"}]}
+    profiles={[{id:"incomplete",state:"unloaded",gpuSlot:1,loadedContext:null,
+      modelFileIssues:[{path:"D:/Models/part-2.gguf",blocking:true}]}]}
+    adapters={[]} busy={false} onAction={action} status={state=>state}/>);
+  const load=screen.getByRole("button",{name:"Auf GPU 1 laden"});
+  expect(load).toHaveProperty("disabled",true);
+  expect(screen.getByText("Modelldatei fehlt").getAttribute("title")).toBe("D:/Models/part-2.gguf");
+  fireEvent.click(load);
+  expect(action).not.toHaveBeenCalled();
+});
+
 test("shows live load, shared memory and token counts separately for each GPU",()=>{
   localStorage.clear();
   const gpus: ActiveGpu[]=[

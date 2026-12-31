@@ -115,6 +115,21 @@ test('switches Vision for native Strata and Qwen4 GGUF and keeps their flags dis
   assert.equal(gguf.vision.gpu,false);
 });
 
+test('Muse Glimmer keeps its own context, concurrency and accessory arguments', () => {
+  const source = {backend:'cuda',arch:'muse-glimmer',glimmer_mmproj:'X:/m/vision.gguf',
+    glimmer_draft:'X:/m/draft.gguf',args:['--model','X:/m/main.gguf','--ctx','4096','--parallel','1',
+      '--mmproj','X:/m/vision.gguf','--vision-mode','auto','--draft','X:/m/draft.gguf']};
+  const options = {options:{},env:{},parallel:2,vision:'cpu',server:{drafting:'dflash2'}};
+  const enabled = prepareConfig(source,options,'glimmer',8192,'CUDA0');
+  assert.deepEqual(enabled.args,['--model','X:/m/main.gguf','--mmproj','X:/m/vision.gguf','--draft','X:/m/draft.gguf',
+    '--ctx','8192','--parallel','2','--vision-mode','cpu']);
+  const disabled = prepareConfig(source,{...options,vision:'off',server:{drafting:'off'}},'glimmer',8192,'CUDA0');
+  assert.deepEqual(disabled.args,['--model','X:/m/main.gguf','--ctx','8192','--parallel','2']);
+  assert.equal(disabled.ui_vision_enabled,false);
+  assert.throws(()=>prepareConfig(source,{...options,options:{mmproj:'X:/other.gguf'}},'glimmer',8192,'CUDA0'),
+    /über das NMS-Profil verwaltet/);
+});
+
 test('binds a prepared configuration to the exact selected model and detects changed files', t => {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(),'nms-strata-binding-'));
   t.after(()=>fs.rmSync(fixture,{recursive:true,force:true}));

@@ -15,14 +15,21 @@ pub(crate) fn url(repo:&str,kind:&str,revision:Option<&str>,filename:Option<&str
  {let mut seg=u.path_segments_mut().map_err(|_|"Ungültige URL.")?;if kind=="metadata"||kind=="tree"{seg.extend(["api","models"]);}for p in repo.split('/'){seg.push(p);}if kind=="metadata" {if let Some(rev)=revision {seg.push("revision");seg.push(rev);}}if kind=="tree"{seg.push("tree");seg.push(revision.ok_or("Revision fehlt.")?);}if kind=="download"{seg.push("resolve");seg.push(revision.ok_or("Revision fehlt.")?);for p in filename.ok_or("Dateiname fehlt.")?.split('/'){seg.push(p);}}}
  Ok(u)
 }
-pub(crate) async fn response_json(c:&reqwest::Client,u:reqwest::Url)->Result<Value,String>{let r=c.get(u).header("User-Agent","Nemory-Model-Server/0.1").send().await.map_err(|_|"Hugging Face ist nicht erreichbar.".to_owned())?;if !r.status().is_success(){return Err(format!("Hugging Face meldet HTTP {}. Bei eingeschränkten Modellen kann eine Freigabe erforderlich sein.",r.status()))}r.json().await.map_err(|_|"Ungültige Antwort von Hugging Face.".into())}
+pub(crate) async fn response_json(c:&reqwest::Client,u:reqwest::Url)->Result<Value,String>{let r=c.get(u).header("User-Agent","Nemory-Model-Server/0.1").send().await.map_err(|_|"Hugging Face ist nicht erreichbar.".to_owned())?;if !r.status().is_success(){return Err(hub_status_error("Hugging Face meldet",r.status()))}r.json().await.map_err(|_|"Ungültige Antwort von Hugging Face.".into())}
+fn hub_status_error(message: &str, status: reqwest::StatusCode) -> String {
+    let response = format!("{message} HTTP {}.",status.as_u16());
+    if matches!(status,reqwest::StatusCode::UNAUTHORIZED|reqwest::StatusCode::FORBIDDEN) {
+        return format!("{response} Bitte Repository-Freigabe und Hugging-Face-Token prüfen.");
+    }
+    response
+}
 pub(crate) async fn tree_files(c:&reqwest::Client,repo:&str,revision:&str)->Result<(Vec<Value>,bool),String>{
  let mut next=Some(url(repo,"tree",Some(revision),None)?);if let Some(u)=next.as_mut(){u.query_pairs_mut().append_pair("recursive","true").append_pair("expand","true").append_pair("limit","100");}
  let mut all=Vec::new();let mut pages=0;
  while let Some(u)=next {
   if pages>=50{return Ok((all,true))}pages+=1;
   let r=c.get(u).header("User-Agent","Nemory-Model-Server/0.1").send().await.map_err(|_|"Hugging Face ist nicht erreichbar.")?;
-  if !r.status().is_success(){return Err(format!("Dateiliste nicht verfügbar: HTTP {}.",r.status()))}
+  if !r.status().is_success(){return Err(hub_status_error("Dateiliste nicht verfügbar:",r.status()))}
   let link=r.headers().get(reqwest::header::LINK).and_then(|v|v.to_str().ok()).map(str::to_owned);
   let page:Vec<Value>=r.json().await.map_err(|_|"Ungültige Dateiliste.")?;all.extend(page);
   next=link.and_then(|s|s.split(',').find(|part|part.contains("rel=\"next\"")).and_then(|p|p.split('<').nth(1)).and_then(|p|p.split('>').next()).and_then(|s|reqwest::Url::parse(s).ok()).filter(|u|u.scheme()=="https"&&u.host_str()==Some("huggingface.co")));
@@ -88,7 +95,11 @@ pub async fn hub_details(repo:String,hf_token:Option<String>)->Result<Value,Stri
  if revision.len()!=40||!revision.chars().all(|x|x.is_ascii_hexdigit()){return Err("Ungültige Repository-Revision.".into())}
  let public = client(None)?;
  let (entries,readme,base_model,template)=tokio::join!(tree_files(&c,&repo,revision),read_card_text(&c,&repo,revision),read_base_model(&public,declared_base_model(&meta)),read_model_template(&c,&repo,revision,&meta));let (entries,truncated)=entries?;
- let list:Vec<_>=entries.iter().filter(|x|x["type"]=="file"&&x["path"].as_str().is_some_and(|p|p.to_ascii_lowercase().ends_with(".gguf")||crate::profiles::external_gguf_file(p)||crate::model_package_recipe::native_strata(p)||crate::model_package_recipe::strata_optional_file(p))).map(|x|json!({"path":x["path"],"size":x["size"],"sha256":x.pointer("/lfs/oid")})).collect();
+ let list:Vec<_>=entries.iter().filter_map(|entry|{
+     let path=entry["path"].as_str().filter(|path|entry["type"]=="file" && downloadable_file(path))?;
+     Some(json!({"path":path,"size":entry["size"],"sha256":entry.pointer("/lfs/oid"),
+         "role":crate::model_package_recipe::file_role(path)}))
+ }).collect();
  Ok(json!({"id":meta["id"],"revision":revision,"gated":meta["gated"],"pipeline":model_pipeline(&meta),"card":meta["cardData"],"tags":model_tags(&meta),"gguf":{"architecture":meta.pointer("/gguf/architecture"),"total":meta.pointer("/gguf/total"),"context_length":meta.pointer("/gguf/context_length")},"readme":readme,"hubTemplate":template,"baseModel":base_model,"downloads":meta["downloads"],"files":list,"limitReached":truncated}))
 }
 
@@ -319,7 +330,23 @@ fn status(active: &Active) -> Value {
 }
 #[tauri::command]
 pub fn download_status() -> Vec<Value> {
-    jobs().lock().map(|lock| lock.iter().map(status).collect()).unwrap_or_default()
+    jobs().lock().map(|mut lock| {
+        lock.retain(|item| item.job.package_file || download_visible(&item.job));
+        lock.iter().map(status).collect()
+    }).unwrap_or_default()
+}
+fn download_visible(job: &Job) -> bool {
+    !matches!(job.status.as_str(), "complete" | "registration_pending") || Path::new(&job.target).is_file()
+}
+#[tauri::command]
+pub fn dismiss_download(id: String) -> Result<(), String> {
+    let mut lock = jobs().lock().map_err(|_| "Downloadstatus nicht verfügbar.")?;
+    if let Some(position) = lock.iter().position(|item| item.job.id == id) {
+        let job = &lock[position].job;
+        if job.package_file || active_status(&job.status) { return Err("Ein laufender Download kann nicht aus der Liste entfernt werden.".into()); }
+        lock.remove(position);
+    }
+    Ok(())
 }
 pub(crate) fn target_in_progress(path: &Path) -> bool {
     let key=path.to_string_lossy().replace('/',"\\").to_lowercase();
@@ -379,26 +406,183 @@ pub fn discard_download(id: String) -> Result<String, String> {
     guard.remove(index);
     Ok("Unvollständiger Download wurde verworfen.".into())
 }
+fn model_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut pending=vec![(root.to_owned(),0u8)];
+    let mut found=Vec::new();
+    let mut visited=0usize;
+    while let Some((dir,depth))=pending.pop() {
+        if depth>12 { continue; }
+        for entry in fs::read_dir(&dir).map_err(|_|"Ein Modellordner kann nicht gelesen werden.")? {
+            let entry=entry.map_err(|_|"Modellordner nicht lesbar.")?;
+            visited+=1;
+            if visited>50000 { return Err("Zu viele Dateien im Modellordner.".into()); }
+            let kind=entry.file_type().map_err(|_|"Dateityp nicht lesbar.")?;
+            if kind.is_symlink() { continue; }
+            let path=entry.path();
+            if kind.is_dir() {
+                let resolved=dunce::canonicalize(&path).map_err(|_|"Modellordner nicht lesbar.")?;
+                if resolved.starts_with(root) { pending.push((resolved,depth+1)); }
+            } else if kind.is_file() && (path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("gguf"))
+                || crate::model_package_recipe::native_strata(&path.to_string_lossy())) {
+                found.push(path);
+            }
+        }
+    }
+    found.sort_unstable();
+    Ok(found)
+}
+
 #[tauri::command]
 pub fn scan_model_files(model_root:String)->Result<Vec<Value>,String>{
- let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;if !root.is_dir(){return Err("Modellordner existiert nicht.".into())}
- let mut pending=vec![(root.clone(),0u8)];let mut found=Vec::new();let mut visited=0usize;
- while let Some((dir,depth))=pending.pop(){if depth>12{continue}let entries=fs::read_dir(dir).map_err(|_|"Ein Modellordner kann nicht gelesen werden.")?;for entry in entries{let entry=entry.map_err(|_|"Modellordner kann nicht gelesen werden.")?;visited+=1;if visited>50000{return Err("Zu viele Dateien im Modellordner.".into())}let ty=entry.file_type().map_err(|_|"Dateityp nicht lesbar.")?;if ty.is_symlink(){continue}let path=entry.path();if ty.is_dir(){let resolved=dunce::canonicalize(&path).map_err(|_|"Modellordner nicht lesbar.")?;if resolved.starts_with(&root){pending.push((resolved,depth+1));}}else if ty.is_file()&&(path.extension().is_some_and(|e|e.eq_ignore_ascii_case("gguf"))||crate::model_package_recipe::native_strata(&path.to_string_lossy())){let size=entry.metadata().map_err(|_|"Dateigröße nicht lesbar.")?.len();let info=read_info(&path);let task=info.as_ref().ok().and_then(|x|x.as_ref()).and_then(|x|x.pipeline.clone());found.push(json!({"path":path.to_string_lossy(),"size":size,"modelTask":task,"infoError":info.is_err()}));}}}
- found.sort_by(|a,b|a["path"].as_str().cmp(&b["path"].as_str()));Ok(found)
+    let root=local_download_root(&model_root)?;
+    let mut found=Vec::new();
+    let mut copies:std::collections::BTreeMap<(u64,String), Vec<usize>>=std::collections::BTreeMap::new();
+    for path in model_files(&root)? {
+        let size=fs::metadata(&path).map_err(|_|"Dateigröße nicht lesbar.")?.len();
+        let info=read_info(&path);
+        let role=crate::model_package_recipe::local_file_role(&path);
+        let source=info.as_ref().ok().and_then(Option::as_ref);
+        if role==crate::model_package_recipe::FileRole::Main {
+            if let Some(source)=source.filter(|source|hex_digest(&source.manifest.sha256,64)) {
+                copies.entry((size,source.manifest.sha256.to_ascii_lowercase())).or_default().push(found.len());
+            }
+        }
+        found.push(json!({"path":path,"size":size,"modelTask":source.and_then(|source|source.pipeline.as_deref()),
+            "infoError":info.is_err(),"role":role,"llamaFileIssues":crate::model_package_recipe::local_file_issues(&path)}));
+    }
+    for group in copies.values().filter(|group|group.len()>1) {
+        let paths:Vec<_>=group.iter().take(5).filter_map(|index|found[*index]["path"].as_str().map(str::to_owned)).collect();
+        for index in group {
+            let path=found[*index]["path"].as_str().unwrap_or_default();
+            found[*index]["sameDownloadFiles"]=json!(paths.iter().filter(|other|other.as_str()!=path).take(4).collect::<Vec<_>>());
+            found[*index]["sameDownloadFileCount"]=json!(group.len()-1);
+        }
+    }
+    Ok(found)
 }
+const PART_SUFFIX: &str = ".nms-part";
+const PART_META_SUFFIX: &str = ".nms-part.json";
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingDownload {
+    repo: Option<String>,
+    revision: Option<String>,
+    file: String,
+    target: PathBuf,
+    downloaded: u64,
+    total: Option<u64>,
+    resumable: bool,
+    partial_exists: bool,
+    metadata_exists: bool,
+    final_exists: bool,
+}
+
+fn downloadable_file(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".gguf") || crate::profiles::external_gguf_file(path)
+        || crate::model_package_recipe::native_strata(path) || crate::model_package_recipe::strata_optional_file(path)
+}
+
+fn partial_paths(target: &Path) -> Option<(PathBuf, PathBuf)> {
+    let name = target.file_name()?.to_str()?;
+    Some((target.with_file_name(format!("{name}{PART_SUFFIX}")), target.with_file_name(format!("{name}{PART_META_SUFFIX}"))))
+}
+
+fn local_download_root(model_root: &str) -> Result<PathBuf, String> {
+    dunce::canonicalize(model_root).ok().filter(|root|root.is_dir())
+        .ok_or_else(|| "Modellordner nicht lesbar.".into())
+}
+
+fn regular_file(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(stat) if stat.is_file() && !stat.file_type().is_symlink() => Ok(Some(stat)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err("Downloadrest ist keine lesbare reguläre Datei.".into()),
+    }
+}
+
+fn hex_digest(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn recovered_download(root: &Path, target: &Path) -> Option<PendingDownload> {
+    let parent = target.parent()?;
+    if dunce::canonicalize(parent).ok().as_deref() != Some(parent) { return None; }
+    let relative = target.strip_prefix(root).ok()?.to_str()?.replace('\\', "/");
+    let parts = safe_path(&relative).ok()?;
+    if parts.len() < 3 || !downloadable_file(&relative) { return None; }
+    repository(&parts[..2].join("/")).ok()?;
+    let (partial, metadata) = partial_paths(target)?;
+    let partial = regular_file(&partial).ok()?;
+    let metadata_stat = regular_file(&metadata).ok()?;
+    if partial.is_none() && metadata_stat.is_none() { return None; }
+    let final_exists = match fs::symlink_metadata(target) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return None,
+    };
+    let downloaded = partial.as_ref().map_or(0, fs::Metadata::len);
+    let manifest = metadata_stat.as_ref().filter(|stat| stat.len() <= 65536)
+        .and_then(|_|fs::read(metadata).ok())
+        .and_then(|bytes|serde_json::from_slice::<Manifest>(&bytes).ok())
+        .filter(|manifest| repository(&manifest.repo).is_ok() && safe_path(&manifest.file).is_ok()
+            && relative.eq_ignore_ascii_case(&format!("{}/{}",manifest.repo,manifest.file))
+            && hex_digest(&manifest.revision,40) && hex_digest(&manifest.sha256,64) && manifest.size>0);
+    let resumable = manifest.as_ref().is_some_and(|manifest| !final_exists && downloaded<=manifest.size);
+    Some(PendingDownload {
+        file: manifest.as_ref().map_or_else(||parts[2..].join("/"),|m|m.file.clone()),
+        target:target.to_owned(), downloaded, total:manifest.as_ref().map(|m|m.size),
+        repo:manifest.as_ref().map(|m|m.repo.clone()),revision:manifest.map(|m|m.revision),
+        resumable,partial_exists:partial.is_some(),metadata_exists:metadata_stat.is_some(),final_exists,
+    })
+}
+
 #[tauri::command]
-pub fn pending_downloads(model_root:String)->Result<Vec<Value>,String>{
- let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;if !root.is_dir(){return Err("Modellordner existiert nicht.".into())}
- let mut dirs=vec![(root.clone(),0u8)];let mut found=Vec::new();let mut visited=0usize;
- while let Some((dir,depth))=dirs.pop(){if depth>12{continue}for item in fs::read_dir(&dir).map_err(|_|"Modellordner nicht lesbar.")?{let item=item.map_err(|_|"Modellordner nicht lesbar.")?;visited+=1;if visited>50000{return Err("Zu viele Dateien im Modellordner.".into())}let ty=item.file_type().map_err(|_|"Dateityp nicht lesbar.")?;if ty.is_symlink(){continue}let path=item.path();if ty.is_dir(){let resolved=dunce::canonicalize(&path).map_err(|_|"Modellordner nicht lesbar.")?;if resolved.starts_with(&root){dirs.push((resolved,depth+1));}continue}
-  let name=match item.file_name().to_str(){Some(n) if n.ends_with(".nms-part.json")=>n.to_owned(),_=>continue};
-  let manifest:Manifest=match fs::read(&path).ok().and_then(|b|serde_json::from_slice(&b).ok()){Some(v)=>v,None=>continue};if repository(&manifest.repo).is_err()||safe_path(&manifest.file).is_err(){continue}
-  let parts=safe_path(&manifest.file)?;let mut expected=root.clone();for p in manifest.repo.split('/').chain(parts[..parts.len()-1].iter().copied()){expected.push(p)}
-  let resolved=match dunce::canonicalize(expected){Ok(p)=>p,Err(_)=>continue};if resolved!=dir||name!=format!("{}.nms-part.json",parts.last().unwrap()){continue}
-  let partial=dir.join(format!("{}.nms-part",parts.last().unwrap()));let downloaded=match fs::metadata(partial){Ok(m) if m.is_file()&&m.len()<=manifest.size=>m.len(),_=>continue};
-  found.push(json!({"repo":manifest.repo,"revision":manifest.revision,"file":manifest.file,"target":dir.join(parts.last().unwrap()),"downloaded":downloaded,"total":manifest.size}));
- }}
- Ok(found)
+pub fn pending_downloads(model_root:String)->Result<Vec<PendingDownload>,String>{
+    let root=local_download_root(&model_root)?;
+    let mut dirs=vec![(root.clone(),0u8)];
+    let mut targets=std::collections::BTreeSet::new();
+    let mut visited=0usize;
+    while let Some((dir,depth))=dirs.pop() {
+        if depth>12 { continue; }
+        for item in fs::read_dir(&dir).map_err(|_|"Modellordner nicht lesbar.")? {
+            let item=item.map_err(|_|"Modellordner nicht lesbar.")?;
+            visited+=1;
+            if visited>50000 { return Err("Zu viele Dateien im Modellordner.".into()); }
+            let kind=item.file_type().map_err(|_|"Dateityp nicht lesbar.")?;
+            if kind.is_symlink() { continue; }
+            if kind.is_dir() {
+                let resolved=dunce::canonicalize(item.path()).map_err(|_|"Modellordner nicht lesbar.")?;
+                if resolved.starts_with(&root) { dirs.push((resolved,depth+1)); }
+            } else if kind.is_file() {
+                if let Some(name) = item.file_name().to_str().and_then(|name|name.strip_suffix(PART_META_SUFFIX).or_else(||name.strip_suffix(PART_SUFFIX))) {
+                    if downloadable_file(name) { targets.insert(dir.join(name)); }
+                }
+            }
+        }
+    }
+    Ok(targets.iter().filter_map(|target|recovered_download(&root,target)).collect())
+}
+
+#[tauri::command]
+pub fn discard_pending_download(model_root: String, expected: PendingDownload) -> Result<String, String> {
+    let _slots = download_slots().clone().try_acquire_many_owned(PARALLEL_DOWNLOADS as u32)
+        .map_err(|_| "Bitte den laufenden Download zuerst abschließen oder pausieren.")?;
+    let root = local_download_root(&model_root)?;
+    remove_pending_download(&root, &expected)?;
+    if let Ok(mut lock) = jobs().lock() {
+        lock.retain(|item| Path::new(&item.job.target)!=expected.target || !matches!(item.job.status.as_str(),"paused"|"cancelled"|"error"));
+    }
+    Ok("Unvollständiger Download wurde verworfen.".into())
+}
+
+fn remove_pending_download(root: &Path, expected: &PendingDownload) -> Result<(), String> {
+    let actual = recovered_download(&root,&expected.target).ok_or("Downloadrest ist nicht mehr verfügbar.")?;
+    if &actual != expected { return Err("Downloadrest hat sich geändert. Bitte erneut prüfen.".into()); }
+    let (partial,metadata) = partial_paths(&actual.target).ok_or("Ungültiger Dateiname.")?;
+    if actual.partial_exists { fs::remove_file(partial).map_err(|_|"Teildatei konnte nicht entfernt werden.")?; }
+    if actual.metadata_exists { fs::remove_file(metadata).map_err(|_|"Downloadmetadaten konnten nicht entfernt werden.")?; }
+    Ok(())
 }
 pub(crate) fn safe_path(path:&str)->Result<Vec<&str>,String>{let parts:Vec<_>=path.split('/').collect();if parts.is_empty()||parts.iter().any(|p|p.is_empty()||*p=="."||*p==".."||p.ends_with('.')||p.ends_with(' ')||p.chars().any(|c|c.is_control()||"\\:*?\"<>|".contains(c))){return Err("Dateipfad wird unter Windows nicht unterstützt.".into())}Ok(parts)}
 #[derive(Clone,Serialize,Deserialize,PartialEq)]
@@ -411,6 +595,23 @@ struct ModelInfo {
     pipeline: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
+}
+fn publish_metadata<T: Serialize + serde::de::DeserializeOwned + PartialEq>(path: &Path, value: &T) -> Result<bool, String> {
+    let read = || fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<T>(&bytes).ok());
+    if regular_file(path)?.is_some() {
+        return if read().as_ref()==Some(value) { Ok(false) } else { Err("Vorhandene Downloadmetadaten stimmen nicht überein.".into()) };
+    }
+    let encoded = serde_json::to_vec(value).map_err(|_|"Downloadmetadaten konnten nicht vorbereitet werden.")?;
+    let nonce=getrandom::u64().map_err(|_|"Downloadmetadaten konnten nicht vorbereitet werden.")?;
+    let temporary = path.with_extension(format!("tmp-{nonce:016x}"));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)
+        .map_err(|_|"Downloadmetadaten konnten nicht vorbereitet werden.")?;
+    let result = file.write_all(&encoded).and_then(|_|file.sync_all());
+    drop(file);
+    if result.and_then(|_|move_no_replace(&temporary,path)).is_ok() { return Ok(true); }
+    let _=fs::remove_file(temporary);
+    if regular_file(path)?.is_some() && read().as_ref()==Some(value) { return Ok(false); }
+    Err("Downloadmetadaten konnten nicht gespeichert werden.".into())
 }
 fn info_path(file:&Path)->Result<PathBuf,String>{let name=file.file_name().and_then(|s|s.to_str()).ok_or("Dateiname ungültig.")?;Ok(file.with_file_name(format!("{name}.nms-info.json")))}
 fn chat_task(pipeline:Option<&str>)->bool {matches!(pipeline,Some("text-generation"|"conversational"|"image-text-to-text"))}
@@ -440,12 +641,18 @@ pub(crate) fn local_info(file:&Path)->Option<Value>{read_info(file).ok().flatten
 pub(crate) fn check_manual_chat(file:&Path)->Result<(),String>{
  let first=read_info(file)?;
  if let Some(info)=&first {if let Some(task)=info.pipeline.as_deref(){if !chat_task(Some(task)){return Err(format!("Hugging Face bezeichnet dieses Modell als {task}. Dafür wird kein Chatmodell eingerichtet."))}}}
- let name=file.file_name().and_then(|s|s.to_str()).unwrap_or("");
- if let Some((left,right))=name.rsplit_once("-of-"){if let Some((prefix,index))=left.rsplit_once('-'){
-  if index=="00001" {if let Some(count)=right.strip_suffix(".gguf").or_else(||right.strip_suffix(".GGUF")).and_then(|s|s.parse::<u32>().ok()).filter(|n|(2..=256).contains(n)) {
-   for n in 2..=count {let item=file.with_file_name(format!("{prefix}-{n:05}-of-{count:05}.gguf"));if !item.is_file(){continue}let part=read_info(&item)?;match (&first,part){(None,None)=>{},(Some(a),Some(b)) if a.manifest.repo==b.manifest.repo&&a.manifest.revision==b.manifest.revision&&a.pipeline==b.pipeline=>{},_=>return Err("Modellteile haben unterschiedliche oder unvollständige Herkunftsdaten und werden nicht kombiniert.".into())}}
-  }}
- }}
+ if crate::model_package_recipe::split_main(file)?.as_deref()==Some(file) {
+     let name=file.file_name().and_then(|s|s.to_str()).ok_or("Dateiname ungültig.")?;
+     for part in crate::model_package_recipe::split_parts(name)?.into_iter().flatten().skip(1) {
+         let item=file.with_file_name(part);
+         if !item.is_file() { continue; }
+         match (&first,read_info(&item)?) {
+             (None,None)=>{},
+             (Some(a),Some(b)) if a.manifest.repo==b.manifest.repo&&a.manifest.revision==b.manifest.revision&&a.pipeline==b.pipeline=>{},
+             _=>return Err("Modellteile haben unterschiedliche oder unvollständige Herkunftsdaten und werden nicht kombiniert.".into()),
+         }
+     }
+ }
  Ok(())
 }
 #[tauri::command]
@@ -453,13 +660,13 @@ pub async fn start_download(repo:String,revision:String,file:String,model_root:S
  start_download_internal(repo,revision,file,model_root,hf_token,server_root,Some(reserve_slot()?)).await
 }
 pub(crate) async fn start_download_internal(repo:String,revision:String,file:String,model_root:String,hf_token:Option<String>,server_root:Option<String>,slot:Option<tokio::sync::OwnedSemaphorePermit>)->Result<String,String>{
- repository(&repo)?;safe_path(&repo)?;let parts=safe_path(&file)?;if !file.to_ascii_lowercase().ends_with(".gguf")&&!crate::profiles::external_gguf_file(&file)&&!crate::model_package_recipe::native_strata(&file)&&!crate::model_package_recipe::strata_optional_file(&file){return Err("Nur GGUF- und Strata-Dateien werden unterstützt.".into())}
+ repository(&repo)?;safe_path(&repo)?;let parts=safe_path(&file)?;if !downloadable_file(&file){return Err("Nur GGUF- und Strata-Dateien werden unterstützt.".into())}
  if revision.len()!=40||!revision.chars().all(|x|x.is_ascii_hexdigit()){return Err("Ungültige Revision.".into())}
  let c=client(hf_token.as_deref())?;let metadata=response_json(&c,url(&repo,"metadata",Some(&revision),None)?).await?;
  if metadata["sha"].as_str()!=Some(revision.as_str()){return Err("Modellinformationen gehören nicht zur ausgewählten Revision.".into())}
  let pipeline=model_pipeline(&metadata).map(str::to_ascii_lowercase);let (entries,_)=tree_files(&c,&repo,&revision).await?;
  let entry=entries.iter().find(|e|e["path"].as_str()==Some(&file)).ok_or("Datei nicht in der angeforderten Revision gefunden.")?;
- let size=entry["size"].as_u64().ok_or("Dateigröße unbekannt.")?;let sha=entry.pointer("/lfs/oid").and_then(Value::as_str).ok_or("Keine vertrauenswürdige SHA-256-Prüfsumme verfügbar.")?.to_owned();
+ let size=entry["size"].as_u64().filter(|size|*size>0).ok_or("Dateigröße unbekannt.")?;let sha=entry.pointer("/lfs/oid").and_then(Value::as_str).ok_or("Keine vertrauenswürdige SHA-256-Prüfsumme verfügbar.")?.to_owned();
  if sha.len()!=64||!sha.chars().all(|x|x.is_ascii_hexdigit()){return Err("Ungültige SHA-256-Prüfsumme.".into())}
  let root=Path::new(&model_root);if !root.is_dir(){return Err("Modellverzeichnis existiert nicht.".into())}let canonical=dunce::canonicalize(root).map_err(|_|"Modellverzeichnis nicht lesbar.")?;
  let mut dir=canonical.clone();
@@ -477,14 +684,21 @@ pub(crate) async fn start_download_internal(repo:String,revision:String,file:Str
  }
  let source=url(&repo,"download",Some(&revision),Some(&file))?;
  let target=dir.join(parts.last().ok_or("Datei fehlt.")?);
+ let (partial,manifest_path)=partial_paths(&target).ok_or("Ungültiger Dateiname.")?;
+ let manifest=Manifest{repo:repo.clone(),revision:revision.clone(),file:file.clone(),size,sha256:sha.clone()};
+ let info=ModelInfo{local_alias:None,manifest:manifest.clone(),pipeline:pipeline.clone(),tags:model_tags(&metadata)};
+ let needs_package=crate::profiles::requires_external_weights(&file)
+     || crate::model_package_recipe::external_ple_recipe(&repo,&revision,&file).is_some();
+ let auto_manifest=if server_root.is_some() && chat_task(pipeline.as_deref()) && !needs_package
+     && crate::profiles::auto_candidate(&target.to_string_lossy())?.is_some(){Some(manifest.clone())}else{None};
  let target_key=target.to_string_lossy().replace('/',"\\").to_lowercase();
  let target_volume=crate::storage::volume_path(&dir)?;
  let mut lock=jobs().lock().map_err(|_|"Downloadstatus nicht verfügbar.")?;
  if lock.iter().any(|item|item.target_key==target_key&&active_status(&item.job.status)){
      return Err("Für diese Datei läuft bereits ein Download.".into());
  }
- if let Ok(existing)=fs::symlink_metadata(&target) {
-     if !existing.is_file() || existing.file_type().is_symlink() || existing.len()!=size
+ if let Some(existing)=regular_file(&target).map_err(|_|"Die vorhandene Datei passt nicht zum Download und bleibt erhalten.")? {
+     if existing.len()!=size
          || !dunce::canonicalize(&target).is_ok_and(|path| path.starts_with(&canonical))
      {
          return Err("Die vorhandene Datei passt nicht zum Download und bleibt erhalten.".into());
@@ -499,41 +713,58 @@ pub(crate) async fn start_download_internal(repo:String,revision:String,file:Str
      });
      drop(lock);
      let task=id.clone();
-     tauri::async_runtime::spawn_blocking(move || {
+     tauri::async_runtime::spawn(async move {
          let _slot=slot;
-         let mut updated=Instant::now();
-         let result=verify_checksum_with_progress(&target,&sha,|bytes|{
-             if bytes>=size || updated.elapsed()>=Duration::from_millis(200) {
-                 change(&task,|job|job.downloaded=bytes.min(size));
-                 updated=Instant::now();
-             }
-             Ok(())
-         });
-         change(&task,|job|{
-             let (status,message)=if result.is_ok() {
-                 ("complete","Vorhandene Datei ist SHA-256-geprüft und wird wiederverwendet.")
+         let checked=target.clone();
+         let task_for_verify=task.clone();
+         let check=tauri::async_runtime::spawn_blocking(move || {
+             let mut updated=Instant::now();
+             verify_checksum_with_progress(&checked,&sha,|bytes|{
+                 if bytes>=size || updated.elapsed()>=Duration::from_millis(200) {
+                     change(&task_for_verify,|job|job.downloaded=bytes.min(size));
+                     updated=Instant::now();
+                 }
+                 Ok(())
+             }).map_err(|_|"SHA-256 der vorhandenen Datei stimmt nicht. Die Datei bleibt erhalten.")?;
+             let recorded=if let Some(existing) = read_info(&checked)? {
+                 if existing.manifest.repo!=info.manifest.repo || existing.manifest.file!=info.manifest.file
+                     || !existing.manifest.sha256.eq_ignore_ascii_case(&info.manifest.sha256) {
+                     return Err("Die verifizierte Datei hat bereits abweichende Herkunftsdaten.".into());
+                 }
+                 existing.manifest
              } else {
-                 ("error","SHA-256 der vorhandenen Datei stimmt nicht. Die Datei bleibt erhalten.")
+                 publish_metadata(&info_path(&checked)?,&info)?;
+                 info.manifest
              };
-             job.status=status.into();
-             job.message=message.into();
-         });
+             if auto_manifest.is_some() { publish_metadata(&marker_path(&checked)?,&recorded)?; }
+             if !partial.exists() && regular_file(&manifest_path).ok().flatten().is_some()
+                 && fs::read(&manifest_path).ok().and_then(|bytes|serde_json::from_slice::<Manifest>(&bytes).ok()).as_ref()==Some(&manifest) {
+                 let _=fs::remove_file(manifest_path);
+             }
+             Ok::<_,String>(auto_manifest.is_some())
+         }).await;
+         let result=match check {
+             Ok(Ok(register))=> {finish_verified_download(&task,server_root.filter(|_|register),model_root,target,pipeline,needs_package).await;return;}
+             Ok(Err(message))=>message,
+             Err(_)=>"Dateiprüfung konnte nicht abgeschlossen werden.".into(),
+         };
+         change(&task,|job|{job.status="error".into();job.message=result});
      });
      return Ok(id);
  }
- let partial=dir.join(format!("{}.nms-part",parts.last().unwrap()));let manifest_path=dir.join(format!("{}.nms-part.json",parts.last().unwrap()));
- let manifest=Manifest{repo:repo.clone(),revision:revision.clone(),file:file.clone(),size,sha256:sha.clone()};
- let offset=if partial.exists()||manifest_path.exists(){let saved:Manifest=serde_json::from_slice(&fs::read(&manifest_path).map_err(|_|"Unvollständiger Download ohne passende Metadaten; Datei bleibt erhalten.")?).map_err(|_|"Ungültige Downloadmetadaten.")?;if saved!=manifest||!partial.is_file(){return Err("Vorhandener unvollständiger Download gehört zu einer anderen Datei und bleibt erhalten.".into())}fs::metadata(&partial).map_err(|_|"Unvollständige Datei nicht lesbar.")?.len()}else{0};
+ let partial_stat=regular_file(&partial)?;
+ let saved_manifest=regular_file(&manifest_path)?;
+ if partial_stat.is_some() && saved_manifest.is_none() { return Err("Unvollständiger Download ohne passende Metadaten; Datei bleibt erhalten.".into()); }
+ if saved_manifest.is_some() && fs::read(&manifest_path).ok().and_then(|bytes|serde_json::from_slice::<Manifest>(&bytes).ok()).as_ref()!=Some(&manifest) {
+     return Err("Vorhandener unvollständiger Download gehört zu einer anderen Datei und bleibt erhalten.".into());
+ }
+ let offset=partial_stat.as_ref().map_or(0,fs::Metadata::len);
  if offset>size{return Err("Unvollständige Datei ist größer als erwartet und bleibt erhalten.".into())}
  let reserved=lock.iter().filter(|item|item.volume==target_volume&&active_status(&item.job.status)).fold(0u64,|sum,item|sum.saturating_add(item.job.total.saturating_sub(item.job.downloaded)));
  if size-offset>crate::storage::free_space(&dir)?.0.saturating_sub(reserved){return Err("Nicht genug freier Speicherplatz für diesen und die laufenden Downloads.".into())}
- if !partial.exists(){let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|_|"Temporäre Datei konnte nicht erstellt werden.")?;f.flush().map_err(|_|"Temporäre Datei konnte nicht geschrieben werden.")?;fs::write(&manifest_path,serde_json::to_vec(&manifest).map_err(|_|"Metadatenfehler.")?).map_err(|_|"Downloadmetadaten konnten nicht gespeichert werden.")?;}
+ if saved_manifest.is_none() { publish_metadata(&manifest_path,&manifest)?; }
+ if partial_stat.is_none() { fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|_|"Temporäre Datei konnte nicht erstellt werden.")?; }
  let target_for_auto=target.clone();
- let info=ModelInfo{local_alias:None,manifest:manifest.clone(),pipeline:pipeline.clone(),tags:model_tags(&metadata)};
- let needs_package=crate::profiles::requires_external_weights(&file)
-     || crate::model_package_recipe::external_ple_recipe(&repo,&revision,&file).is_some();
- let auto_manifest=if server_root.is_some() && chat_task(pipeline.as_deref()) && !needs_package
-     && crate::profiles::auto_candidate(&target.to_string_lossy())?.is_some(){Some(manifest.clone())}else{None};
  let id=new_job_id();
  let stop=Arc::new(AtomicBool::new(false));
  let wake=Arc::new(tokio::sync::Notify::new());
@@ -551,20 +782,24 @@ pub(crate) async fn start_download_internal(repo:String,revision:String,file:Str
    Ok(false)=>{interrupted(&task_id);return},
    Err(error)=>{change(&task_id,|job|{job.status="error".into();job.message=error});return},
   }
-  let (status,message)=if let Some(server)=server_root.filter(|_|auto_manifest.is_some()){
-   change(&task_id,|job|{job.status="registering".into();job.message="Datei geprüft; Modell wird automatisch hinzugefügt.".into();});
-   match register_file(server,model_root,target_for_auto,false).await {
+  finish_verified_download(&task_id,server_root.filter(|_|auto_manifest.is_some()),model_root,target_for_auto,pipeline,needs_package).await;
+ });
+ Ok(id)
+}
+
+async fn finish_verified_download(task_id:&str,server_root:Option<String>,model_root:String,target:PathBuf,pipeline:Option<String>,needs_package:bool) {
+  let (status,message)=if let Some(server)=server_root {
+   change(task_id,|job|{job.status="registering".into();job.message="Datei geprüft; Modell wird automatisch hinzugefügt.".into();});
+   match register_file(server,model_root,target,false).await {
     Ok(crate::profiles::AutoOutcome::Ready(id))=>("complete",format!("SHA-256 geprüft. Modell automatisch hinzugefügt: {id}")),
     Ok(crate::profiles::AutoOutcome::Auxiliary)=>("complete","Zusatzdatei geprüft; kein eigenständiges Chatmodell.".into()),
     Ok(crate::profiles::AutoOutcome::AwaitingParts)=>("complete","Teil geprüft; das Modell wird hinzugefügt, sobald alle Teile vorhanden sind.".into()),
     Err(e)=>("registration_pending",format!("Datei geprüft; automatisches Hinzufügen ausstehend: {e}")),
    }
   } else {
-   ("complete",if crate::profiles::auto_candidate(&target_for_auto.to_string_lossy()).ok().flatten().is_none(){"SHA-256 geprüft. Zusatzdatei gespeichert; kein eigenständiges Chatmodell.".into()}else if pipeline.is_none(){"SHA-256 geprüft. Modelltyp unbekannt; bitte vor dem manuellen Hinzufügen prüfen.".into()}else if needs_package{"SHA-256 geprüft. Lade das Modellpaket mit den erforderlichen externen Gewichten herunter.".into()}else if !chat_task(pipeline.as_deref()){format!("SHA-256 geprüft. Modelltyp {} wird nicht automatisch als Chat eingerichtet.",pipeline.as_deref().unwrap_or("unbekannt"))}else{"SHA-256 geprüft. Datei gespeichert.".into()})
+   ("complete",if crate::profiles::auto_candidate(&target.to_string_lossy()).ok().flatten().is_none(){"SHA-256 geprüft. Zusatzdatei gespeichert; kein eigenständiges Chatmodell.".into()}else if pipeline.is_none(){"SHA-256 geprüft. Modelltyp unbekannt; bitte vor dem manuellen Hinzufügen prüfen.".into()}else if needs_package{"SHA-256 geprüft. Lade das Modellpaket mit den erforderlichen externen Gewichten herunter.".into()}else if !chat_task(pipeline.as_deref()){format!("SHA-256 geprüft. Modelltyp {} wird nicht automatisch als Chat eingerichtet.",pipeline.as_deref().unwrap_or("unbekannt"))}else{"SHA-256 geprüft. Datei gespeichert.".into()})
   };
-  change(&task_id, |job| {job.status=status.into();job.message=message;});
- });
- Ok(id)
+  change(task_id, |job| {job.status=status.into();job.message=message;});
 }
 fn marker_path(file:&Path)->Result<PathBuf,String>{let name=file.file_name().and_then(|s|s.to_str()).ok_or("Dateiname ungültig.")?;Ok(file.with_file_name(format!("{name}.nms-auto.json")))}
 pub(crate) static PROFILE_REGISTRATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -618,8 +853,8 @@ async fn register_file(server_root:String,model_root:String,file:PathBuf,reverif
  }
  if let Err(e)=crate::profiles::validate_shards(&candidate.to_string_lossy()){if e.contains("unvollständig"){return Ok(crate::profiles::AutoOutcome::AwaitingParts)}return Err(e)}
  let name=candidate.file_name().and_then(|n|n.to_str()).ok_or("Dateiname ungültig.")?;
- let mut files=Vec::new();
- if let Some((left,right))=name.rsplit_once("-of-") {let (prefix,_)=left.rsplit_once('-').ok_or("Ungültiger Dateiname.")?;let count=right.strip_suffix(".gguf").or_else(||right.strip_suffix(".GGUF")).and_then(|s|s.parse::<u32>().ok()).ok_or("Ungültige Teilanzahl.")?;if !(2..=256).contains(&count){return Err("Ungültige Teilanzahl.".into())}let ext=if right.ends_with(".GGUF"){".GGUF"}else{".gguf"};for n in 1..=count{files.push(candidate.with_file_name(format!("{prefix}-{n:05}-of-{count:05}{ext}")));}} else {files.push(candidate.clone())}
+ let files=crate::model_package_recipe::split_parts(name)?.map_or_else(||vec![candidate.clone()],
+     |parts|parts.into_iter().map(|name|candidate.with_file_name(name)).collect::<Vec<_>>());
  let multiple=files.len()>1;let mut markers=Vec::new();let mut group_source:Option<(String,String)>=None;
  for item in files {
   let marker=marker_path(&item)?;let data=match fs::read(&marker){Ok(v)=>v,Err(_)=>return Ok(crate::profiles::AutoOutcome::AwaitingParts)};
@@ -639,8 +874,8 @@ async fn register_file(server_root:String,model_root:String,file:PathBuf,reverif
 #[tauri::command]
 pub async fn reconcile_auto_models(server_root:String,model_root:String)->Result<Vec<String>,String>{
  if is_active(){return Ok(Vec::new())}
- let files=scan_model_files(model_root.clone())?;let mut messages=Vec::new();
- for f in files {let Some(path)=f["path"].as_str() else{continue};let path=PathBuf::from(path);if !marker_path(&path)?.is_file(){continue}
+ let files=model_files(&local_download_root(&model_root)?)?;let mut messages=Vec::new();
+ for path in files {if !marker_path(&path)?.is_file(){continue}
   match register_file(server_root.clone(),model_root.clone(),path.clone(),true).await {
    Ok(crate::profiles::AutoOutcome::Ready(id))=>{let message=format!("Modell automatisch hinzugefügt: {id}");if let Ok(mut jobs)=jobs().lock(){for item in jobs.iter_mut().filter(|item|item.job.status=="registration_pending"&&item.job.target.eq_ignore_ascii_case(&path.to_string_lossy())){item.job.status="complete".into();item.job.message=message.clone();}}messages.push(message)},
    Ok(crate::profiles::AutoOutcome::AwaitingParts|crate::profiles::AutoOutcome::Auxiliary)=>{},
@@ -694,24 +929,77 @@ async fn download(id:&str,c:reqwest::Client,source:reqwest::Url,partial:PathBuf,
  if offset<size {
   let mut request=c.get(source);if offset>0{request=request.header(reqwest::header::RANGE,format!("bytes={offset}-"));}
   let mut r=tokio::select!{r=request.send()=>r.map_err(|_|"Downloadverbindung fehlgeschlagen; Fortsetzen ist möglich.".to_owned())?,_=wake.notified()=>{return Ok(false)}};
-  if offset>0 { if r.status()!=reqwest::StatusCode::PARTIAL_CONTENT{return Err("Fortsetzen vom Server nicht unterstützt; vorhandene Teildatei bleibt erhalten.".into())} let expected=format!("bytes {offset}-"); if !r.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v|v.to_str().ok()).is_some_and(|v|v.starts_with(&expected)&&v.ends_with(&format!("/{size}"))) {return Err("Ungültiger Fortsetzungsbereich; Teildatei bleibt erhalten.".into())} }
-  if offset==0&&!r.status().is_success(){return Err(format!("Download abgelehnt: HTTP {}.",r.status()))}
+  if !r.status().is_success(){return Err(hub_status_error("Download abgelehnt:",r.status()))}
+ if offset>0 { if r.status()!=reqwest::StatusCode::PARTIAL_CONTENT{return Err("Fortsetzen vom Server nicht unterstützt; vorhandene Teildatei bleibt erhalten.".into())} let expected=format!("bytes {offset}-"); if !r.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v|v.to_str().ok()).is_some_and(|v|v.starts_with(&expected)&&v.ends_with(&format!("/{size}"))) {return Err("Ungültiger Fortsetzungsbereich; Teildatei bleibt erhalten.".into())} }
   let mut out=fs::OpenOptions::new().append(true).open(&partial).map_err(|_|"Teildatei nicht beschreibbar.")?;let mut count=offset;
   loop {let next=tokio::select!{v=r.chunk()=>v.map_err(|_|"Verbindung unterbrochen; Fortsetzen ist möglich.")?,_=wake.notified()=>{out.flush().ok();return Ok(false)}};let Some(chunk)=next else {break};if stop.load(Ordering::Acquire){out.flush().ok();return Ok(false)}count=count.checked_add(chunk.len() as u64).ok_or("Dateigröße zu groß.")?;if count>size{return Err("Server lieferte mehr Daten als erwartet; Teildatei bleibt erhalten.".into())}out.write_all(&chunk).map_err(|_|"Schreiben fehlgeschlagen; Speicherplatz prüfen.")?;record_progress(id,count);}
  }
  if stop.load(Ordering::Acquire){return Ok(false)}
  if fs::metadata(&partial).map_err(|_|"Teildatei fehlt.")?.len()!=size{return Err("Download unvollständig; Fortsetzen ist möglich.".into())}
  {let mut lock=jobs().lock().map_err(|_|"Downloadstatus nicht verfügbar.")?;if stop.load(Ordering::Acquire){return Ok(false)}if let Some(item)=lock.iter_mut().find(|item|item.job.id==id){item.job.status="verifying".into();}}let path_for_hash=partial.clone();let expected_hash=sha.clone();tauri::async_runtime::spawn_blocking(move||verify_checksum(&path_for_hash,&expected_hash)).await.map_err(|_|"Dateiprüfung konnte nicht abgeschlossen werden.")??;
-  let mut marker_created=false;let marker=marker_path(&target)?;
- if let Some(m)=auto_manifest {let encoded=serde_json::to_vec(&m).map_err(|_|"Modellregistrierung konnte nicht vorbereitet werden.")?;match fs::OpenOptions::new().write(true).create_new(true).open(&marker){Ok(mut f)=>{marker_created=true;f.write_all(&encoded).and_then(|_|f.sync_all()).map_err(|_|"Modellregistrierung konnte nicht vorbereitet werden.")?},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{let saved:Manifest=serde_json::from_slice(&fs::read(&marker).map_err(|_|"Vorhandene Modellregistrierung ist nicht lesbar.")?).map_err(|_|"Vorhandene Modellregistrierung ist ungültig.")?;if saved!=m{return Err("Vorhandene Modellregistrierung gehört zu einer anderen Datei.".into())}},Err(_)=>return Err("Modellregistrierung konnte nicht vorbereitet werden.".into())}}
- let info_file=info_path(&target)?;let mut info_created=false;let encoded=serde_json::to_vec(&info).map_err(|_|"Modellinformationen konnten nicht vorbereitet werden.")?;
- match fs::OpenOptions::new().write(true).create_new(true).open(&info_file){Ok(mut f)=>{info_created=true;f.write_all(&encoded).and_then(|_|f.sync_all()).map_err(|_|"Modellinformationen konnten nicht gespeichert werden.")?},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{let saved:ModelInfo=serde_json::from_slice(&fs::read(&info_file).map_err(|_|"Vorhandene Modellinformationen sind nicht lesbar.")?).map_err(|_|"Vorhandene Modellinformationen sind ungültig.")?;if saved!=info{return Err("Vorhandene Modellinformationen gehören zu einer anderen Datei.".into())}},Err(_)=>return Err("Modellinformationen konnten nicht gespeichert werden.".into())}
- if move_no_replace(&partial,&target).is_err(){if marker_created{let _=fs::remove_file(&marker);}if info_created{let _=fs::remove_file(&info_file);}return Err("Zieldatei konnte nicht angelegt werden oder existiert bereits; Teildatei bleibt erhalten.".into())}fs::remove_file(&manifest).ok();Ok(true)
+ let info_file=info_path(&target)?;
+ let marker=marker_path(&target)?;
+ let info_created=publish_metadata(&info_file,&info)?;
+ let marker_created=if let Some(source)=auto_manifest {
+     match publish_metadata(&marker,&source) {
+         Ok(created)=>created,
+         Err(error)=>{
+             if info_created { let _=fs::remove_file(&info_file); }
+             return Err(error);
+         }
+     }
+ } else { false };
+ if move_no_replace(&partial,&target).is_err(){
+     if marker_created { let _=fs::remove_file(&marker); }
+     if info_created { let _=fs::remove_file(&info_file); }
+     return Err("Zieldatei konnte nicht angelegt werden oder existiert bereits; Teildatei bleibt erhalten.".into());
+ }
+ let _=fs::remove_file(manifest);
+ Ok(true)
 }
 #[cfg(test)]
 mod tests {
  use super::*;
  static TEST_AUTO_LOCK:Mutex<()>=Mutex::new(());
+ #[test]
+ fn recovered_package_parts_and_orphans_are_discardable_without_touching_final_files() {
+     let temp=std::env::temp_dir().join(format!("nms-recovery-{}",getrandom::u64().unwrap()));
+     fs::create_dir_all(temp.join("owner/repo/quant")).unwrap();
+     struct Cleanup(PathBuf);
+     impl Drop for Cleanup { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
+     let _cleanup=Cleanup(temp.clone());
+     let root=dunce::canonicalize(&temp).unwrap();
+     let target=root.join("owner/repo/quant/model-00001-of-00002.gguf");
+     let (partial,metadata)=partial_paths(&target).unwrap();
+     let manifest=Manifest{repo:"owner/repo".into(),revision:"a".repeat(40),
+        file:"quant/model-00001-of-00002.gguf".into(),size:8,sha256:"b".repeat(64)};
+     assert!(publish_metadata(&metadata,&manifest).unwrap());
+     assert!(!publish_metadata(&metadata,&manifest).unwrap());
+     let recovered=recovered_download(&root,&target).unwrap();
+     assert!(recovered.resumable);
+     assert!(!recovered.partial_exists);
+     fs::write(&partial,b"part").unwrap();
+     assert!(remove_pending_download(&root,&recovered).is_err());
+     let pending=pending_downloads(root.to_string_lossy().into_owned()).unwrap();
+     assert_eq!(pending.len(),1);
+     assert!(pending[0].resumable);
+     assert_eq!(pending[0].downloaded,4);
+     fs::write(&target,b"complete").unwrap();
+     assert!(remove_pending_download(&root,&pending[0]).is_err());
+     let recovered=recovered_download(&root,&target).unwrap();
+     assert!(recovered.final_exists);
+     assert!(!recovered.resumable);
+     remove_pending_download(&root,&recovered).unwrap();
+     assert_eq!(fs::read(&target).unwrap(),b"complete");
+     assert!(!metadata.exists());
+     assert!(!partial.exists());
+     fs::write(&partial,b"orphan").unwrap();
+     let orphan=recovered_download(&root,&target).unwrap();
+     assert!(orphan.repo.is_none());
+     assert!(!orphan.resumable);
+     remove_pending_download(&root,&orphan).unwrap();
+     assert_eq!(fs::read(&target).unwrap(),b"complete");
+ }
  fn fixture_job(id:&str,path:&Path)->Active {
      Active{
          job:Job{id:id.into(),repo:"a/b".into(),revision:"r".into(),file:"a.gguf".into(),status:"downloading".into(),downloaded:4,total:10,message:String::new(),target:path.to_string_lossy().into_owned(),package_file:false},
@@ -994,7 +1282,7 @@ mod tests {
    assert_eq!(fs::read(&target).unwrap(),wrong);
    let part=target.with_file_name("stories260K.gguf.nms-part");let manifest=target.with_file_name("stories260K.gguf.nms-part.json");
    fs::remove_file(&target).unwrap();fs::write(&part,&data[..data.len()/2]).unwrap();fs::write(&manifest,serde_json::to_vec(&Manifest{repo:"ggml-org/models".into(),revision:revision.clone(),file:file.into(),size:data.len() as u64,sha256:"270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d".into()}).unwrap()).unwrap();
-   let pending=pending_downloads(temp.to_string_lossy().into_owned()).unwrap();assert_eq!(pending.len(),1);assert_eq!(pending[0]["file"],file);assert_eq!(pending[0]["downloaded"],data.len()/2);
+   let pending=pending_downloads(temp.to_string_lossy().into_owned()).unwrap();assert_eq!(pending.len(),1);assert_eq!(pending[0].file,file);assert_eq!(pending[0].downloaded,data.len() as u64/2);assert!(pending[0].resumable);
    start_download("ggml-org/models".into(),revision.clone(),file.into(),temp.to_string_lossy().into_owned(),None,None).await.unwrap();
    pause_download(download_status().pop().unwrap()["id"].as_str().unwrap().into()).unwrap();let mut paused=false;for _ in 0..100{let state=download_status().pop().unwrap();if state["status"]=="paused"{paused=true;break}tokio::time::sleep(Duration::from_millis(50)).await;}assert!(paused,"download did not pause promptly");
    start_download("ggml-org/models".into(),revision,file.into(),temp.to_string_lossy().into_owned(),None,None).await.unwrap();

@@ -34,6 +34,22 @@ describe('Modellkatalog: nachvollziehbare Kennzeichnung', () => {
     expect(fileBadges('repo/model-00002-of-00003.gguf')[0].label).toBe('Teil 2 von 3');
     expect(fileBadges('repo-mmproj/model-q4.gguf')[0].label).toBe('Einzeldatei · ungeprüft');
   });
+  it('keeps the Muse control vector out of model choices and preserves engine-specific accessories', () => {
+    const weights = (path: string) => ({path, size: 1024, sha256: 'a'.repeat(64)});
+    const main = weights('gsq-rco/Muse-Glimmer-IQ3_XXS.gguf');
+    const vector = weights('Muse-Glimmer-1.5-30B-refusal-direction.gguf');
+    const projector = {...weights('vision.gguf'), role: 'projector' as const};
+    const declaredAuxiliary = {...weights('renamed.gguf'), role: 'draft' as const};
+    const files = [main, vector, projector, declaredAuxiliary];
+    expect(modelVariants(files).map(variant => variant.path)).toEqual([main.path]);
+    expect(projectorFiles(files, main.path)).toEqual([projector]);
+    expect(fileBadges(vector.path)[0].label).toBe('Mögliche Spezial-/Zusatzdatei');
+  });
+  it('resolves split paths with the casing used by the repository', () => {
+    const first = {path:'nested/Model-00001-OF-00002.GGUF', size:3, sha256:'a'.repeat(64)};
+    const second = {path:'nested/Model-00002-OF-00002.GGUF', size:8, sha256:'b'.repeat(64)};
+    expect(modelVariants([first,second])).toEqual([expect.objectContaining({files:[first,second],complete:true})]);
+  });
   it('kennzeichnet Fähigkeiten nur mit passenden Hub-Angaben und behandelt fehlende Daten als unbekannt', () => {
     const badges = capabilityBadges('text-generation', ['tool-use']);
     expect(badges[1]).toMatchObject({label:'Tool-Aufrufe: Unterstützt · Laut Hugging Face', detail:expect.stringContaining('Hugging-Face-Metadatum')});
