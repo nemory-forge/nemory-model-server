@@ -1,0 +1,3 @@
+- A signed package registry keeps model file assignments up to date independently of NMS releases. Registered packages pin each file to a repository revision and SHA-256, with layouts for llama.cpp and Strata.
+- My Models recognises registered files by checksum, including renamed local GGUF shards. Catalog packages carry the selected model, projector, PLE or draft files through to profile setup.
+- Shared model storage reuses verified files on NTFS. Settings offers a preview for consolidating downloaded copies and reclaiming unreferenced storage.

@@ -1,0 +1,3 @@
+- Ein signiertes Paketregister aktualisiert die Dateizuordnung unabhängig von NMS-Releases. Registrierte Pakete legen Revision und SHA-256 je Datei fest und können unterschiedliche Dateisätze für llama.cpp und Strata angeben.
+- Meine Modelle erkennt registrierte Dateien anhand ihrer Prüfsumme, auch nach dem Umbenennen lokaler GGUF-Teile. Der Katalog übernimmt das ausgewählte Modell und die passenden Vision-, PLE- oder Draft-Dateien in die Profileinrichtung.
+- Der gemeinsame Modellspeicher verwendet geprüfte Dateien auf NTFS wieder. In den Einstellungen zeigt eine Vorschau, welche Downloadkopien zusammengeführt und welche Daten ohne Dateiverweise freigegeben werden können.
