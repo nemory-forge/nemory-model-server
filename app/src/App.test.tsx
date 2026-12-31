@@ -1703,14 +1703,17 @@ it("keeps Strata in the runtime table and rereads its local status using the sha
 
 it.each(["0.1.78","0.1.85"])("updates Strata Control %s with the other runtimes",async controlVersion=>{
   const fallback=backend.invoke.getMockImplementation()!;
-  const installed={controlVersion:"0.1.78",engineVersion:"0.1.73",qwen4Version:"0.1.77"};
-  const current={...installed,installed:true,updateAvailable:false,sequence:154};
+  let installed={controlVersion:"0.1.78",engineVersion:"0.1.73",qwen4Version:"0.1.77",glimmerVersion:"0.1.75",sequence:154};
+  const current={...installed,installed:true,updateAvailable:false};
   const update={...current,controlVersion,qwen4Version:"0.1.78",updateAvailable:true,sequence:155};
   let offer=current;
   backend.invoke.mockImplementation(async(name,args)=>{
     if(name==="get_strata_runtime_status") return {controlFound:true,runtimeReady:true,controlVersion:installed.controlVersion,managed:installed};
     if(name==="check_strata_update")return offer;
-    if(name==="install_strata_update")return {...update,updateAvailable:false};
+    if(name==="install_strata_update"){
+      installed=update;
+      return {...update,updateAvailable:false};
+    }
     return fallback(name,args);
   });
   render(<App/>);
@@ -1718,25 +1721,40 @@ it.each(["0.1.78","0.1.85"])("updates Strata Control %s with the other runtimes"
   fireEvent.click(await screen.findByRole("button",{name:"Einstellungen"}));
   const row=within(await screen.findByRole("row",{name:/^Strata/}));
   expect(await row.findByText("Aktuell")).toBeTruthy();
+  const versions=within(row.getByLabelText("Strata-Komponenten"));
+  const component=(label:string)=>within(versions.getByText(label).parentElement!);
+  expect(component("Strata Control").getByText("0.1.78")).toBeTruthy();
+  expect(component("Allgemeine Engine").getByText("0.1.73")).toBeTruthy();
+  expect(component("Qwen4").getByText("0.1.77")).toBeTruthy();
+  expect(component("Muse Glimmer").getByText("0.1.75")).toBeTruthy();
+  expect(await row.findByText("Paketstand 154")).toBeTruthy();
   offer=update;
   await act(async()=>{for(const receive of [...backend.updateListeners])receive();});
-  expect(await row.findByText(controlVersion==="0.1.78" ? "Qwen4 0.1.78" : controlVersion)).toBeTruthy();
+  expect(await component("Qwen4").findByTitle("Update auf 0.1.78")).toBeTruthy();
+  expect(component("Qwen4").getByText("0.1.77")).toBeTruthy();
+  expect(component("Allgemeine Engine").queryByTitle(/Update auf/)).toBeNull();
+  expect(component("Muse Glimmer").queryByTitle(/Update auf/)).toBeNull();
+  if(controlVersion==="0.1.85") expect(component("Strata Control").getByTitle("Update auf 0.1.85")).toBeTruthy();
   expect(await screen.findByText("Ein Update für Strata ist verfügbar.")).toBeTruthy();
   fireEvent.click(screen.getByRole("button",{name:"Alle aktualisieren"}));
   await answerConfirmation("Installieren");
   await waitFor(()=>expect(backend.invoke).toHaveBeenCalledWith("install_strata_update",expect.objectContaining({expectedSequence:155})));
   expect(await row.findByText("Aktuell")).toBeTruthy();
-  expect(row.getByText(controlVersion)).toBeTruthy();
+  expect(component("Strata Control").getByText(controlVersion)).toBeTruthy();
+  expect(component("Qwen4").getByText("0.1.78")).toBeTruthy();
+  expect(component("Qwen4").queryByTitle(/Update auf/)).toBeNull();
+  expect(await row.findByText("Paketstand 155")).toBeTruthy();
 });
 
 it("shows a failed Strata feed check for an installed runtime and retries it manually",async()=>{
   const fallback=backend.invoke.getMockImplementation()!;
   let checks=0;
   backend.invoke.mockImplementation(async(name,args)=>{
-    if(name==="get_strata_runtime_status")return {runtimeReady:true,controlFound:true,controlVersion:"0.1.78"};
+    if(name==="get_strata_runtime_status")return {runtimeReady:true,controlFound:true,controlVersion:"0.1.78",
+      managed:{controlVersion:"0.1.78", engineVersion:"0.1.73", qwen4Version:"0.1.77", sequence:154}};
     if(name==="check_strata_update"){
       if(++checks===1)throw "Die Strata-Release-Quelle ist nicht erreichbar.";
-      return {installed:true,updateAvailable:false,controlVersion:"0.1.78",sequence:154};
+      return {installed:true,updateAvailable:false,controlVersion:"0.1.78",engineVersion:"0.1.73",qwen4Version:"0.1.77",sequence:154};
     }
     return fallback(name,args);
   });
@@ -1744,8 +1762,11 @@ it("shows a failed Strata feed check for an installed runtime and retries it man
   fireEvent.click(await screen.findByRole("button",{name:"Einstellungen"}));
   const row=within(await screen.findByRole("row",{name:/^Strata/}));
   expect(await row.findByText("Status nicht verfügbar")).toBeTruthy();
+  expect(await row.findByText("0.1.73")).toBeTruthy();
+  expect(row.getByText("Paketstand 154")).toBeTruthy();
   fireEvent.click(screen.getByRole("button",{name:"Auf Updates prüfen"}));
   expect(await row.findByText("Aktuell")).toBeTruthy();
+  expect(row.getByText("Nicht angeboten")).toBeTruthy();
 });
 
 it.each([false,true])("offers a signed Strata install or repair only after confirmation (repair=%s)",async(repairRequired)=>{

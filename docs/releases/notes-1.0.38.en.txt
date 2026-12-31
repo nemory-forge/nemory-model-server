@@ -1,0 +1,3 @@
+- The Strata row in Settings → Runtime updates shows the package revision and installed versions of Strata Control, the general engine, the Qwen4 engine, and the Muse Glimmer engine. Available updates appear next to the affected components.
+- Exact token preflight for text Chat Completions now supports Strata Control 0.1.100 with compatible Qwen4 profiles. Tests with Qwen4 Orca matched the counts against generation for tool calls and tool replay with none, medium, and high reasoning.
+- With Strata Control 0.1.100, NMS can verify medium reasoning on compatible Qwen4 profiles and report it in the Responses API. Available levels depend on the verified profile.

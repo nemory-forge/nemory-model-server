@@ -6,6 +6,8 @@ Nemory Model Server unterstützt vorbereitete Strata-Profile auf Windows mit ein
 
 Öffne **Einstellungen → Laufzeiten & Updates → Auf Updates prüfen** und wähle in der Strata-Zeile **Strata installieren**, **Strata aktualisieren** oder **Strata reparieren**, je nach Status. NMS fragt die signierte Strata-Release-Quelle ab und aktiviert eine Version erst nach Prüfung des Feeds, der Größen und Prüfsummen sowie der Engine-Dateilisten. Die Verwaltung umfasst Strata Control, die allgemeine Strata-CUDA-Engine und die Qwen4-CUDA-Engine. Für Muse Glimmer installiert NMS zusätzlich die Glimmer-Engine, sofern ein geprüftes Windows-Paket zur GPU und zum Treiber passt.
 
+Die Strata-Zeile zeigt den installierten Paketstand und die Version jeder Komponente. Bei einem verfügbaren Update steht die angebotene Version neben der betroffenen Komponente.
+
 Unter dem NMS-Serverordner erwartet das Gateway:
 
 - Strata Control und die von NMS installierten NVIDIA-CUDA-Engines in versionierten Ordnern unter `strata/managed`
@@ -50,9 +52,9 @@ In Pi wählst du die NMS-Profil-ID des vorbereiteten Strata-Modells. Verwende al
 
 Die gemeinsame NMS-Route `POST /v1/profiles/{id}/token-preflight` zählt die Eingabetokens eines geplanten Text-Chats einschließlich Werkzeug-Replay und Reasoning-Optionen. Sie meldet das aktive Kontextfenster und den Restplatz für die Ausgabe. Die Prüfung startet keine Inferenz. [API-Vertrag](PROFILE-CONTEXT-API.md#tokenprüfung-und-fähigkeitsangaben)
 
-Lade ein kompatibles Qwen4-Profil mit einem geprüften Strata-Control-Build. `GET /v1/models` muss für genau dieses Profil `nmsOperations.exactTokenPreflight: true` zurückgeben. Mit Strata Control 0.1.97 bis 0.1.99 kann NMS zusätzlich `medium` prüfen und für Responses melden. Qwen4 behandelt diese Stufe wie `high`. Die Pi-Einrichtung verwendet weiterhin die reguläre Chat-Completions-Route. [Pi-Einrichtung](pi-client.md#deutsch)
+Lade ein kompatibles Qwen4-Profil mit einem geprüften Strata-Control-Build. `GET /v1/models` muss für genau dieses Profil `nmsOperations.exactTokenPreflight: true` zurückgeben. Mit Strata Control 0.1.97 bis 0.1.100 kann NMS zusätzlich `medium` prüfen und für Responses melden. Qwen4 behandelt diese Stufe wie `high`. Die Pi-Einrichtung verwendet weiterhin die reguläre Chat-Completions-Route. [Pi-Einrichtung](pi-client.md#deutsch)
 
-Im lokalen Windows-Test stimmte die NMS-Zählung für Qwen4 Orca IQ3_XXS mit den gemeldeten Eingabetokens der Generierung überein. Das Profil hatte 8.192 aktive Kontexttokens. Der reguläre Nemory-Code-Picker verwendete den Preflight für die erste Anfrage und das anschließende Werkzeug-Replay mit `reasoning_effort` auf `high` und auf `none`.
+Im lokalen Windows-Test mit Strata Control 0.1.100 und Qwen4 Orca IQ3_XXS stimmte die NMS-Zählung bei 8.192 aktiven Kontexttokens mit den gemeldeten Eingabetokens der Generierung überein. Der Test umfasste den Werkzeugaufruf und das anschließende Werkzeug-Replay mit `reasoning_effort` auf `none`, `medium` und `high`.
 
 ## Monitoring
 

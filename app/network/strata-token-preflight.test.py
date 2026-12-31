@@ -69,12 +69,22 @@ def run_parity(server, tok, template, bridge):
         svc.set_family("qwen4")
         svc.offline = True
         svc.api_key = secrets.token_urlsafe(24)
-        normalized, _, _ = server.openai_to_messages(base)
+        normalized, normalized_tools, _ = server.openai_to_messages(svc.with_shared(base, "openai"))
         answer = normalized[1]
         history_key = svc._answer_key(answer.get("content"), answer.get("tool_calls"))
-        svc.recent_reasoning[history_key] = [(question, "Use the tool output to answer the question.")]
-        svc.recent_reasoning["another turn"] = [(question, "Separate turn.")]
-        original_order = list(svc.recent_reasoning)
+        thinking = "Use the tool output to answer the question."
+        if hasattr(svc, "turn_reasoning"):
+            principal = server.matched_key(svc.api_key, svc.api_key)
+            scope = svc._reasoning_scope(base, principal, normalized_tools)
+            prefix = svc._turn_digests(normalized[:1], scope)[0]
+            history = svc.turn_reasoning
+            history[svc._turn_key(prefix, history_key)] = thinking
+            history[svc._turn_key(prefix, "another turn")] = "Separate turn."
+        else:
+            history = svc.recent_reasoning
+            history[history_key] = [(question, thinking)]
+            history["another turn"] = [(question, "Separate turn.")]
+        original_order = list(history)
         httpd = server.serve(svc, host="127.0.0.1", port=0)
 
         def post(path, body):
@@ -88,24 +98,24 @@ def run_parity(server, tok, template, bridge):
         try:
             for effort, tool_choice in requests:
                 body = {**base, "reasoning_effort": effort, "tool_choice": tool_choice}
-                history_order = list(svc.recent_reasoning)
+                history_order = list(history)
                 counted = post("/tokenize", body)
                 assert counted["max_model_len"] == context
                 assert counted["count"] == len(counted["tokens"])
-                assert list(svc.recent_reasoning) == history_order, "Preflight changed the live history order"
+                assert list(history) == history_order, "Preflight changed the live history order"
                 measured = post("/v1/chat/completions", body)["usage"]["prompt_tokens"]
                 if qualified:
                     assert measured == counted["count"], (label, effort, tool_choice, measured, counted["count"])
                 else:
                     assert measured > counted["count"], "The fixture must exercise omitted reasoning"
                 print(f"{label} {effort} {tool_choice}: tokenizer={counted['count']}, chat={measured}")
-            assert list(svc.recent_reasoning) != original_order, "Chat did not restore the fixture's hidden reasoning"
+            assert list(history) != original_order, "Chat did not restore the fixture's hidden reasoning"
         finally:
             httpd.shutdown()
             httpd.server_close()
 
     exercise("upstream", [("high", "auto")], qualified=False)
-    bridge.configure(server)
+    bridge.configure(server, scoped=hasattr(server.Service, "_reasoning_scope"))
     exercise("NMS", [("high", "auto"), ("none", "auto"), ("high", "required"), ("none", "required")], qualified=True)
 
 

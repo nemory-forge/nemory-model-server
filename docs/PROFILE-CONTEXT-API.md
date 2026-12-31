@@ -8,9 +8,9 @@ Der aktuelle Vertrag verwendet die versionierten Pfade aus der [API-Übersicht](
 `capabilities.tokenPreflight: {"path":"/v1/profiles/{id}/token-preflight","requiresLoadedModel":true}`.
 Bei llama.cpp ist der Token-Preflight für geladene Profile verfügbar. Für Strata prüft der
 NMS-Gateway beim Laden eines kompatiblen Qwen4-Profils die freigegebene Strata-Control-Version
-0.1.89, 0.1.97, 0.1.98 oder 0.1.99, die geprüfte Serverdatei und die Antwort des Tokenizers. Clients prüfen am geladenen
+0.1.89, 0.1.97, 0.1.98, 0.1.99 oder 0.1.100, die geprüfte Serverdatei und die Antwort des Tokenizers. Clients prüfen am geladenen
 Profil in `GET /v1/models` den Wert `nmsOperations.exactTokenPreflight: true`. Die Route existiert
-bereits in NMS 1.0.30 für llama.cpp. NMS 1.0.36 unterstützt die geprüfte Serverdatei von Strata Control 0.1.99.
+seit NMS 1.0.30 für llama.cpp. Die Unterstützung für Strata Control 0.1.100 beginnt mit NMS 1.0.38.
 
 Sende an `POST /v1/profiles/{id}/token-preflight` denselben Text-Chat-Body wie an
 `POST /v1/chat/completions`. Setze die URL-kodierte Profil-ID in den Pfad und sende dieselben

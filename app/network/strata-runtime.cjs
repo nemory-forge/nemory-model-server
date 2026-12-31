@@ -33,6 +33,7 @@ const qualifiedTokenizeServers = new Map([
   // Qwen4 GGUF on Windows CUDA: exact preflight with tool replay, scoped
   // reasoning and the forced tool prefix on the signed Control release.
   ['0.1.99','c7d130c729186f76d8709c68cf5e89c3360d5f33cfa359f6fbc8933385b6822d'],
+  ['0.1.100','49e7da4f2d937136b6bad6fcf5f16dd86fa91859462f492915ef4bdb5b52e9db'],
 ]);
 const usesScopedReasoning=version=>qualifiedTokenizeServers.has(version) && version!=='0.1.89';
 

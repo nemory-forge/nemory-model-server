@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "1.0.37"
+version = "1.0.38"
 description = "Windows application for running local GGUF models"
 license = "MIT"
 publish = false

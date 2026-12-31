@@ -22,7 +22,8 @@ export type AppUpdateProgress =
   | { phase: "downloading"; downloadedBytes: number; totalBytes: number | null };
 
 export type RuntimeComponent = "llama" | "cuda" | "vulkan" | "strata";
-export type StrataUpdate = {sequence:number; controlVersion:string; engineVersion:string; qwen4Version:string; glimmerVersion?:string|null; updateAvailable:boolean; installed:boolean; repairRequired?:boolean};
+type StrataVersions = {controlVersion:string; engineVersion:string; qwen4Version:string; glimmerVersion?:string|null};
+export type StrataUpdate = StrataVersions & {sequence:number; updateAvailable:boolean; installed:boolean; repairRequired?:boolean};
 export type RuntimeProgress =
   | { phase: "checking" | "preparing" | "installing" }
   | { phase: "downloading"; component: RuntimeComponent; downloadedBytes: number; totalBytes: number };
@@ -135,7 +136,38 @@ function RuntimeInstallProgress({ progress }: { progress: RuntimeProgress | null
 }
 
 type StrataInstallation = { controlFound: boolean; controlVersion: string | null; repairRequired?:boolean; runtimeReady?:boolean;
-  managed?: {controlVersion:string; engineVersion:string; qwen4Version:string; glimmerVersion?:string|null}|null };
+  managed?: (StrataVersions & {sequence?:number})|null };
+
+const strataComponents = [
+  ["controlVersion", "Strata Control"],
+  ["engineVersion", "Allgemeine Engine"],
+  ["qwen4Version", "Qwen4"],
+  ["glimmerVersion", "Muse Glimmer"],
+] as const;
+
+function StrataComponentVersions({local, offer, verified}: {
+  local: StrataInstallation | null | undefined;
+  offer: StrataUpdate | null;
+  verified: StrataUpdate | null;
+}) {
+  return <dl className="strata-component-versions" aria-label={t("Strata-Komponenten")}>
+    {strataComponents.map(([key,label]) => {
+      const version = verified?.[key] ?? local?.managed?.[key] ?? (key === "controlVersion" ? local?.controlVersion : null);
+      const offered = offer?.updateAvailable ? offer[key] : null;
+      const target = offered && offered !== version ? offered : null;
+      const versionLabel = version ?? t(target ? "Fehlt" : offer && key === "glimmerVersion" && !offer.glimmerVersion ? "Nicht angeboten" : "Unbekannt");
+      return <div key={key}>
+        <dt>{t(label)}</dt>
+        <dd>
+          <span>{versionLabel}</span>
+          {target && <span className="strata-component-target" title={t("Update auf {0}", [target])}>
+            <span aria-hidden="true">→ </span>{target}
+          </span>}
+        </dd>
+      </div>;
+    })}
+  </dl>;
+}
 
 export function RuntimeUpdateSettings({ serverRoot, strataOffer, strataError, strataChecking, update, missing, busy, checking, failed, installing, progress, installBlocked, onCheck, onInstall, onInstallAll }: {
   serverRoot: string;
@@ -164,7 +196,7 @@ export function RuntimeUpdateSettings({ serverRoot, strataOffer, strataError, st
     };
     void invoke<StrataInstallation>("get_strata_runtime_status", {serverRoot}).then(finish, () => finish(null));
     return () => {active = false;};
-  }, [serverRoot, strataCheck, strataOffer?.installed, strataOffer?.controlVersion, strataOffer?.glimmerVersion, strataOffer?.repairRequired, strataOffer?.updateAvailable]);
+  }, [serverRoot, strataCheck, strataOffer]);
   const strata = strataResult?.root === serverRoot && strataResult?.check === strataCheck ? strataResult.status : undefined;
   const strataLabel = !serverRoot || strata === null ? t("Status nicht verfügbar") : strata === undefined ? t("Wird geprüft …")
     : strata.repairRequired ? t("Installation unvollständig")
@@ -173,14 +205,10 @@ export function RuntimeUpdateSettings({ serverRoot, strataOffer, strataError, st
   const verifiedStrata = strataOffer?.installed && !strataOffer.updateAvailable ? strataOffer : null;
   const strataIsCurrent = !!verifiedStrata;
   const strataAction = t(strataOffer?.repairRequired ? "Strata reparieren" : strataOffer?.installed ? "Strata aktualisieren" : "Strata installieren");
-  const strataVersion = verifiedStrata?.controlVersion ?? strata?.controlVersion ?? strata?.managed?.controlVersion;
-  const strataTarget = strataOffer && strata?.managed && strataVersion===strataOffer.controlVersion
-    ? [
-      strata.managed.engineVersion!==strataOffer.engineVersion && t("Engine {0}",[strataOffer.engineVersion]),
-      strata.managed.qwen4Version!==strataOffer.qwen4Version && "Qwen4 " + strataOffer.qwen4Version,
-      strataOffer.glimmerVersion && strata.managed.glimmerVersion!==strataOffer.glimmerVersion && "Muse Glimmer " + strataOffer.glimmerVersion,
-    ].filter(Boolean).join(" · ") || strataOffer.controlVersion
-    : strataOffer?.controlVersion;
+  const showStrataComponents = !!(strata?.managed || strataOffer);
+  const managed = strata?.managed;
+  const packageSequence = managed && (!verifiedStrata || strataComponents.every(([key]) =>
+    !verifiedStrata[key] || verifiedStrata[key] === managed[key])) ? managed.sequence : undefined;
   const components: {
     id: RuntimeComponent; label: string; version?: string; targetVersion?: string; available: boolean | null;
     missing?: boolean; prerelease?: boolean; actionLabel?: string; actionText?: string; statusText?: string; statusDetail?:string;
@@ -188,7 +216,7 @@ export function RuntimeUpdateSettings({ serverRoot, strataOffer, strataError, st
     { id: "llama", label: "llama.cpp", version: update?.currentBuild ? "b" + update.currentBuild : "", targetVersion: update?.latestBuild ? "b" + update.latestBuild : "", available: missing ? true : update?.updateAvailable ?? null, missing, prerelease:update?.isPrerelease },
     { id: "cuda", label: "CUDA", version: update && !missing ? "12.4" : "", targetVersion: "12.4", available: missing ? null : update?.cudaUpdateAvailable ?? null },
     { id: "vulkan", label: "AMD (Vulkan)", version: update?.vulkan?.currentBuild ? "b" + update.vulkan.currentBuild : "", targetVersion: update?.vulkan?.latestBuild ? "b" + update.vulkan.latestBuild : "", available: update?.vulkan?.updateAvailable ?? null, missing:update?.vulkan?.runtimeMissing, prerelease:update?.vulkan?.isPrerelease },
-    { id: "strata", label: "Strata", version: strataVersion??undefined, targetVersion: strataTarget,
+    { id: "strata", label: "Strata", version: showStrataComponents ? undefined : strata?.controlVersion ?? undefined,
       available: strataOffer?.updateAvailable ? true : strataIsCurrent ? false : null,
       missing: !strataOffer?.installed, actionLabel: strataAction,
       actionText: !strataOffer?.installed || strataOffer.repairRequired ? strataAction : undefined,
@@ -213,9 +241,11 @@ export function RuntimeUpdateSettings({ serverRoot, strataOffer, strataError, st
       <table className="runtime-update-table" aria-label={t("Laufzeit-Updates")}>
         <colgroup><col className="runtime-component-column" /><col /></colgroup>
         <tbody>
-          {components.map(row => <tr key={row.id}>
+          {components.map(row => <tr key={row.id} className={row.id === "strata" && showStrataComponents ? "strata-runtime-row" : undefined}>
             <th scope="row">
               <span>{row.label}</span>{row.version && <small>{row.version}</small>}
+              {row.id === "strata" && packageSequence !== undefined &&
+                <small className="strata-package-sequence">{t("Paketstand {0}", [packageSequence])}</small>}
             </th>
             <td>
               {installing === row.id ? <RuntimeInstallProgress progress={progress} />
@@ -234,6 +264,7 @@ export function RuntimeUpdateSettings({ serverRoot, strataOffer, strataError, st
                 ) : row.available === false ? (
                   <span className="runtime-update-state runtime-update-current"><Check size={16} aria-hidden="true" /><span className="runtime-state-text">{t("Aktuell")}</span></span>
                 ) : <span className="runtime-update-state update-muted" title={row.statusDetail}><span className="runtime-state-text">{row.statusText ?? (checking ? t("Wird geprüft …") : failed ? t("Status nicht verfügbar") : t("Stand unbekannt"))}</span></span>}
+              {row.id === "strata" && showStrataComponents && <StrataComponentVersions local={strata} offer={strataOffer} verified={verifiedStrata} />}
             </td>
           </tr>)}
         </tbody>

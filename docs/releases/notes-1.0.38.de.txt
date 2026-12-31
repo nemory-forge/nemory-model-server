@@ -1,0 +1,3 @@
+- Unter Einstellungen → Laufzeiten & Updates zeigt die Strata-Zeile den Paketstand und die installierten Versionen von Strata Control, der allgemeinen Engine, der Qwen4-Engine und der Muse-Glimmer-Engine. Verfügbare Updates erscheinen bei der jeweiligen Komponente.
+- Für kompatible Qwen4-Profile unterstützt NMS den exakten Token-Preflight für Textanfragen über Chat Completions jetzt auch mit Strata Control 0.1.100. Mit Qwen4 Orca wurden der Werkzeugaufruf, das Werkzeug-Replay und die Reasoning-Stufen none, medium und high gegen die tatsächliche Generierung geprüft.
+- Mit Strata Control 0.1.100 kann NMS die Reasoning-Stufe medium für kompatible Qwen4-Profile prüfen und in der Responses-API melden. Die verfügbaren Stufen hängen vom geprüften Profil ab.
