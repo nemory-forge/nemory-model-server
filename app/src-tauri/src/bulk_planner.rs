@@ -33,7 +33,7 @@ fn existing_paths(text:&str)->HashSet<String>{
 pub(crate) fn plan(original:&str, model_root:&Path)->Result<BulkPlan,String>{
  let root=dunce::canonicalize(model_root).map_err(|_|"Modellordner nicht lesbar.")?;
  if !root.is_dir(){return Err("Modellordner existiert nicht.".into())}
- let files=hub::scan_model_files(root.to_string_lossy().into_owned())?;
+ let files=hub::scan_model_files_sync(root.to_string_lossy().into_owned())?;
  let mut configured=existing_paths(original);let mut seen=HashSet::new();let mut updated=original.to_owned();
  let mut add=Vec::new();let mut skipped=Vec::new();
  for item in files {
@@ -42,6 +42,10 @@ pub(crate) fn plan(original:&str, model_root:&Path)->Result<BulkPlan,String>{
   if item["infoError"].as_bool()==Some(true){skipped.push(reject("Modellinformationen sind beschädigt.".into()));continue}
   if item["role"].as_str().is_some_and(|role| !matches!(role,"main"|"splitPart")) {
       skipped.push(reject("Zusatzdatei, kein eigenständiges Modell.".into()));
+      continue;
+  }
+  if item["registered"]==true {
+      skipped.push(reject("Registriertes Paket bitte einzeln mit einer Laufzeit auswählen.".into()));
       continue;
   }
   let candidate=match profiles::auto_candidate(source){Ok(Some(p))=>p,Ok(None)=>{skipped.push(reject("Zusatzdatei, kein eigenständiges Modell.".into()));continue},Err(e)=>{skipped.push(reject(e));continue}};

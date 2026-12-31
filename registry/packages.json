@@ -1,0 +1,714 @@
+{
+  "domain": "nemory-model-server/package-registry/v1",
+  "sequence": 1,
+  "variants": [
+    {
+      "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+      "revision": "5ad37d0645bfce69cab202c1077fad1243e25bed",
+      "label": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S",
+      "main": {
+        "path": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+        "size": 13386391840,
+        "sha256": "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11"
+      },
+      "layouts": [
+        {
+          "runtime": "llama",
+          "options": [
+            {
+              "role": "ple",
+              "required": true,
+              "files": [
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                  "size": 21760487616,
+                  "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+                },
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+                  "size": 40960917696,
+                  "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "runtime": "strata",
+          "options": [
+            {
+              "role": "ple",
+              "required": true,
+              "files": [
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                  "size": 21760487616,
+                  "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+                },
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+                  "size": 40960917696,
+                  "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+      "revision": "5ad37d0645bfce69cab202c1077fad1243e25bed",
+      "label": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S",
+      "main": {
+        "path": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+        "size": 16613949728,
+        "sha256": "4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6"
+      },
+      "layouts": [
+        {
+          "runtime": "llama",
+          "options": [
+            {
+              "role": "ple",
+              "required": true,
+              "files": [
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                  "size": 21760487616,
+                  "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+                },
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+                  "size": 40960917696,
+                  "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "runtime": "strata",
+          "options": [
+            {
+              "role": "ple",
+              "required": true,
+              "files": [
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                  "size": 21760487616,
+                  "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+                },
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+                  "size": 40960917696,
+                  "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+      "revision": "5ad37d0645bfce69cab202c1077fad1243e25bed",
+      "label": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS",
+      "main": {
+        "path": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        "size": 15537914144,
+        "sha256": "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"
+      },
+      "layouts": [
+        {
+          "runtime": "llama",
+          "options": [
+            {
+              "role": "ple",
+              "required": true,
+              "files": [
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                  "size": 21760487616,
+                  "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+                },
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+                  "size": 40960917696,
+                  "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "runtime": "strata",
+          "options": [
+            {
+              "role": "ple",
+              "required": true,
+              "files": [
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                  "size": 21760487616,
+                  "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+                },
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+                  "size": 40960917696,
+                  "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+      "revision": "5ad37d0645bfce69cab202c1077fad1243e25bed",
+      "label": "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL",
+      "main": {
+        "path": "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf",
+        "size": 14462927136,
+        "sha256": "a8b4b6a39d44fb17547b1fecf2882d59cd9b49de3c2c67ac666c2cbccfc28de8"
+      },
+      "layouts": [
+        {
+          "runtime": "llama",
+          "options": [
+            {
+              "role": "ple",
+              "required": true,
+              "files": [
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                  "size": 21760487616,
+                  "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+                },
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+                  "size": 40960917696,
+                  "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repo": "master-is-six/Qwen4-35B-A3B-RP-Uncensored-Orca-RCO-GGUF",
+      "revision": "d12c45a72ac89a5e58772004f0b0259229f3b3c3",
+      "label": "Qwen4-35B-A3B-RP-Uncensored-OrcaRCO-IQ2_S",
+      "main": {
+        "path": "Qwen4-35B-A3B-RP-Uncensored-OrcaRCO-IQ2_S.gguf",
+        "size": 13804708448,
+        "sha256": "64ef272f4b77a7077756572e5519b4b4fb14cf38be9d4306780c15ac340cbd73"
+      },
+      "layouts": [
+        {
+          "runtime": "llama",
+          "options": [
+            {
+              "role": "ple",
+              "required": true,
+              "files": [
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                  "size": 21760491008,
+                  "sha256": "96c44d55a17bfde3849b3a222090561fc879595fa33e8ea139565d1809cc8e92"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repo": "master-is-six/Qwen4-35B-A3B-RP-Uncensored-Orca-RCO-GGUF",
+      "revision": "d12c45a72ac89a5e58772004f0b0259229f3b3c3",
+      "label": "Qwen4-35B-A3B-RP-Uncensored-OrcaRCO-IQ3_S",
+      "main": {
+        "path": "Qwen4-35B-A3B-RP-Uncensored-OrcaRCO-IQ3_S.gguf",
+        "size": 17061610080,
+        "sha256": "395cb3d8b73b47f8b29c394014bf5d51db8767c9e741ca738faa0be95ec4fdda"
+      },
+      "layouts": [
+        {
+          "runtime": "llama",
+          "options": [
+            {
+              "role": "ple",
+              "required": true,
+              "files": [
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                  "size": 21760491008,
+                  "sha256": "96c44d55a17bfde3849b3a222090561fc879595fa33e8ea139565d1809cc8e92"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repo": "master-is-six/Qwen4-35B-A3B-RP-Uncensored-Orca-RCO-GGUF",
+      "revision": "d12c45a72ac89a5e58772004f0b0259229f3b3c3",
+      "label": "Qwen4-35B-A3B-RP-Uncensored-OrcaRCO-IQ3_XXS",
+      "main": {
+        "path": "Qwen4-35B-A3B-RP-Uncensored-OrcaRCO-IQ3_XXS.gguf",
+        "size": 15874728544,
+        "sha256": "54138d38a939df0f8e1cccccdeafacbfc6bb99d083c62e8695c342e1e5353d43"
+      },
+      "layouts": [
+        {
+          "runtime": "llama",
+          "options": [
+            {
+              "role": "ple",
+              "required": true,
+              "files": [
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                  "size": 21760491008,
+                  "sha256": "96c44d55a17bfde3849b3a222090561fc879595fa33e8ea139565d1809cc8e92"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "runtime": "strata",
+          "options": [
+            {
+              "role": "ple",
+              "required": true,
+              "files": [
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                  "size": 21760491008,
+                  "sha256": "96c44d55a17bfde3849b3a222090561fc879595fa33e8ea139565d1809cc8e92"
+                }
+              ]
+            },
+            {
+              "role": "projector",
+              "required": false,
+              "files": [
+                {
+                  "path": "Qwen4-35B-A3B-RP-Uncensored-mmproj-F16.gguf",
+                  "size": 899283648,
+                  "sha256": "85bbf3da3a34719bae94b0f8bbb45a50e5748f9e39fbe4cd09c883c1969aeb08"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repo": "master-is-six/Qwen4-35B-A3B-RP-Uncensored-Orca-RCO-GGUF",
+      "revision": "d12c45a72ac89a5e58772004f0b0259229f3b3c3",
+      "label": "Qwen4-35B-A3B-RP-Uncensored-OrcaRCO-Q2_K_XL",
+      "main": {
+        "path": "Qwen4-35B-A3B-RP-Uncensored-OrcaRCO-Q2_K_XL.gguf",
+        "size": 14766252640,
+        "sha256": "8f2b198775ba023ca2b542223ed0d19ce435494a9da2f48f2d46c6eec3af2265"
+      },
+      "layouts": [
+        {
+          "runtime": "llama",
+          "options": [
+            {
+              "role": "ple",
+              "required": true,
+              "files": [
+                {
+                  "path": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                  "size": 21760491008,
+                  "sha256": "96c44d55a17bfde3849b3a222090561fc879595fa33e8ea139565d1809cc8e92"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repo": "strata-engine/Qwen4-35B-A3B-Strata",
+      "revision": "7075570aadec5c33168c9295521d032bc2b83c48",
+      "label": "Qwen4-35B-A3B-Compact",
+      "main": {
+        "path": "Qwen4-35B-A3B-Compact.strata",
+        "size": 11489329152,
+        "sha256": "57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829"
+      },
+      "layouts": [
+        {
+          "runtime": "strata",
+          "options": [
+            {
+              "role": "ple",
+              "required": true,
+              "files": [
+                {
+                  "path": "Qwen4-35B-A3B-PLE-Q4.gguf",
+                  "size": 11520226288,
+                  "sha256": "2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60"
+                },
+                {
+                  "path": "Qwen4-35B-A3B-PLE-Q8_0.gguf",
+                  "size": 21760423792,
+                  "sha256": "d40e5a44c5859d1a9c215c219feb1108d212898f8f3b74565703e3147d7bbf56"
+                }
+              ]
+            },
+            {
+              "role": "mtp",
+              "required": false,
+              "files": [
+                {
+                  "path": "Qwen4-35B-A3B-MTP.strata",
+                  "size": 375226368,
+                  "sha256": "a88c15d27b271bb379ff03755c49bea761d5c17ec55ddb0b3ef36e1a3eebcbc2"
+                }
+              ]
+            },
+            {
+              "role": "strataVision",
+              "required": false,
+              "files": [
+                {
+                  "path": "Qwen4-35B-A3B-Vision.strata",
+                  "size": 893190144,
+                  "sha256": "950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0"
+                }
+              ]
+            },
+            {
+              "role": "loop",
+              "required": false,
+              "files": [
+                {
+                  "path": "Qwen4-35B-A3B-Loop.safetensors",
+                  "size": 147355424,
+                  "sha256": "072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repo": "strata-engine/Qwen4-35B-A3B-Strata",
+      "revision": "7075570aadec5c33168c9295521d032bc2b83c48",
+      "label": "Qwen4-35B-A3B-Balanced",
+      "main": {
+        "path": "Qwen4-35B-A3B-Balanced.strata",
+        "size": 22636199936,
+        "sha256": "8f2ee55fe78b42653909e2d21caa8a120e7e9cf055b4af30506b2beca1340be7"
+      },
+      "layouts": [
+        {
+          "runtime": "strata",
+          "options": [
+            {
+              "role": "ple",
+              "required": true,
+              "files": [
+                {
+                  "path": "Qwen4-35B-A3B-PLE-Q4.gguf",
+                  "size": 11520226288,
+                  "sha256": "2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60"
+                },
+                {
+                  "path": "Qwen4-35B-A3B-PLE-Q8_0.gguf",
+                  "size": 21760423792,
+                  "sha256": "d40e5a44c5859d1a9c215c219feb1108d212898f8f3b74565703e3147d7bbf56"
+                }
+              ]
+            },
+            {
+              "role": "mtp",
+              "required": false,
+              "files": [
+                {
+                  "path": "Qwen4-35B-A3B-MTP.strata",
+                  "size": 375226368,
+                  "sha256": "a88c15d27b271bb379ff03755c49bea761d5c17ec55ddb0b3ef36e1a3eebcbc2"
+                }
+              ]
+            },
+            {
+              "role": "strataVision",
+              "required": false,
+              "files": [
+                {
+                  "path": "Qwen4-35B-A3B-Vision.strata",
+                  "size": 893190144,
+                  "sha256": "950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0"
+                }
+              ]
+            },
+            {
+              "role": "loop",
+              "required": false,
+              "files": [
+                {
+                  "path": "Qwen4-35B-A3B-Loop.safetensors",
+                  "size": 147355424,
+                  "sha256": "072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repo": "strata-engine/Qwen4-35B-A3B-Strata",
+      "revision": "7075570aadec5c33168c9295521d032bc2b83c48",
+      "label": "Qwen4-35B-A3B-Ultra",
+      "main": {
+        "path": "Qwen4-35B-A3B-Ultra.strata",
+        "size": 28078309376,
+        "sha256": "63c6473c4e561457590e9b209ad6b0366011a60fdec12f6d74781e2bb2205438"
+      },
+      "layouts": [
+        {
+          "runtime": "strata",
+          "options": [
+            {
+              "role": "ple",
+              "required": true,
+              "files": [
+                {
+                  "path": "Qwen4-35B-A3B-PLE-Q4.gguf",
+                  "size": 11520226288,
+                  "sha256": "2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60"
+                },
+                {
+                  "path": "Qwen4-35B-A3B-PLE-Q8_0.gguf",
+                  "size": 21760423792,
+                  "sha256": "d40e5a44c5859d1a9c215c219feb1108d212898f8f3b74565703e3147d7bbf56"
+                }
+              ]
+            },
+            {
+              "role": "mtp",
+              "required": false,
+              "files": [
+                {
+                  "path": "Qwen4-35B-A3B-MTP.strata",
+                  "size": 375226368,
+                  "sha256": "a88c15d27b271bb379ff03755c49bea761d5c17ec55ddb0b3ef36e1a3eebcbc2"
+                }
+              ]
+            },
+            {
+              "role": "strataVision",
+              "required": false,
+              "files": [
+                {
+                  "path": "Qwen4-35B-A3B-Vision.strata",
+                  "size": 893190144,
+                  "sha256": "950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0"
+                }
+              ]
+            },
+            {
+              "role": "loop",
+              "required": false,
+              "files": [
+                {
+                  "path": "Qwen4-35B-A3B-Loop.safetensors",
+                  "size": 147355424,
+                  "sha256": "072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repo": "alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata",
+      "revision": "c70ce50d73aa807db7d6bc582dacc2116dfd23db",
+      "label": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S",
+      "main": {
+        "path": "gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf",
+        "sha256": "fe871ecf9420538c62023caaa024f77c023e8df0509a75ae6e57b7282d2281d0",
+        "size": 11805729024
+      },
+      "layouts": [
+        {
+          "runtime": "strata",
+          "options": [
+            {
+              "role": "projector",
+              "required": false,
+              "files": [
+                {
+                  "path": "gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+                  "sha256": "e2d4f01783e217eae84af452d05ffbaf069dedd753752cdf75d47b3f607867a1",
+                  "size": 3852786720
+                },
+                {
+                  "path": "gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                  "sha256": "8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107",
+                  "size": 2055298080
+                }
+              ]
+            },
+            {
+              "role": "draft",
+              "required": false,
+              "files": [
+                {
+                  "path": "gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+                  "sha256": "c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076",
+                  "size": 1645665280
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repo": "alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata",
+      "revision": "c70ce50d73aa807db7d6bc582dacc2116dfd23db",
+      "label": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS",
+      "main": {
+        "path": "gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf",
+        "sha256": "06ad2611f6118d314d478f52d9b99bc74e58e6185b6f7fe923e3d97ce81f9484",
+        "size": 10989277440
+      },
+      "layouts": [
+        {
+          "runtime": "strata",
+          "options": [
+            {
+              "role": "projector",
+              "required": false,
+              "files": [
+                {
+                  "path": "gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+                  "sha256": "e2d4f01783e217eae84af452d05ffbaf069dedd753752cdf75d47b3f607867a1",
+                  "size": 3852786720
+                },
+                {
+                  "path": "gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                  "sha256": "8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107",
+                  "size": 2055298080
+                }
+              ]
+            },
+            {
+              "role": "draft",
+              "required": false,
+              "files": [
+                {
+                  "path": "gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+                  "sha256": "c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076",
+                  "size": 1645665280
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repo": "alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata",
+      "revision": "c70ce50d73aa807db7d6bc582dacc2116dfd23db",
+      "label": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S",
+      "main": {
+        "path": "gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
+        "sha256": "646f88d3fc5837a5d1c2a5e698c26669c800ca3a693ad069301708849ea984a5",
+        "size": 13442362880
+      },
+      "layouts": [
+        {
+          "runtime": "strata",
+          "options": [
+            {
+              "role": "projector",
+              "required": false,
+              "files": [
+                {
+                  "path": "gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+                  "sha256": "e2d4f01783e217eae84af452d05ffbaf069dedd753752cdf75d47b3f607867a1",
+                  "size": 3852786720
+                },
+                {
+                  "path": "gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                  "sha256": "8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107",
+                  "size": 2055298080
+                }
+              ]
+            },
+            {
+              "role": "draft",
+              "required": false,
+              "files": [
+                {
+                  "path": "gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+                  "sha256": "c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076",
+                  "size": 1645665280
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repo": "alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata",
+      "revision": "c70ce50d73aa807db7d6bc582dacc2116dfd23db",
+      "label": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS",
+      "main": {
+        "path": "gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+        "sha256": "744d7b43e7b256047920671588dc3e6ad6fb23b99f5cc68e512cfc856c620762",
+        "size": 12627774976
+      },
+      "layouts": [
+        {
+          "runtime": "strata",
+          "options": [
+            {
+              "role": "projector",
+              "required": false,
+              "files": [
+                {
+                  "path": "gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+                  "sha256": "e2d4f01783e217eae84af452d05ffbaf069dedd753752cdf75d47b3f607867a1",
+                  "size": 3852786720
+                },
+                {
+                  "path": "gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                  "sha256": "8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107",
+                  "size": 2055298080
+                }
+              ]
+            },
+            {
+              "role": "draft",
+              "required": false,
+              "files": [
+                {
+                  "path": "gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+                  "sha256": "c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076",
+                  "size": 1645665280
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

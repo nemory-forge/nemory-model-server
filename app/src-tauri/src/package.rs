@@ -5,8 +5,8 @@ use std::{path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},t
 
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
-struct PackageJob {id:String,model_root:String,transfer_id:Option<String>,repo:String,revision:String,model_file:String,projector_file:Option<String>,external_weights:Vec<String>,strata_profile:bool,status:String,current_file:Option<String>,completed:usize,total:usize,message:String,verification_read:u64,verification_total:u64,verification_bytes_per_second:Option<u64>}
-struct Active {job:PackageJob,canonical_root:String,stop:Arc<AtomicBool>,cancel:Arc<AtomicBool>}
+struct PackageJob {id:String,model_root:String,transfer_id:Option<String>,repo:String,revision:String,model_file:String,projector_file:Option<String>,registry_sequence:Option<u64>,external_weights:Vec<String>,strata_profile:bool,status:String,current_file:Option<String>,completed:usize,total:usize,message:String,verification_read:u64,verification_total:u64,verification_bytes_per_second:Option<u64>}
+struct Active {job:PackageJob,canonical_root:String,verified_paths:Vec<PathBuf>,stop:Arc<AtomicBool>,cancel:Arc<AtomicBool>}
 static PACKAGES:Mutex<Vec<Active>>=Mutex::new(Vec::new());
 fn change(id: &str, f: impl FnOnce(&mut PackageJob)) {
     if let Ok(mut packages)=PACKAGES.lock() {
@@ -16,8 +16,8 @@ fn change(id: &str, f: impl FnOnce(&mut PackageJob)) {
 #[tauri::command]
 pub fn package_status()->Vec<Value>{
     PACKAGES.lock().map(|mut packages|{
-        packages.retain(|item| item.job.status!="complete"
-            || target(Path::new(&item.canonical_root),&item.job.repo,&item.job.model_file).is_ok_and(|path|path.is_file()));
+        packages.retain(|item| item.job.status!="complete" || (!item.verified_paths.is_empty()
+            && item.verified_paths.iter().all(|path|path.is_file())));
         packages.iter().filter_map(|item|serde_json::to_value(&item.job).ok()).collect()
     }).unwrap_or_default()
 }
@@ -185,6 +185,13 @@ fn target(root:&Path,repo:&str,file:&str)->Result<PathBuf,String>{let mut out=ro
 
 #[tauri::command]
 pub async fn start_package_download(repo:String,revision:String,model_file:String,projector_file:Option<String>,model_root:String,hf_token:Option<String>,server_root:Option<String>,external_weights:Option<Vec<String>>,strata_profile:Option<bool>,existing_only:Option<bool>)->Result<String,String>{
+ start_package(repo,revision,model_file,projector_file,model_root,hf_token,server_root,external_weights,strata_profile,existing_only,None).await
+}
+#[tauri::command]
+pub async fn start_registered_package_download(repo:String,revision:String,model_file:String,projector_file:Option<String>,model_root:String,hf_token:Option<String>,server_root:Option<String>,external_weights:Option<Vec<String>>,strata_profile:Option<bool>,existing_only:Option<bool>,registry_sequence:u64)->Result<String,String>{
+ start_package(repo,revision,model_file,projector_file,model_root,hf_token,server_root,external_weights,strata_profile,existing_only,Some(registry_sequence)).await
+}
+async fn start_package(repo:String,revision:String,model_file:String,projector_file:Option<String>,model_root:String,hf_token:Option<String>,server_root:Option<String>,external_weights:Option<Vec<String>>,strata_profile:Option<bool>,existing_only:Option<bool>,registry_sequence:Option<u64>)->Result<String,String>{
  hub::repository(&repo)?;hub::safe_path(&repo)?;hub::safe_path(&model_file)?;
  if let Some(p)=&projector_file{hub::safe_path(p)?;}
  if revision.len()!=40||!revision.chars().all(|c|c.is_ascii_hexdigit()){return Err("Ungültige Repository-Revision.".into())}
@@ -201,6 +208,18 @@ pub async fn start_package_download(repo:String,revision:String,model_file:Strin
  let stop=Arc::new(AtomicBool::new(false));
  let cancel=Arc::new(AtomicBool::new(false));
  let weights=external_weights.unwrap_or_default();
+ let registered = match registry_sequence {
+     Some(sequence) => Some(crate::package_registry::find_at(sequence,&repo,&revision,&model_file)
+         .ok_or("Die gewählte Version des Paketregisters ist nicht mehr verfügbar.")?),
+     None => crate::package_registry::find(&repo,&revision,&model_file),
+ };
+ let registered = registered.map(|variant| {
+     use crate::package_registry::Runtime;
+     let runtime=if strata_profile { Runtime::Strata } else { Runtime::Llama };
+     let selections=projector_file.iter().chain(&weights).cloned().collect::<Vec<_>>();
+     crate::package_registry::resolve(variant,runtime,&selections)
+ }).transpose()?;
+
  {
      let mut packages=PACKAGES.lock().map_err(|_|"Paketstatus nicht verfügbar.")?;
      let same_target=|item:&Active| item.canonical_root.eq_ignore_ascii_case(&canonical_root)
@@ -210,46 +229,73 @@ pub async fn start_package_download(repo:String,revision:String,model_file:Strin
      }
      packages.retain(|item|!same_target(item));
      packages.push(Active{
-         job:PackageJob{id:id.clone(),repo:repo.clone(),revision:revision.clone(),model_file:model_file.clone(),projector_file:projector_file.clone(),external_weights:weights.clone(),strata_profile,model_root:model_root.clone(),status:"preparing".into(),current_file:None,transfer_id:None,completed:0,total:0,message:"Dateien und Prüfsummen werden geprüft …".into(),verification_read:0,verification_total:0,verification_bytes_per_second:None},
-         canonical_root:canonical_root.clone(),stop:stop.clone(),cancel:cancel.clone(),
+         job:PackageJob{id:id.clone(),repo:repo.clone(),revision:revision.clone(),model_file:model_file.clone(),projector_file:projector_file.clone(),external_weights:weights.clone(),registry_sequence,strata_profile,model_root:model_root.clone(),status:"preparing".into(),current_file:None,transfer_id:None,completed:0,total:0,message:"Dateien und Prüfsummen werden geprüft …".into(),verification_read:0,verification_total:0,verification_bytes_per_second:None},
+         canonical_root:canonical_root.clone(),verified_paths:vec![],stop:stop.clone(),cancel:cancel.clone(),
      });
  }
  let task_id=id.clone();
  tauri::async_runtime::spawn(async move {
      let _slot=slot;
-     if let Err(error)=run(&task_id,repo,revision,model_file,projector_file,canonical_root,hf_token,server_root,weights,strata_profile,existing_only.unwrap_or(false),stop.clone(),cancel.clone()).await {
+     if let Err(error)=run(&task_id,repo,revision,model_file,projector_file,canonical_root,hf_token,server_root,weights,strata_profile,existing_only.unwrap_or(false),stop.clone(),cancel.clone(),registered).await {
          if stop.load(Ordering::Acquire){stopped(&task_id,&cancel)}
          else{change(&task_id,|job|{job.status="error".into();job.transfer_id=None;job.message=error});}
      }
  });
  Ok(id)
 }
-async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<String>,model_root:String,token:Option<String>,server_root:Option<String>,weights:Vec<String>,strata_profile:bool,existing_only:bool,stop:Arc<AtomicBool>,cancel:Arc<AtomicBool>)->Result<(),String>{
+async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<String>,model_root:String,token:Option<String>,server_root:Option<String>,weights:Vec<String>,strata_profile:bool,existing_only:bool,stop:Arc<AtomicBool>,cancel:Arc<AtomicBool>,registered:Option<crate::package_registry::Plan>)->Result<(),String>{
  let c=hub::client(token.as_deref())?;let meta=hub::response_json(&c,hub::url(&repo,"metadata",Some(revision.as_str()),None)?).await?;if meta["sha"].as_str()!=Some(revision.as_str()){return Err("Metadaten gehören nicht zur gewählten Revision.".into())}
  let pipeline=hub::model_pipeline(&meta);
  let tags=hub::model_tags(&meta);
  let (entries,truncated)=hub::tree_files(&c,&repo,&revision).await?;if truncated{return Err("Die Dateiliste ist unvollständig; das Paket kann nicht sicher zusammengestellt werden.".into())}
- let ple = crate::ple_catalog::resolve(&c, &repo, &revision, &entries, &model).await?;
- let (files, detected_table) = if ple.required {
-     let (files, table) = detected_ple_files(&entries, &model, extra.as_deref(), &weights, &ple)?;
-     (files, Some(table))
+ let (files, detected_table) = if let Some(plan)=&registered {
+     let mut trees = std::collections::HashMap::new();
+     for asset in plan.assets() {
+         let source = asset.source(&plan.variant);
+         if source == (repo.as_str(), revision.as_str()) {
+             crate::package_registry::check_hub(asset, &entries)?;
+         } else {
+             if !trees.contains_key(&source) {
+                 let (external, truncated) = hub::tree_files(&c,source.0,source.1).await?;
+                 if truncated { return Err("Die Dateiliste einer Zusatzquelle ist unvollständig.".into()); }
+                 trees.insert(source, external);
+             }
+             crate::package_registry::check_hub(asset, &trees[&source])?;
+         }
+     }
+     (plan.assets().map(|asset| {
+         let (source, revision) = asset.source(&plan.variant);
+         (source.to_owned(),revision.to_owned(),asset.path.clone(),asset.size,asset.sha256.clone())
+     }).collect::<Vec<_>>(),None)
  } else {
-     (resolve_files(&entries,&repo,&revision,&model,extra.as_deref(),&weights)?, None)
+     let ple=crate::ple_catalog::resolve(&c,&repo,&revision,&entries,&model).await?;
+     let (files,table)=if ple.required {
+         let (files,table)=detected_ple_files(&entries,&model,extra.as_deref(),&weights,&ple)?;
+         (files,Some(table))
+     } else {
+         (resolve_files(&entries,&repo,&revision,&model,extra.as_deref(),&weights)?,None)
+     };
+     let files=files.into_iter().map(|file| {
+         let entry=verified_entry(&entries,&file)?;
+         Ok::<_,String>((repo.clone(),revision.clone(),file,entry["size"].as_u64().unwrap(),
+             entry.pointer("/lfs/oid").and_then(Value::as_str).unwrap().to_owned()))
+     }).collect::<Result<Vec<_>,_>>()?;
+     (files,table)
  };
  let root=dunce::canonicalize(&model_root).map_err(|_|"Modellordner nicht lesbar.")?;
  change(id,|j|{
      j.total=files.len();
      j.message=if existing_only {"Vorhandene Paketdateien werden geprüft."} else {"Modellpaket wird geladen und jede Datei geprüft."}.into();
  });
- for (index,file) in files.iter().enumerate(){if stop.load(Ordering::Acquire){stopped(id,&cancel);return Ok(())}change(id,|j|{j.current_file=Some(file.clone());j.completed=index;j.status=if existing_only{"preparing"}else{"downloading"}.into();j.verification_read=0;j.verification_total=0;});let entry=verified_entry(&entries,file)?;let destination=target(&root,&repo,file)?;
+ for (index,(source,source_revision,file,total,digest)) in files.iter().enumerate(){if stop.load(Ordering::Acquire){stopped(id,&cancel);return Ok(())}change(id,|j|{j.current_file=Some(file.clone());j.completed=index;j.status=if existing_only{"preparing"}else{"downloading"}.into();j.verification_read=0;j.verification_total=0;});let destination=target(&root,source,file)?;
   loop {
    if stop.load(Ordering::Acquire){stopped(id,&cancel);return Ok(())}
    if destination.exists(){
     let actual=dunce::canonicalize(&destination).map_err(|_|"Vorhandene Datei nicht lesbar.")?;
     if !actual.starts_with(&root)||!actual.is_file(){return Err("Vorhandene Datei liegt außerhalb des Modellordners.".into())}
-    let total = entry["size"].as_u64().unwrap();
+    let total = *total;
     if std::fs::metadata(&actual).map_err(|_|"Vorhandene Datei nicht lesbar.")?.len()!=total{return Err(format!("Vorhandene Datei hat eine andere Größe und bleibt erhalten: {file}"))}
-    let digest=entry.pointer("/lfs/oid").and_then(Value::as_str).unwrap().to_owned();
+    let digest=digest.clone();
     change(id,|job|{
         if stop.load(Ordering::Acquire) { return; }
         job.status="verifying".into();
@@ -259,6 +305,7 @@ async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<Strin
         job.verification_bytes_per_second=None;
     });
     let job_id = id.to_owned();
+    let store_root=root.clone();
     let check_stop = stop.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut last_update = Instant::now();
@@ -275,7 +322,9 @@ async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<Strin
                 });
             }
             Ok(())
-        })
+        })?;
+        crate::model_store::remember_verified(&store_root,&actual,&digest);
+        Ok::<_,String>(())
     }).await.map_err(|_|"Dateiprüfung fehlgeschlagen.")?
         .map_err(|_|format!("SHA-256 der vorhandenen Datei stimmt nicht; sie bleibt unverändert: {file}"))?;
     break;
@@ -287,7 +336,7 @@ async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<Strin
        tokio::time::sleep(Duration::from_millis(200)).await;
        continue;
    }
-   let transfer=match hub::start_download_internal(repo.clone(),revision.clone(),file.clone(),model_root.clone(),token.clone(),None,None).await{
+   let transfer=match hub::start_download_internal(source.clone(),source_revision.clone(),file.clone(),model_root.clone(),token.clone(),None,None,registered.as_ref().map(|_|(*total,digest.as_str()))).await{
        Ok(id)=>id,
        Err(error)=>{
            if destination.exists()||hub::target_in_progress(&destination){continue}
@@ -314,6 +363,29 @@ async fn run(id:&str,repo:String,revision:String,model:String,extra:Option<Strin
 
  }
  if stop.load(Ordering::Acquire){stopped(id,&cancel);return Ok(())}
+ let verified_paths=files.iter().map(|(source,_,file,_,_)|target(&root,source,file)).collect::<Result<Vec<_>,_>>()?;
+ if let Ok(mut packages)=PACKAGES.lock()
+     && let Some(item)=packages.iter_mut().find(|item|item.job.id==id) {
+     item.verified_paths=verified_paths.clone();
+ }
+ if let Some(plan)=registered {
+     let Some(server)=server_root else {
+         change(id,|j|{j.status="complete".into();j.message="Alle Registerdateien wurden geprüft.".into()});
+         return Ok(());
+     };
+     let paths=verified_paths.iter().map(|file| {
+         dunce::canonicalize(file).map_err(|_|format!("Paketdatei nicht gefunden: {}",file.display()))
+     }).collect::<Result<Vec<_>,_>>()?;
+     change(id,|j|{j.status="registering".into();j.current_file=None;j.message="Geprüftes Modellpaket wird eingerichtet …".into()});
+     let result=crate::package_registry::register_paths(server,model_root,plan,paths,Some(stop.clone())).await;
+     if stop.load(Ordering::Acquire) { stopped(id,&cancel);return Ok(()) }
+     match result {
+         Ok(profile)=>change(id,|j|{j.status="complete".into();j.message=format!("Dateien geprüft; Modell zum Server hinzugefügt: {profile}.")}),
+         Err(error)=>change(id,|j|{j.status="registration_pending".into();j.message=format!("Dateien geprüft; Servereinrichtung ausstehend: {error}")}),
+     }
+     return Ok(());
+ }
+ let files=files.into_iter().map(|(_,_,path,_,_)|path).collect::<Vec<_>>();
  let ista = repo.eq_ignore_ascii_case(&crate::model_package_recipe::RECIPE.repo)
      && crate::model_package_recipe::model(&model).is_some();
  let external = if let Some(table) = &detected_table {

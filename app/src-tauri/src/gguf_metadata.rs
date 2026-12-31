@@ -274,7 +274,7 @@ pub async fn model_metadata(model_file:String)->Result<Value,String>{
 }
 
 #[cfg(test)] mod tests {use super::*;#[test] fn reads_gguf_metadata_without_loading_the_model(){let Some(path)=std::env::var_os("NMS_TEST_GGUF_METADATA").map(std::path::PathBuf::from) else {return};if path.is_file(){let meta=read_metadata(&path).unwrap();assert_eq!(meta["general.name"],"Qwen3.8-27B");assert_eq!(meta["general.architecture"],"qwen35");}}
-#[test] #[ignore="reads metadata from the user's existing GGUF files without loading them"] fn reads_existing_models(){let files=crate::hub::scan_model_files(crate::test_paths::MODELS.as_str().into()).unwrap();for file in files{let path=file["path"].as_str().unwrap();let start=std::time::Instant::now();let meta=read_metadata(Path::new(path)).unwrap_or_else(|e|panic!("{path}: {e}"));println!("{} | {} | {:?}",meta["general.name"],meta["general.architecture"],start.elapsed());}}}
+#[test] #[ignore="reads metadata from the user's existing GGUF files without loading them"] fn reads_existing_models(){let files=crate::hub::scan_model_files_sync(crate::test_paths::MODELS.as_str().into()).unwrap();for file in files{let path=file["path"].as_str().unwrap();let start=std::time::Instant::now();let meta=read_metadata(Path::new(path)).unwrap_or_else(|e|panic!("{path}: {e}"));println!("{} | {} | {:?}",meta["general.name"],meta["general.architecture"],start.elapsed());}}}
 
 #[cfg(test)]
 mod capability_tests {

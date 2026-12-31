@@ -34,11 +34,13 @@ The app, installer, and built-in manual support English and German.
 
 The catalog stores files under `model folder/publisher/repository` and keeps the paths from the original repository. Partial files live on the model drive and use the `.nms-part` suffix until verification succeeds. **Downloads** distinguishes transfer, verification, and profile setup. You can resume or discard recovered partial files in **Downloads** and clear finished entries from the list without deleting the model.
 
+The signed [package registry](registry/README.md) supplies runtime-specific file sets for known variants and can update independently of the app. **My Models** matches registered packages by file content, including manually renamed files. Use **Settings → Package registry and model storage** to update the register, consolidate verified duplicate downloads, or reclaim unreferenced storage.
+
 For Strata, request a Strata profile in the catalog or select **Check for Strata** on a local model under **My Models**. Compatible Muse Glimmer packages use the separate Glimmer engine, which NMS installs through **Runtime updates** when a signed package matches the CUDA device and driver.
 
 For Qwen4 GGUFs that require an external n-gram table (PLE), NMS checks the GGUF headers from the selected Hugging Face revision before offering matching tables under **Files and options**. Vision is optional. For supported ISTA packages downloaded file by file, NMS sets up one profile once the model and matching table have both been verified from the same revision. You can assign a downloaded Vision projector later in **My Models**.
 
-If a verified package shows **Setup pending**, choose **Retry setup** in **Downloads** to use the files already on disk. A GGUF package that was downloaded for Strata also offers **Set up with llama.cpp**. See the [Strata guide](docs/strata-integration.md) for Orca-RCO requirements and drafting limitations.
+If a verified package shows **Setup pending**, choose **Retry setup** in **Downloads** to use the files already on disk. For other packages, choose **Set up with llama.cpp** where the download offers that option. See the [Strata guide](docs/strata-integration.md) for Orca-RCO requirements and drafting limitations.
 
 ## Monitoring
 

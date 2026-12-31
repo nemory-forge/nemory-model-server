@@ -19,7 +19,7 @@
           }
         }
       },
-      {"path":"Qwen4-35B-A3B-RP-Uncensored-OrcaRCO-Q2_K_XL.gguf","size":14766252640,"sha256":"8f2b198775ba023ca2b542223ed0d19ce435494a9da2f46c6eec3af2265"}
+      {"path":"Qwen4-35B-A3B-RP-Uncensored-OrcaRCO-Q2_K_XL.gguf","size":14766252640,"sha256":"8f2b198775ba023ca2b542223ed0d19ce435494a9da2f48f2d46c6eec3af2265"}
     ],
     "alternatives": [
       {"path":"ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf","size":21760491008,"sha256":"96c44d55a17bfde3849b3a222090561fc879595fa33e8ea139565d1809cc8e92"}

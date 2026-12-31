@@ -1,0 +1,54 @@
+name: Publish signed package registry
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nms-package-registry
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref_name == github.event.repository.default_branch
+    environment: package-registry
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.22.3'
+      - name: Verify the pinned files and sign the registry
+        env:
+          NMS_REGISTRY_SIGNING_KEY: ${{ secrets.NMS_REGISTRY_SIGNING_KEY }}
+          NMS_REGISTRY_PUBLIC_KEY: ${{ vars.NMS_REGISTRY_PUBLIC_KEY }}
+        run: node registry/sign.mjs registry/packages.json "$RUNNER_TEMP/package-registry.json"
+      - name: Publish only to the registry branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          branch=package-registry
+          file=package-registry.json
+          api="repos/$GITHUB_REPOSITORY"
+          sequence="$(jq -er .sequence registry/packages.json)"
+          envelope="$(base64 -w0 "$RUNNER_TEMP/$file")"
+          if ! gh api "$api/git/ref/heads/$branch" >/dev/null 2>&1; then
+            gh api "$api/git/refs" -f ref="refs/heads/$branch" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          previous="$(gh api "$api/git/trees/$branch" --jq ".tree[] | select(.path == \"$file\") | .sha")"
+          if [[ -n "$previous" ]]; then
+            old="$(gh api "$api/git/blobs/$previous" --jq .content | base64 -d | jq -er .payload | base64 -d | jq -er .sequence)"
+            if (( sequence <= old )); then
+              echo "Registry sequence must increase."
+              exit 1
+            fi
+            gh api --method PUT "$api/contents/$file" -f branch="$branch" -f sha="$previous" -f content="$envelope" -f message="Registry revision $sequence" >/dev/null
+          else
+            gh api --method PUT "$api/contents/$file" -f branch="$branch" -f content="$envelope" -f message="Registry revision $sequence" >/dev/null
+          fi

@@ -178,7 +178,7 @@ fn inventory(root:&Path,server_data:bool)->Result<ModelPlan,String>{
    if meta.file_attributes()&0x400!=0{return Err("Verknüpfungen im Modellordner müssen gesondert geprüft werden.".into())}
    let name=item.file_name().into_string().map_err(|_|"Ungültiger Dateiname.")?;let rel=relative.join(&name);
    if meta.is_dir(){let child=anchor.open_directory(&name)?;dirs.push(ModelFile{relative:rel.clone(),identity:child.identity()?,length:0,modified:0});visit(&child,&absolute.join(&name),&rel,out,dirs,server_data)?}
-   else if meta.is_file()&&(server_data||selected_model_name(&name)){if meta.file_attributes()&1!=0{return Err(format!("Schreibgeschützte Datei kann nicht automatisch entfernt werden: {}",absolute.join(&name).display()))}let handle=anchor.open_file(&name)?;let file_meta=handle.metadata().map_err(|_|"Modelldatei ist nicht lesbar.")?;out.push(ModelFile{relative:rel,identity:file_identity(&handle)?,length:file_meta.file_size(),modified:file_meta.last_write_time()})}
+   else if meta.is_file()&&(server_data||selected_model_name(&name)||crate::model_store::managed_anchor(&rel)){if meta.file_attributes()&1!=0{return Err(format!("Schreibgeschützte Datei kann nicht automatisch entfernt werden: {}",absolute.join(&name).display()))}let handle=anchor.open_file(&name)?;let file_meta=handle.metadata().map_err(|_|"Modelldatei ist nicht lesbar.")?;out.push(ModelFile{relative:rel,identity:file_identity(&handle)?,length:file_meta.file_size(),modified:file_meta.last_write_time()})}
    if out.len()>100000{return Err("Zu viele Modelldateien.".into())}
   }anchor.verify_path(absolute)?;Ok(())
  }
@@ -233,6 +233,25 @@ fn disjoint_roots(server:&Path,models:&Path)->Result<(),String>{
 }
 #[cfg(test)] mod tests{
  use super::*;use winreg::enums::{KEY_ALL_ACCESS,REG_CREATED_NEW_KEY};
+ #[test]
+ fn explicit_model_uninstall_includes_only_anchors_in_the_managed_store() {
+  let root=std::env::temp_dir().join(format!("nms-model-store-inventory-{}",getrandom::u64().unwrap()));
+  std::fs::create_dir(&root).unwrap();
+  let inside=root.join(".nms-store").join("objects");
+  let outside=root.join("other");
+  std::fs::create_dir_all(&inside).unwrap();
+  std::fs::create_dir(&outside).unwrap();
+  let hash="a".repeat(64);
+  let anchor=inside.join(&hash);
+  let unrelated=outside.join(&hash);
+  std::fs::write(&anchor,b"managed").unwrap();
+  std::fs::write(&unrelated,b"unrelated").unwrap();
+  let inventory=model_inventory(&root).unwrap();
+  assert_eq!(inventory.files.len(),1);
+  delete_models(&root,&inventory).unwrap();
+  assert!(!anchor.exists());
+  assert_eq!(std::fs::read(unrelated).unwrap(),b"unrelated");
+ }
  #[test]fn removes_only_selected_model_files_and_refuses_replaced_files(){
   let root=std::env::temp_dir().join(format!("nms-data-remove-{}-{}",std::process::id(),getrandom::u64().unwrap()));std::fs::create_dir(&root).unwrap();std::fs::create_dir(root.join("sub")).unwrap();
   std::fs::write(root.join("sub/model.gguf"),b"model").unwrap();std::fs::write(root.join("sub/model.gguf.nms-info.json"),b"info").unwrap();std::fs::write(root.join("sub/keep.txt"),b"foreign").unwrap();std::fs::write(root.join("sub/unfinished.gguf.nms-part"),b"partial").unwrap();

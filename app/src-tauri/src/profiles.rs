@@ -687,7 +687,7 @@ pub async fn add_local_model(server_root:String,model_root:String,model_file:Str
 }
 #[tauri::command]
 pub async fn create_download_profile(server_root:String,id:String,context:u32)->Result<String,String>{
- let model=hub::completed_file()?;create_profile(server_root,id,context,model,None,None,None).await
+ let model=hub::completed_file()?;create_profile(server_root,id,context,model,None,None,None,None).await
 }
 #[tauri::command]
 pub async fn create_local_profile(server_root:String,id:String,context:u32,model_root:String,model_file:String,projector:Option<String>)->Result<String,String>{
@@ -729,7 +729,7 @@ async fn create_local_package(server_root:String,id:String,context:u32,model_roo
      }
      Ok(candidate)
  }).transpose()?;
- create_profile(server_root,id,context,file.to_string_lossy().into_owned(),projector,shards,table).await
+ create_profile(server_root,id,context,file.to_string_lossy().into_owned(),projector,shards,table,None).await
 }
 pub(crate) async fn ensure_idle(root:&str)->Result<(),String>{
  crate::ownership::require_router(root).await?;
@@ -749,7 +749,52 @@ pub(crate) async fn ensure_idle(root:&str)->Result<(),String>{
  }
  Err("Der Server bearbeitet noch Anfragen oder lädt ein Modell. Bitte später erneut versuchen.".into())
 }
-async fn create_profile(server_root:String,id:String,context:u32,model:String,projector:Option<String>,shards:Option<String>,table:Option<PathBuf>)->Result<String,String>{
+
+pub(crate) async fn create_registry_profile(
+    server_root: String, main: PathBuf, projector: Option<PathBuf>,
+    ple: Option<PathBuf>, draft: Option<PathBuf>,
+) -> Result<String, String> {
+    let path_value = |path: PathBuf| -> Result<String, String> {
+        let path = path.to_str().ok_or("Dateipfad ist nicht UTF-8.")?.replace('\\', "/");
+        if path.contains(['\n', '\r', ',', ';', '#']) {
+            return Err("Dateipfad kann nicht sicher im Profil gespeichert werden.".into());
+        }
+        Ok(path)
+    };
+    let model = path_value(main.clone())?;
+    let projector = projector.map(path_value).transpose()?;
+    let draft = draft.map(path_value).transpose()?;
+    let (shards, table) = if crate::model_package_recipe::ista_local(&main) {
+        (None, ple)
+    } else {
+        (ple.map(path_value).transpose()?, None)
+    };
+    let snapshot = server_snapshot(server_root.clone()).await?;
+    let entries = snapshot["profiles"].as_array().ok_or("Serverprofil-Liste nicht verfügbar.")?;
+    for profile in entries.iter().filter(|profile| profile["runtime"] != "strata") {
+        if profile["path"].as_str().and_then(|path| dunce::canonicalize(path).ok()).as_ref() != Some(&main) {
+            continue;
+        }
+        let Some(id) = profile["id"].as_str() else { continue };
+        let settings = get_profile_settings(server_root.clone(), id.to_owned())?;
+        let tuning_path = |key| settings.tuning.get(key).and_then(serde_json::Value::as_str);
+        if settings.projector.as_deref() == projector.as_deref()
+            && tuning_path("extraShard") == shards.as_deref()
+            && tuning_path("draftModel") == draft.as_deref()
+            && table.is_none()
+        {
+            return Ok(id.to_owned());
+        }
+    }
+    let base = profile_base(&model);
+    let id = (1..=999).map(|suffix| if suffix == 1 { base.clone() } else { format!("{base}-{suffix}") })
+        .find(|candidate| !entries.iter().any(|entry| entry["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(candidate))))
+        .ok_or("Keine freie Modell-ID gefunden.")?;
+    create_profile(server_root, id.clone(), 8192, model, projector, shards, table, draft).await?;
+    Ok(id)
+}
+
+async fn create_profile(server_root:String,id:String,context:u32,model:String,projector:Option<String>,shards:Option<String>,table:Option<PathBuf>,draft:Option<String>)->Result<String,String>{
  let _guard=OperationGuard::acquire()?;
  if !Path::new(&model).is_file(){return Err("Die Modelldatei wurde nicht gefunden.".into())}
  if table.is_none() { validate_shards(&model)?; }
@@ -769,6 +814,10 @@ async fn create_profile(server_root:String,id:String,context:u32,model:String,pr
  let mut updated=appended(text,&id,context,&model,projector.as_deref())?;
  if let Some(shards)=shards {
      updated.push_str(&format!("shard = {}\n",shards.replace('\\',"/")));
+ }
+ if let Some(draft)=draft {
+     validate_gguf(&draft)?;
+     updated.push_str(&format!("spec-type = draft-simple\nspec-draft-model = {draft}\n"));
  }
  let ownership=crate::ownership::check(server_root.clone()).await?;
  if let Some(conflict)=ownership.conflict{return Err(conflict)}

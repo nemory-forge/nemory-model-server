@@ -1,12 +1,30 @@
 import { t } from "./language";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { RegisteredPackage, type RegisteredVariant } from "./PackageRegistry";
 import { ChevronDown, Download } from "lucide-react";
 import { externalPleRecipe, isExternalWeightFile, isNativeStrata, modelVariants, projectorFiles, requiresExternalWeights, strataPackageFiles, verifiedIstaRecipe, type CatalogFile } from "./catalog";
-type Props={repo?:string;revision?:string;files:CatalogFile[];pipeline:string|null;tags:string[]|null;incomplete:boolean;gated:boolean;hasToken:boolean;hfToken?:string;busy:boolean;slotsFull?:boolean;variant:string;projector:string;onVariant:(v:string)=>void;onProjector:(v:string)=>void;onDownload:(externalWeights:string[],strataProfile:boolean)=>void};
+type Props={repo?:string;revision?:string;files:CatalogFile[];pipeline:string|null;tags:string[]|null;incomplete:boolean;gated:boolean;hasToken:boolean;hfToken?:string;busy:boolean;slotsFull?:boolean;variant:string;projector:string;onVariant:(v:string)=>void;onProjector:(v:string)=>void;registeredVariants?:RegisteredVariant[];registrySequence?:number|null;onDownload:(externalWeights:string[],strataProfile:boolean,registrySequence?:number)=>void};
 type PlePlan={required:boolean;tables:string[]};
 const size=(n:number)=>`${(n/1024**3).toFixed(2)} GiB`;
-export function ModelPackagePicker(p:Props){
+export function ModelPackagePicker(p:Props) {
+ const registered=p.registeredVariants??[];
+ const chosen=registered.find(item=>item.main.path===p.variant);
+ if(!chosen || !p.registrySequence) return <LegacyPackagePicker {...p}/>;
+ const legacy=modelVariants(p.files,p.repo,p.revision).filter(item=>!registered.some(entry=>entry.main.path===item.path));
+ return <>
+  {registered.length+legacy.length>1&&<label className="field">{t("Modellvariante")}
+    <select value={p.variant} onChange={event=>p.onVariant(event.target.value)}>
+      {registered.map(variant=><option key={variant.main.path} value={variant.main.path}>{variant.label} · {variant.main.path}</option>)}
+      {legacy.map(variant=><option key={variant.path} value={variant.path}>{variant.quant} · {variant.path}</option>)}
+    </select>
+  </label>}
+  <RegisteredPackage key={`${p.registrySequence}/${chosen.main.path}`} variant={chosen} busy={p.busy}
+    disabled={!!(p.slotsFull||p.incomplete||(p.gated&&!p.hasToken))}
+    submit={(runtime,selections)=>p.onDownload(selections,runtime==="strata",p.registrySequence!)}/>
+ </>;
+}
+function LegacyPackagePicker(p:Props){
  const [expanded,setExpanded]=useState(false);
  const [shards,setShards]=useState<string[]>([]);
  const [pleChoice,setPleChoice]=useState("");
@@ -74,7 +92,7 @@ export function ModelPackagePicker(p:Props){
   <p className="hint package-brief">{t("Beim automatischen Hinzufügen kann der Server kurz neu starten.")}</p>
   <button type="button" className="package-toggle" aria-expanded={expanded} aria-controls="package-details" onClick={()=>setExpanded(!expanded)}><ChevronDown size={16} className={expanded?"expanded":""}/>{" "}{t("Dateien und Optionen")}{" "}{expanded?"ausblenden":"anzeigen"}</button>
   <div id="package-details" hidden={!expanded}><p>{t("Eine Variante auswählen. Das Paket enthält alle erkannten Modellteile und, falls vorhanden, die ausgewählte Vision-Zusatzdatei.")}</p>
-  {variants.length>0?<label className="field">{t("Modellvariante")}<select aria-label={t("Modellvariante")} value={p.variant} onChange={e=>{setShards([]);p.onVariant(e.target.value);}}><option value="">{t("Bitte Modellvariante auswählen")}</option>{variants.map(variant=>{
+  {(variants.length>0||!!p.registeredVariants?.length)?<label className="field">{t("Modellvariante")}<select aria-label={t("Modellvariante")} value={p.variant} onChange={e=>{setShards([]);p.onVariant(e.target.value);}}><option value="">{t("Bitte Modellvariante auswählen")}</option>{p.registeredVariants?.map(variant=><option key={variant.main.path} value={variant.main.path}>{variant.label} · {variant.main.path}</option>)}{variants.filter(variant=>!p.registeredVariants?.some(entry=>entry.main.path===variant.path)).map(variant=>{
     const v=chosen?.path===variant.path?chosen:variant;
     return <option key={v.path} value={v.path}>{v.recommended?t("Startvorschlag · "):""}{v.quant} · {size(v.size)}{v.files.length>1?` · ${v.files.length} Teile`:""}{v.complete?"":t(" · unvollständig / ohne Prüfsumme")} · {v.path}</option>;
   })}</select></label>:<div className="alert">{t("Keine eindeutige Hauptmodell-Datei erkannt. Bitte die Modellkarte und die erweiterten Dateien prüfen.")}</div>}
